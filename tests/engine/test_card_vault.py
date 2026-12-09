@@ -24,7 +24,7 @@ sys.path.insert(0, str(ENGINE_ROOT))
 from card_vault import cli, projections
 from card_vault.colors import fetch_scryfall_colors, normalize_color_identity
 from card_vault.config import GC, Paths, USER_AGENT
-from card_vault.db import connect, initialize, now, put, save_state, set_meta, snapshot
+from card_vault.db import LEGACY_NOTE_COL, connect, initialize, now, put, save_state, set_meta, snapshot
 from card_vault.invariants import validate_all
 
 ROOT = ENGINE_ROOT
@@ -931,3 +931,98 @@ class VaultTest(unittest.TestCase):
     def test_rebase_command_removed(self):
         self.assertIn("invalid choice", self.call("migrate", ok=False))
 
+
+
+class DoctorTest(unittest.TestCase):
+    """doctor 要能解释「库为什么用不了」，并且绝不改动库文件。"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.obs = self.root/"obs"
+        self.repo = self.root/"repo"
+        self.db = self.root/"data/vault.sqlite3"
+        self.options = ["--db", str(self.db), "--docs-dir", str(self.obs),
+                        "--repo-dir", str(self.repo), "--json"]
+        seed_vault(self.db, self.obs, self.repo)
+        proc = subprocess.run([sys.executable, "-B", str(ENTRY), *self.options, "sync", "--force-overwrite"],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def doctor(self, ok=True):
+        proc = subprocess.run([sys.executable, "-B", str(ENTRY), *self.options, "doctor"],
+                              capture_output=True, text=True)
+        self.assertTrue(proc.stdout, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, 0 if ok else 1, result)
+        self.assertEqual(result["ok"], ok, result)
+        return result["data"]
+
+    @staticmethod
+    def statuses(data):
+        return {check["id"]: check["status"] for check in data["checks"]}
+
+    def digest(self):
+        return hashlib.sha256(self.db.read_bytes()).hexdigest()
+
+    def sidecars(self):
+        return sorted(p.name for p in self.db.parent.iterdir())
+
+    def test_healthy_vault_reports_no_failure_and_stays_untouched(self):
+        before = self.digest()
+        before_files = self.sidecars()
+        data = self.doctor()
+        self.assertEqual(data["counts"]["FAIL"], 0, data["checks"])
+        self.assertEqual(data["errors"], [])
+        self.assertTrue(data["report"].startswith("MTG 牌册诊断"), data["report"])
+        # 该报的项一个都不能少，否则「通过」没有意义。
+        for expected in ("vault_file", "sidecar", "backups", "schema_version", "schema_tables",
+                         "decks_columns", "schema_lineage", "integrity", "foreign_keys", "invariants"):
+            self.assertIn(expected, self.statuses(data))
+        # 只读：库字节与目录内容都不能变。
+        self.assertEqual(self.digest(), before, "doctor 改动了库文件")
+        self.assertEqual(self.sidecars(), before_files, "doctor 新建了附属文件")
+
+    def test_non_numeric_marker_is_reported_without_crashing(self):
+        with closing(connect(str(self.db))) as conn:
+            set_meta(conn, "schema_version", "3-local")
+        before = self.digest()
+        data = self.doctor(ok=False)
+        statuses = self.statuses(data)
+        self.assertEqual(statuses["schema_version"], "FAIL")
+        # 指纹校验只在版本号正好是 v3 时执行，跳过必须显式显示，不能算通过。
+        self.assertEqual(statuses["schema_lineage"], "SKIP")
+        self.assertTrue(any("3-local" in error for error in data["errors"]), data["errors"])
+        self.assertEqual(self.digest(), before)
+
+    def test_colliding_schema_is_explained_by_structure_not_only_by_code(self):
+        with closing(connect(str(self.db))) as conn:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute(f"ALTER TABLE decks RENAME COLUMN note_filename TO {LEGACY_NOTE_COL}")
+            conn.execute("CREATE TABLE extra_table (x TEXT)")
+            set_meta(conn, "schema_version", "3")
+            conn.execute("PRAGMA foreign_keys=ON")
+        data = self.doctor(ok=False)
+        statuses = self.statuses(data)
+        # 常规只读路径被拒，但 doctor 仍要用副本把结构差异讲清楚。
+        self.assertEqual(statuses["schema_lineage"], "FAIL")
+        self.assertEqual(statuses["schema_tables"], "FAIL")
+        self.assertEqual(statuses["decks_columns"], "FAIL")
+        self.assertIn(statuses.get("read_path"), ("WARN", "SKIP"))
+        # 数据层检查仍然要给出结果，而不是一并失联。
+        self.assertIn(statuses["integrity"], ("PASS", "WARN", "FAIL"))
+        self.assertIn(statuses["invariants"], ("PASS", "WARN", "FAIL"))
+        self.assertTrue(any("SCHEMA_COLLISION" in error for error in data["errors"]), data["errors"])
+
+    def test_missing_project_degrades_to_a_report(self):
+        empty = self.root/"empty"
+        empty.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("MTG_CARD_VAULT_")}
+        proc = subprocess.run([sys.executable, "-B", str(ENTRY), "doctor", "--json"],
+                              capture_output=True, text=True, cwd=str(empty), env=env)
+        self.assertTrue(proc.stdout, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(result["ok"])
+        self.assertIn("未找到项目配置", " ".join(result["errors"]))

@@ -12,13 +12,14 @@ from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import db, operations as ops, projections as proj, queries
+from . import db, doctor, operations as ops, projections as proj, queries
 from .colors import fetch_scryfall_colors, parse_color_snapshot
 from .config import BUCKETS, CATEGORIES, CONFIG_NAME, DEFAULT_CONFIG, Paths, VaultError
 from .db import read_connection
 from .invariants import validate_all
 
 COMMANDS = """init
+doctor
 checkpoint
 status
 card lookup
@@ -53,7 +54,7 @@ backup create
 rollback""".splitlines()
 
 READ = {"status", "card lookup", "deck list", "deck show",
-        "deck diff", "inventory search", "history", "audit", "backup list"}
+        "deck diff", "inventory search", "history", "audit", "backup list", "doctor"}
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -332,7 +333,16 @@ def check_init_destination(a, p):
 
 def run(a):
     cmd = a.command
-    p = Paths.from_args(a)
+    try:
+        p = Paths.from_args(a)
+    except VaultError:
+        # doctor 的职责就是解释「为什么用不了」，所以它在项目配置缺失时
+        # 仍然要能跑，只报告环境部分；其余命令维持原有行为。
+        if cmd != "doctor":
+            raise
+        p = None
+    if cmd == "doctor":
+        return None, doctor.diagnose(p)
     for suffix in (".lock", "-wal", "-shm", "-journal"):
         if Path(str(p.db) + suffix).is_symlink():
             raise ValueError("数据库附属文件不能重定向")
@@ -561,7 +571,11 @@ def main(argv=None):
     if a.json or "--json" in argv:
         print(json.dumps(response, ensure_ascii=False))
     else:
-        print(response["summary"])
-        print(json.dumps(response["data"] if response["ok"]
-              else response["errors"], ensure_ascii=False, indent=2))
+        data = response["data"] if isinstance(response["data"], dict) else {}
+        if data.get("report"):
+            print(data["report"])
+        else:
+            print(response["summary"])
+            print(json.dumps(response["data"] if response["ok"]
+                  else response["errors"], ensure_ascii=False, indent=2))
     return 0 if response["ok"] else 1
