@@ -4,12 +4,19 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to publish to GitHub Pages (e.g. v1.1.0)"
+        required: true
+        type: string
 
 permissions: {}
 
 jobs:
   build:
     name: Build & Verify Marketplace Zip
+    if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -50,6 +57,7 @@ jobs:
 
   attest:
     name: Attest Build Provenance
+    if: ${{ github.event_name == 'push' }}
     needs: [build]
     runs-on: ubuntu-latest
     permissions:
@@ -68,6 +76,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
+    if: ${{ github.event_name == 'push' }}
     needs: [build, attest]
     runs-on: ubuntu-latest
     permissions:
@@ -92,29 +101,41 @@ jobs:
             --title "MTG Card Viewer & Vault $TAG" \
             --generate-notes
 
-  deploy-pages:
-    name: Publish Stable Marketplace Zip to Pages
-    if: ${{ !contains(github.ref_name, '-') }}
+  stage-pages:
+    name: Stage Pages Artifact
+    if: ${{ always() && ((github.event_name == 'workflow_dispatch' && !contains(inputs.tag, '-')) || (github.event_name == 'push' && !contains(github.ref_name, '-') && needs.publish-release.result == 'success')) }}
     needs: [build, attest, publish-release]
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     permissions:
-      pages: write
-      id-token: write
+      contents: read
+      pages: read
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Download Release Artifact (push)
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: marketplace-release
           path: dist
+      - name: Download Published Release Assets (workflow_dispatch)
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "mtg-card-viewer-marketplace-*.zip" \
+            --pattern "SHA256SUMS.txt" \
+            --dir dist
       - run: sha256sum -c SHA256SUMS.txt
         working-directory: dist
       - name: Stage Pages Directory
         env:
-          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
-          VER: ${{ needs.build.outputs.version }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
+          VER="${TAG#v}"
+          ZIP_NAME="mtg-card-viewer-marketplace-v${VER}.zip"
           mkdir -p pages
           cp "dist/$ZIP_NAME" pages/marketplace.zip
           awk '{print $1 "  marketplace.zip"}' dist/SHA256SUMS.txt > pages/SHA256SUMS.txt
@@ -137,5 +158,17 @@ jobs:
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: pages
+
+  deploy-pages:
+    name: Deploy Marketplace Zip to Pages
+    needs: [stage-pages]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
       - id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

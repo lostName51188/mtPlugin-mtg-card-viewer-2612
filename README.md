@@ -12,7 +12,7 @@
 ## 平台支持
 
 - **macOS**：已实机验证（WorkBuddy 5.12.3 + Node.js 20+ + Python 3.10+）
-- **Linux**：已配置 GitHub Actions CI（Ubuntu Linux 全量测试矩阵，待首个公开提交运行回执）
+- **Linux**：已通过 GitHub Actions CI 全量测试验证（Ubuntu Linux，Node 20/22，Python 3.10–3.14）
 - **Windows**：实验性支持（核心引擎与 Node 服务兼容，POSIX shell 前缀与真机流程欢迎社区 PR 完善）
 
 ## 安装与订阅（两种一等路径）
