@@ -19,7 +19,7 @@ function setup(t, respond, limit) {
   const fetchImpl = async (input, options) => {
     const url = new URL(input);
     calls.push({url, options, time:performance.now()});
-    assert.equal(options.headers['User-Agent'],'mtPlugin-mtg-card-viewer/1.1.0'); assert.equal(options.headers.Accept,'application/json');
+    assert.equal(options.headers['User-Agent'],'mtPlugin-mtg-card-viewer/1.1.1'); assert.equal(options.headers.Accept,'application/json');
     assert.ok(options.signal instanceof AbortSignal);
     const result = respond(url,options);
     if (result instanceof Response) return result;

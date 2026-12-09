@@ -120,7 +120,32 @@ test('未建册实时感知与结构化未命中，与显示语言无关', async
   assert.equal(isInitialized(dir),true);
   assert.equal((await client.lookupCard('Test')).error,undefined);
   code = 'ANOTHER_ERROR';
-  assert.equal((await client.lookupCard('Other')).error,'任意消息');
+  const errRes = await client.lookupCard('Other');
+  assert.equal(errRes.error,'任意消息');
+  assert.equal(errRes.error_code,'ANOTHER_ERROR');
+});
+
+test('SCHEMA_COLLISION 错误在字典加载与单卡查询中完整透传 error_code', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-collision-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, '.mtg-vault'));
+  writeFileSync(join(dir, '.mtg-vault.json'), '{}');
+  writeFileSync(join(dir, '.mtg-vault/vault.sqlite3'), '');
+  const collision = JSON.stringify({
+    ok: false,
+    data: { error_code: 'SCHEMA_COLLISION', extra_tables: ['card_printings'], missing_tables: [] },
+    errors: ['SCHEMA_COLLISION 该库 schema_version=3 但表结构不属于本插件 v3，已拒绝读写以保护数据'],
+  });
+  const client = new VaultClient(dir, {
+    python: { cmd: 'python', prefixArgs: [] },
+    execute: async () => { throw Object.assign(new Error('exit 1'), { stdout: collision }); },
+  });
+  const res = await client.lookupCard('Sol Ring');
+  assert.equal(client.ok, false);
+  assert.equal(client.errorCode, 'SCHEMA_COLLISION');
+  assert.equal(res.found, false);
+  assert.equal(res.error_code, 'SCHEMA_COLLISION');
+  assert.match(res.error, /SCHEMA_COLLISION/);
 });
 
 test('detectPython 优先探测 WorkBuddy 内置 binaries/python/versions/current', async t => {

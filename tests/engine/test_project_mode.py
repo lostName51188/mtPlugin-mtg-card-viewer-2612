@@ -475,3 +475,92 @@ sys.exit(cli.main(sys.argv[1:]))
         self.assertIn("初始化前", str(err["errors"]))
         # Vault remains writable after rejected pre-init rollback
         self.call("binder", "add", "Forest")
+
+    def test_schema_v3_collision_fail_closed_and_invariance(self):
+        self.call("init")
+        self.import_deck("--owner", "--title", "测试 (森)")
+        valid_backup = self.call("binder", "add", "Forest")["data"]["backup_id"]
+
+        # Authentic v3 with sqlite_sequence and sqlite_stat1 must remain valid.
+        with closing(db.connect(self.database)) as conn:
+            conn.execute("ANALYZE")
+            conn.execute("PRAGMA journal_mode=DELETE")
+        self.assertEqual(self.call("status")["data"]["decks"], 1)
+
+        extra_ddl = (
+            "CREATE TABLE card_printings (id INTEGER PRIMARY KEY, en_name TEXT NOT NULL)",
+            "CREATE TABLE binder_printings (id INTEGER PRIMARY KEY, en_name TEXT NOT NULL)",
+            "CREATE TABLE deck_card_printings (id INTEGER PRIMARY KEY, deck_id TEXT NOT NULL)",
+        )
+        expected_extra = ["binder_printings", "card_printings", "deck_card_printings"]
+        wal = Path(str(self.database) + "-wal")
+        backups_dir = self.database.parent / "backups"
+
+        def assert_all_commands_fail_closed(expected_code, expected_extra_tables=None):
+            disk_before = self.database.read_bytes()
+            backups_before = sorted(p.name for p in backups_dir.iterdir())
+            commands = (
+                ("status",),
+                ("deck", "list"),
+                ("card", "lookup", "Forest"),
+                ("audit",),
+                ("sync", "--check"),
+                ("binder", "add", "Forest"),
+                ("binder", "add", "Forest", "--dry-run"),
+                ("sync",),
+                ("rollback", valid_backup),
+                ("rollback", valid_backup, "--dry-run"),
+            )
+            for cmd in commands:
+                res = self.call(*cmd, ok=False)
+                self.assertEqual(res["data"]["error_code"], expected_code, (cmd, res))
+                if expected_extra_tables is not None:
+                    self.assertEqual(res["data"]["extra_tables"], expected_extra_tables, (cmd, res))
+                    self.assertEqual(res["data"]["missing_tables"], [], (cmd, res))
+            self.assertEqual(self.database.read_bytes(), disk_before)
+            self.assertFalse(wal.exists())
+            with closing(sqlite3.connect(self.database)) as raw:
+                self.assertEqual(raw.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+            self.assertEqual(sorted(p.name for p in backups_dir.iterdir()), backups_before)
+
+        # Case 1: Local fork v3 (schema_version=3 + legacy decks column + extra printings tables)
+        with closing(db.connect(self.database)) as conn:
+            conn.execute(f"ALTER TABLE decks RENAME COLUMN note_filename TO {db.LEGACY_NOTE_COL}")
+            for ddl in extra_ddl:
+                conn.execute(ddl)
+            conn.execute("PRAGMA journal_mode=DELETE")
+        assert_all_commands_fail_closed("SCHEMA_COLLISION", expected_extra)
+        with closing(db.connect(":memory:")) as mem, closing(sqlite3.connect(self.database)) as src:
+            src.backup(mem)
+            with self.assertRaises(db.VaultError) as ctx:
+                db.ensure_schema(mem)
+            self.assertEqual(ctx.exception.code, "SCHEMA_COLLISION")
+            self.assertIn(db.LEGACY_NOTE_COL, db._table_columns(mem, "decks"))
+
+        # Case 2: Hybrid v3 (note_filename already renamed, extra printings tables still present)
+        with closing(db.connect(self.database)) as conn:
+            conn.execute(f"ALTER TABLE decks RENAME COLUMN {db.LEGACY_NOTE_COL} TO note_filename")
+            conn.execute("PRAGMA journal_mode=DELETE")
+        assert_all_commands_fail_closed("SCHEMA_COLLISION", expected_extra)
+
+        # Case 3: Non-numeric local schema marker fails closed with UNSUPPORTED_SCHEMA
+        with closing(db.connect(self.database)) as conn:
+            db.set_meta(conn, "schema_version", "3-local")
+            conn.execute("PRAGMA journal_mode=DELETE")
+        assert_all_commands_fail_closed("UNSUPPORTED_SCHEMA")
+
+        # Case 4: Healthy v3 DB refuses rollback from a colliding v3 backup snapshot
+        with closing(db.connect(self.database)) as conn:
+            db.set_meta(conn, "schema_version", "3")
+            for table in expected_extra:
+                conn.execute(f"DROP TABLE {table}")
+            conn.execute("PRAGMA journal_mode=DELETE")
+        self.assertEqual(self.call("status")["data"]["decks"], 1)
+        bad_backup = backups_dir / ("99999999T000000Z_" + valid_backup.split("_", 1)[1])
+        shutil.copytree(backups_dir / valid_backup, bad_backup)
+        with closing(db.connect(bad_backup / "vault.sqlite3")) as saved_conn:
+            saved_conn.execute(extra_ddl[0])
+        err = self.call("rollback", bad_backup.name, ok=False)
+        self.assertEqual(err["data"]["error_code"], "SCHEMA_COLLISION", err)
+        self.assertEqual(err["data"]["extra_tables"], ["card_printings"], err)
+        self.audit()

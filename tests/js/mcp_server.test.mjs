@@ -123,3 +123,47 @@ test('无工作区时返回参数错误，同一进程可用有效 repo_dir 重�
   assert.equal((await client.call('mtg_open_viewer')).panel_url, status.panel_url);
   assert.equal((await fetch(status.panel_url)).status, 200);
 });
+
+test('MCP 与面板 API 对 SCHEMA_COLLISION 库透传错误码且不修改磁盘数据库', async t => {
+  const {tmp, repo, env} = fixture(t);
+  const client = openClient(t, {cwd: tmp, env, roots: [{uri: pathToFileURL(repo).href}]});
+  await client.init();
+  const initial = await client.call('mtg_vault_status');
+  const [cmd, ...prefix] = initial.write_command_prefix;
+  const initOut = execFileSync(cmd, [...prefix, 'init', '--agent', 'WorkBuddy', '--reason', '离线测试', '--json'], {encoding: 'utf8'});
+  assert.equal(JSON.parse(initOut).ok, true);
+
+  const dbPath = join(repo, '.mtg-vault/vault.sqlite3');
+  execFileSync(cmd, ['-c', [
+    'import sqlite3, sys',
+    'c = sqlite3.connect(sys.argv[1])',
+    'c.execute("CREATE TABLE card_printings (id INTEGER PRIMARY KEY, en_name TEXT NOT NULL)")',
+    'c.execute("PRAGMA journal_mode=DELETE")',
+    'c.commit()',
+    'c.close()',
+  ].join('; '), dbPath]);
+  const bytesBefore = readFileSync(dbPath);
+
+  const status = await client.call('mtg_vault_status');
+  assert.equal(status.vault_initialized, true);
+  assert.equal(status.vault_error_code, 'SCHEMA_COLLISION');
+  assert.match(status.vault_error, /SCHEMA_COLLISION/);
+  assert.match(status.guidance, /SCHEMA_COLLISION/);
+
+  const lookup = await client.call('mtg_lookup_card', {card: 'Sol Ring'});
+  assert.equal(lookup.vault_error_code, 'SCHEMA_COLLISION');
+  assert.equal(lookup.vault.error_code, 'SCHEMA_COLLISION');
+  assert.match(lookup.vault.error, /SCHEMA_COLLISION/);
+
+  const searchRes = await client.rpc('tools/call', {name: 'mtg_vault_search', arguments: {query: 'Sol Ring'}});
+  assert.equal(searchRes.result.isError, true);
+  assert.match(searchRes.result.content[0].text, /SCHEMA_COLLISION/);
+
+  const page = await (await fetch(status.viewer_url)).text();
+  const token = page.match(/name="viewer-token" content="([a-f0-9]{64})"/)[1];
+  const stock = await (await fetch(status.base_url + '/api/stock?name=Sol+Ring', {headers: {'X-Viewer-Token': token}})).json();
+  assert.equal(stock.error_code, 'SCHEMA_COLLISION');
+  assert.match(stock.error, /SCHEMA_COLLISION/);
+
+  assert.deepEqual(readFileSync(dbPath), bytesBefore);
+});

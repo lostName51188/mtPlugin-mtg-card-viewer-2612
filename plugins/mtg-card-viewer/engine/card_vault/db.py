@@ -146,6 +146,7 @@ TABLE_KEYS = {
 SCHEMA_VERSION = "3"
 SUPPORTED_SCHEMA_VERSIONS = ("1", "2", SCHEMA_VERSION)
 LEGACY_COLUMN_ALIASES = {"decks": {LEGACY_NOTE_COL: "note_filename"}}
+V3_TABLES = frozenset(TABLE_KEYS) | {"audit_log", "sync_state"}
 
 
 def now():
@@ -224,8 +225,41 @@ def _table_columns(conn, table):
     return {r["name"] for r in rows(conn, f"PRAGMA table_info({table})")}
 
 
+def assert_schema_lineage(conn, *, schema="main"):
+    """Reject schema_version=3 databases whose table fingerprint does not match upstream v3."""
+    if schema not in ("main", "saved"):
+        raise ValueError(f"非法数据库 schema {schema!r}")
+    tables = {
+        r["name"]
+        for r in rows(
+            conn,
+            f"SELECT name FROM {schema}.sqlite_master "
+            "WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
+        )
+    }
+    if "meta" not in tables:
+        return
+    raw_version = one(conn, f"SELECT value FROM {schema}.meta WHERE key='schema_version'").get("value") or "1"
+    if raw_version != SCHEMA_VERSION:
+        return
+    cols = (
+        {r["name"] for r in rows(conn, f"PRAGMA {schema}.table_info(decks)")}
+        if "decks" in tables
+        else set()
+    )
+    extra = tables - V3_TABLES
+    missing = V3_TABLES - tables
+    if LEGACY_NOTE_COL in cols or "note_filename" not in cols or extra or missing:
+        raise VaultError(
+            "SCHEMA_COLLISION",
+            "该库 schema_version=3 但表结构不属于本插件 v3，已拒绝读写以保护数据",
+            extra_tables=sorted(extra),
+            missing_tables=sorted(missing),
+        )
+
+
 def ensure_schema(conn):
-    """Idempotently migrate schema v1/v2 databases to v3; reject newer schemas."""
+    """Idempotently migrate schema v1/v2 databases to v3; reject newer or colliding schemas."""
     raw_version = meta(conn, "schema_version") or "1"
     try:
         numeric = int(raw_version)
@@ -235,6 +269,7 @@ def ensure_schema(conn):
         raise VaultError("UNSUPPORTED_SCHEMA", "数据库版本高于当前插件，请升级插件")
     if raw_version not in SUPPORTED_SCHEMA_VERSIONS:
         raise VaultError("UNSUPPORTED_SCHEMA", f"不支持的 schema_version {raw_version!r}")
+    assert_schema_lineage(conn)
 
     migrated = {"v2": False, "v3": False, "meta_updated": False}
     for table in ("binder_items", "deck_cards"):
@@ -378,6 +413,7 @@ def validate_database(conn, paths):
     version = meta(conn, "schema_version")
     if version not in SUPPORTED_SCHEMA_VERSIONS:
         raise VaultError("UNSUPPORTED_SCHEMA", "数据库版本不受支持，请升级插件")
+    assert_schema_lineage(conn)
     if uuid.UUID(meta(conn, "vault_id")).version != 4:
         raise ValueError("无效 vault_id")
     load_state(conn, paths)
@@ -388,11 +424,7 @@ def _needs_memory_migration(conn):
     if "meta" not in tables or "decks" not in tables:
         return False
     version = meta(conn, "schema_version")
-    if version in ("1", "2"):
-        return True
-    if version == SCHEMA_VERSION:
-        return LEGACY_NOTE_COL in _table_columns(conn, "decks")
-    return False
+    return version in ("1", "2")
 
 
 def read_connection(p, tmp, *, writable_copy=False):
@@ -413,7 +445,12 @@ def read_connection(p, tmp, *, writable_copy=False):
                     continue
         break
     source = connect(path.as_uri() + "?mode=ro")
-    migrate_in_mem = _needs_memory_migration(source)
+    try:
+        assert_schema_lineage(source)
+        migrate_in_mem = _needs_memory_migration(source)
+    except BaseException:
+        source.close()
+        raise
     if not writable_copy and not migrate_in_mem:
         return source
     with closing(source):

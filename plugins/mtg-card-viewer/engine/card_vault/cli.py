@@ -226,6 +226,10 @@ def restore(conn, folder):
     saved_init = conn.execute("SELECT value FROM saved.meta WHERE key IN ('initialized_at','bootstrapped_at') LIMIT 1").fetchone()
     if not saved_init or not saved_init[0]:
         raise ValueError("不能回滚到初始化前的空快照")
+    saved_ver = conn.execute("SELECT value FROM saved.meta WHERE key='schema_version'").fetchone()
+    if (saved_ver[0] if saved_ver else "1") not in db.SUPPORTED_SCHEMA_VERSIONS:
+        raise VaultError("UNSUPPORTED_SCHEMA", "备份数据库版本不受支持，无法回滚")
+    db.assert_schema_lineage(conn, schema="saved")
     for table in reversed(db.TABLE_KEYS):
         conn.execute(f"DELETE FROM main.{table}")
     for table in db.TABLE_KEYS:

@@ -122,6 +122,8 @@ export class VaultClient {
     this.decks = new Map();
     this.lookups = new Map();
     this.ok = false;
+    this.error = '';
+    this.errorCode = '';
     this.version = 0;
   }
 
@@ -191,9 +193,11 @@ export class VaultClient {
       this.version++;
       this.ok = true;
       this.error = '';
+      this.errorCode = '';
     } catch (error) {
       this.ok = false;
       this.error = error.message;
+      this.errorCode = error.code || '';
     }
   }
 
@@ -201,7 +205,7 @@ export class VaultClient {
     if (!isInitialized(this.repoDir)) return { ...empty(), vault_initialized: false };
     if (refresh || !this.version) await this.refresh();
     else await this.refreshing;
-    if (!this.ok) return { ...empty(), error: this.error };
+    if (!this.ok) return { ...empty(), error: this.error, ...(this.errorCode ? { error_code: this.errorCode } : {}) };
     const key = name.trim().toLowerCase();
     const cached = this.lookups.get(key);
     if (!refresh && cached && Date.now() - cached.time < 10000) return cached.value;
@@ -227,7 +231,9 @@ export class VaultClient {
         value.owned = value.binder_items.some(row => row.qty >= 1) || value.own_deck_cards.some(row => row.physical_status === 'genuine');
       }
     } catch (error) {
-      if (error.code !== 'CARD_NOT_FOUND') return { ...empty(), error: error.message };
+      if (error.code !== 'CARD_NOT_FOUND') {
+        return { ...empty(), error: error.message, ...(error.code ? { error_code: error.code } : {}) };
+      }
     }
     if (generation === this.version) this.lookups.set(key, { time: Date.now(), value });
     return value;

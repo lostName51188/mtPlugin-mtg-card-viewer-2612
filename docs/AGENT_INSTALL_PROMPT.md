@@ -5,7 +5,7 @@
 ---
 
 ```text
-请帮我安装或升级 WorkBuddy 的「MTG 查牌与项目牌册（mtg-card-viewer）」开源插件（仓库：https://github.com/magetechstudio-GH/mtPlugin-mtg-card-viewer-2612，当前版本 v1.1.0）。
+请帮我安装或升级 WorkBuddy 的「MTG 查牌与项目牌册（mtg-card-viewer）」开源插件（仓库：https://github.com/magetechstudio-GH/mtPlugin-mtg-card-viewer-2612，当前版本 v1.1.1）。
 
 请按以下两种安全方式之一引导我完成（不要直接下载并执行未知远程脚本）：
 
@@ -16,7 +16,7 @@
 
 2. 【国内网络 / 离线 / 开发者：本地源码审阅安装】
    如果无法直连 github.io 或我想走本地安装，请先询问我存放源码的目录，然后：
-   - 执行 `git clone --branch v1.1.0 --depth 1 https://github.com/magetechstudio-GH/mtPlugin-mtg-card-viewer-2612.git`
+   - 执行 `git clone --branch v1.1.1 --depth 1 https://github.com/magetechstudio-GH/mtPlugin-mtg-card-viewer-2612.git`
    - 先向我展示 `scripts/install_local.mjs` 的作用范围（只写入 `~/.workbuddy/plugins/marketplaces/magetechstudio-mtg-plugins` 与 `settings.json`，不修改全局 `mcp.json` 与 `skills/`）
    - 经我确认后依次运行 `npm run validate`、`npm run build`、`npm run install:local`
 

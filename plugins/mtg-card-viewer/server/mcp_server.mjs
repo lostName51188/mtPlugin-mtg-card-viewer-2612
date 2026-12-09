@@ -100,11 +100,18 @@ async function call(name, args, ctx) {
   }));
   const status = api.vaultStatus();
   switch (name) {
-    case 'mtg_vault_status':
+    case 'mtg_vault_status': {
+      if (status.vault_initialized) await vault.refresh();
+      const healthy = !status.vault_initialized || vault.ok;
       return { ...base, ...status, ...await buildWriteCommandPrefixes(vault.repoDir, vault.python),
         workspace_dir: vault.repoDir, workspace_confirmation_required: !status.vault_initialized,
-        python_available: Boolean(await vault.python), guidance: status.vault_initialized ? '项目牌册就绪' :
-          '请先展示 workspace_dir 的完整路径并取得用户明确确认，再在该项目建册、导入或只查牌。' };
+        python_available: Boolean(await vault.python),
+        ...(!healthy ? { vault_error: vault.error, ...(vault.errorCode ? { vault_error_code: vault.errorCode } : {}) } : {}),
+        guidance: !status.vault_initialized
+          ? '请先展示 workspace_dir 的完整路径并取得用户明确确认，再在该项目建册、导入或只查牌。'
+          : healthy ? '项目牌册就绪'
+            : '项目牌册读取失败（' + (vault.errorCode || 'VAULT_ERROR') + '）：' + vault.error };
+    }
     case 'mtg_open_viewer':
     case 'mtg_record_mentions': {
       const names = [...(args.card ? [args.card] : []), ...(args.cards || [])];
@@ -116,15 +123,19 @@ async function call(name, args, ctx) {
       ctx.signal.throwIfAborted();
       const card_links = record([detail.card?.en_name || args.card], detail.card?.en_name);
       const links = { ...base, card_links };
+      const vaultErr = detail.vault?.error ? {
+        vault_error: detail.vault.error,
+        ...(detail.vault.error_code ? { vault_error_code: detail.vault.error_code } : {}),
+      } : {};
       if (!detail.card) {
         if (name === 'mtg_get_rulings') throw new Error(detail.error || '找不到此牌');
-        return { ...links, ...detail };
+        return { ...links, ...detail, ...vaultErr };
       }
       if (name === 'mtg_lookup_card') {
         try {
           const rulings = await scryfall.getCardRulings(detail.card.id);
-          return { ...links, ...detail, rulings_count: rulings.length, latest_ruling: rulings[0] || null };
-        } catch (error) { return { ...links, ...detail, rulings_error: error.message }; }
+          return { ...links, ...detail, ...vaultErr, rulings_count: rulings.length, latest_ruling: rulings[0] || null };
+        } catch (error) { return { ...links, ...detail, ...vaultErr, rulings_error: error.message }; }
       }
       const result = await api.routes.get('GET /api/rulings')({ id: detail.card.id, name: detail.card.en_name, zhName: detail.card.zh_name });
       return { ...links, ...result, rulings: result.rulings.map(row => row.ai_translated ?

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-09
+
+### Fixed
+- **Data Safety (`SCHEMA_COLLISION` guard)**: Added a table-schema fingerprint check (`assert_schema_lineage`) for `schema_version="3"` databases across `read_connection`, `validate_database`, `ensure_schema`, and `rollback` snapshot restoration. Any database claiming `schema_version="3"` whose tables (excluding `sqlite_*` internal tables) or `decks` column structure do not match upstream v3 — including local fork v3 databases and hybrid databases — now fails closed on both reads and writes with `SCHEMA_COLLISION` before touching disk bytes, switching `journal_mode`, or creating backups.
+- **MCP & Panel Error Exposure**: Preserved structured `error_code` (`vault_error_code` / `vault.error_code`) in `VaultClient`, `mtg_vault_status`, `mtg_lookup_card`, `mtg_vault_search`, and `/api/stock` so colliding or unsupported vaults are surfaced explicitly instead of appearing healthy or merely unowned.
+
 ## [1.1.0] - 2026-12-09
 
 ### Added
