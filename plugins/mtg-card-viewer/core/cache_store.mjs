@@ -1,0 +1,167 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+export const DAY = 86400000;
+export const validId = id => typeof id === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id);
+export const validHash = key => typeof key === 'string' && /^[\da-f]{40}$/i.test(key);
+const digest = name => createHash('sha1').update(name.toLowerCase()).digest('hex');
+
+function atomicWrite(path, data) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = path + '.' + randomUUID() + '.tmp';
+  try {
+    writeFileSync(tmp, data);
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+function readJson(path) {
+  try { return JSON.parse(readFileSync(path, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+export const cacheDirectory = () => process.env.WORKBUDDY_MTG_CACHE_DIR || join(homedir(), '.local/share/workbuddy-mtg-card-viewer-cache');
+
+export class CacheStore {
+  constructor(dir = cacheDirectory(),
+    imageLimit = 500 * 1024 * 1024) {
+    this.dir = dir;
+    this.imageLimit = imageLimit;
+    this.imageUrlById = new Map();
+    this.metaByName = new Map();
+    this.scanned = false;
+    this.aliases = readJson(join(dir, 'zh-aliases.json')) || {};
+    this.version = 0;
+  }
+
+  readCatalog() { return readJson(join(this.dir, 'catalog-names.json')); }
+  readRulings(id) {
+    if (!validId(id)) throw new Error('无效的牌张 ID');
+    return readJson(join(this.dir, 'rulings', id + '.json'));
+  }
+
+  writeRulings(id, rulings) {
+    if (!validId(id)) throw new Error('无效的牌张 ID');
+    atomicWrite(join(this.dir, 'rulings', id + '.json'), JSON.stringify({ savedAt: Date.now(), rulings }));
+  }
+
+  readTranslation(key) {
+    if (!validHash(key)) throw new Error('无效的翻译缓存键');
+    return readJson(join(this.dir, 'translations', key + '.json'));
+  }
+
+  writeTranslation(key, translations) {
+    if (!validHash(key)) throw new Error('无效的翻译缓存键');
+    atomicWrite(join(this.dir, 'translations', key + '.json'), JSON.stringify({ savedAt: Date.now(), translations }));
+  }
+
+  writeCatalog(names) {
+    atomicWrite(join(this.dir, 'catalog-names.json'), JSON.stringify({ names, savedAt: Date.now() }));
+  }
+
+  addAliases(entries) {
+    const aliases = { ...this.aliases, ...entries };
+    if (Object.entries(entries).every(([zh, en]) => this.aliases[zh] === en)) return;
+    atomicWrite(join(this.dir, 'zh-aliases.json'), JSON.stringify(aliases));
+    this.aliases = aliases;
+    this.version++;
+  }
+
+  register(record) {
+    if (!record?.card?.en_name || !validId(record.card.id)) return;
+    this.imageUrlById.set(record.card.id, record.images);
+    const { en_name, zh_name, color_identity, is_game_changer } = record.card;
+    const previous = this.metaByName.get(en_name.toLowerCase());
+    if (previous && previous.id !== record.card.id) this.imageUrlById.delete(previous.id);
+    if (!previous || previous.id !== record.card.id || previous.zh_name !== zh_name ||
+        previous.color_identity !== color_identity || previous.is_game_changer !== is_game_changer) {
+      this.metaByName.set(en_name.toLowerCase(), { id: record.card.id, en_name, zh_name, color_identity, is_game_changer });
+      this.version++;
+    }
+  }
+
+  cardMetaById(id) {
+    this.scanCards();
+    for (const meta of this.metaByName.values()) {
+      if (meta.id === id) return { en_name: meta.en_name, zh_name: meta.zh_name || '' };
+    }
+    return null;
+  }
+
+  scanCards() {
+    if (this.scanned) return;
+    const dir = join(this.dir, 'cards');
+    if (statSync(dir, { throwIfNoEntry: false })) {
+      for (const file of readdirSync(dir)) {
+        if (file.endsWith('.json')) this.register(readJson(join(dir, file)));
+      }
+    }
+    this.scanned = true;
+  }
+
+  readCard(name) {
+    const record = readJson(join(this.dir, 'cards', digest(name) + '.json'));
+    this.register(record);
+    return record;
+  }
+
+  writeCard(record) {
+    atomicWrite(join(this.dir, 'cards', digest(record.card.en_name) + '.json'), JSON.stringify(record));
+    const previous = this.imageUrlById.get(record.card.id);
+    if (previous) {
+      for (const lang of ['en', 'zh']) {
+        for (const [face, source] of (previous[lang] || []).entries()) {
+          if (source && source !== record.images[lang]?.[face]) {
+            rmSync(join(this.dir, 'images', record.card.id + '_' + face + '_' + lang + '.jpg'), { force: true });
+          }
+        }
+      }
+    }
+    this.register(record);
+  }
+
+  imageSource(id, face, lang) {
+    if (!validId(id) || ![0, 1].includes(face) || !['en', 'zh'].includes(lang)) return null;
+    if (!this.imageUrlById.has(id)) this.scanCards();
+    return this.imageUrlById.get(id)?.[lang]?.[face] || null;
+  }
+
+  readImage(key) {
+    const path = join(this.dir, 'images', key);
+    try {
+      const data = readFileSync(path);
+      const stat = statSync(path);
+      utimesSync(path, new Date(), stat.mtime);
+      return data;
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  writeImage(key, data) {
+    const dir = join(this.dir, 'images');
+    atomicWrite(join(dir, key), data);
+    const entries = readdirSync(dir).filter(file => file.endsWith('.jpg')).map(file => {
+      const path = join(dir, file);
+      const stat = statSync(path, { throwIfNoEntry: false });
+      if (!stat) return null;
+      const { size, atimeMs, mtimeMs } = stat;
+      return { path, size, used: atimeMs || mtimeMs };
+    }).filter(Boolean);
+    let total = entries.reduce((sum, item) => sum + item.size, 0);
+    if (total <= this.imageLimit) return;
+    for (const item of entries.sort((a, b) => a.used - b.used)) {
+      rmSync(item.path, { force: true });
+      total -= item.size;
+      if (total <= this.imageLimit) break;
+    }
+  }
+}

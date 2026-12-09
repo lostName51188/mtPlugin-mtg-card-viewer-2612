@@ -1,0 +1,270 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, utimesSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CacheStore, DAY } from '../../plugins/mtg-card-viewer/core/cache_store.mjs';
+import { ScryfallClient } from '../../plugins/mtg-card-viewer/core/scryfall_client.mjs';
+import { createApi } from '../../plugins/mtg-card-viewer/core/api_handlers.mjs';
+
+const id = '00000000-1234-5678-abcd-000000000001';
+const uris = label => ({normal:'https://cards.scryfall.io/normal/' + label + '.jpg'});
+const base = {id,oracle_id:'abcdef12-1234-5678-abcd-001122334455',name:'Sol Ring',layout:'normal',
+  color_identity:[],image_uris:uris('sol'),oracle_text:'Add {C}{C}.',legalities:{commander:'legal'}};
+const translated = {printed_name:'阳光戒',printed_text:'加{C}{C}。',printed_type_line:'神器',image_uris:uris('zh'),set:'tst',set_name:'Test Set'};
+function setup(t, respond, limit) {
+  const dir = mkdtempSync(join(tmpdir(),'mtg-scry-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const store = new CacheStore(dir,limit), calls = [];
+  const fetchImpl = async (input, options) => {
+    const url = new URL(input);
+    calls.push({url, options, time:performance.now()});
+    assert.equal(options.headers['User-Agent'],'mtPlugin-mtg-card-viewer/1.1.0'); assert.equal(options.headers.Accept,'application/json');
+    assert.ok(options.signal instanceof AbortSignal);
+    const result = respond(url,options);
+    if (result instanceof Response) return result;
+    return result ? Response.json(result) : new Response(null,{status:404});
+  };
+  return {dir,store,calls,client:new ScryfallClient(store,{fetchImpl})};
+}
+
+test('named 精确失败后 fuzzy；按最近发行查简中，中文别名与图片持久化', async t => {
+  const {client,store,calls,dir} = setup(t,url => {
+    if (url.searchParams.has('exact')) return null;
+    if (url.searchParams.has('fuzzy')) return base;
+    if (url.pathname === '/cards/search') {
+      assert.equal(url.searchParams.get('order'),'released'); assert.equal(url.searchParams.get('dir'),'desc');
+      assert.equal(url.searchParams.get('unique'),'prints');
+      assert.equal(url.searchParams.get('q'),'oracleid:' + base.oracle_id + ' lang:zhs');
+      return {data:[translated]};
+    }
+    if (url.hostname === 'cards.scryfall.io') return new Response(Buffer.from([0xff,0xd8,0xff]));
+    assert.fail(url.href);
+  });
+  const card = await client.getCardDetails('Sol Rin');
+  assert.equal(card.color_identity,'C'); assert.equal(card.faces[0].printed_type_line,'神器');
+  assert.equal(card.zh_print_set_name,'Test Set'); assert.equal(card.has_zh_print,true);
+  assert.equal(card.faces[0].image_url_zh,'/api/image?id='+id+'&face=0&lang=zh');
+  assert.deepEqual(await client.getCardDetails('Sol Ring'),card);
+  assert.equal(calls.length,3);
+  assert.equal(store.aliases['阳光戒'],'Sol Ring');
+  assert.ok(calls[1].time-calls[0].time >= 99);
+  const bytes = await client.getCardImage(id,0,'zh');
+  const cold = new ScryfallClient(new CacheStore(dir),{fetchImpl:assert.fail});
+  assert.deepEqual(await cold.getCardImage(id,0,'zh'),bytes);
+  assert.deepEqual(await cold.getCardDetails('Sol Ring'),card);
+  assert.equal(calls.length,4);
+});
+test('collection 75 个一批，DFC 正面名二轮，中文点选才查询；无简中时转繁中', async t => {
+  const en = {...base,name:'Front // Back',layout:'transform',color_identity:['R','W'],image_uris:undefined,
+    card_faces:['Front','Back'].map(name=>({name,image_uris:uris(name),oracle_text:name}))};
+  const batches = [], langs = [];
+  const {client,store} = setup(t,(url,options) => {
+    if (url.pathname === '/cards/collection') {
+      const names = JSON.parse(options.body).identifiers.map(i=>i.name);
+      batches.push(names);
+      return {data:names.includes('Front') ? [en] : []};
+    }
+    if (url.pathname === '/cards/search') {
+      const lang = url.searchParams.get('q').split(':').at(-1); langs.push(lang);
+      return lang === 'zhs' ? null : {data:[{...translated,printed_name:undefined,card_faces:[
+        {printed_name:'正面',image_uris:uris('正')},{printed_name:'背面',image_uris:uris('背')}]}]};
+    }
+    assert.fail(url.href);
+  });
+  await client.prefetchCollection([en.name,...Array.from({length:75},(_,i)=>'Name '+i)]);
+  assert.deepEqual(batches.map(b=>b.length),[75,1,1]); assert.deepEqual(batches[1],['Front']);
+  assert.deepEqual(langs,[]);
+  assert.equal(store.readCard(en.name).zhChecked,false);
+  const card = await client.getCardDetails('Front');
+  assert.deepEqual(langs,['zhs','zht']); assert.equal(card.separate_images,true);
+  assert.equal(card.color_identity,'WR'); assert.equal(card.faces[1].printed_name,'背面');
+  assert.match(card.faces[1].image_url_en,/face=1&lang=en/);
+  assert.equal(store.imageSource(id,1,'zh'),uris('背').normal);
+  await client.getCardDetails(en.name);
+  assert.deepEqual(langs,['zhs','zht']);
+});
+test('split 两面规则共用一个图源，无中文时仅展示英文，30 天后断网保留旧缓存', async t => {
+  const split = {...base,name:'Fire // Ice',layout:'split',card_faces:[
+    {name:'Fire',oracle_text:'damage'},{name:'Ice',oracle_text:'tap'}]};
+  const {client,store} = setup(t,url => url.pathname === '/cards/named' ? split : null);
+  const card = await client.getCardDetails('Fire // Ice');
+  assert.equal(card.separate_images,false);
+  assert.deepEqual(card.faces.map(f=>f.oracle_text),['damage','tap']);
+  assert.equal(store.imageSource(id,0,'en'),store.imageSource(id,1,'en'));
+  assert.equal(card.faces[1].image_url_zh,null); assert.equal(card.has_zh_print,false);
+  store.writeCard({...store.readCard(split.name),savedAt:Date.now()-31*DAY});
+  client.fetchImpl = async () => { throw Error('offline'); };
+  assert.equal((await client.getCardDetails(split.name)).en_name,split.name);
+});
+test('过期词典保留旧值，刷新成功后 7 天内复用；autocomplete 不猜测颜色', async t => {
+  const {dir,store,client,calls} = setup(t,url=>url.pathname==='/cards/autocomplete'?{data:['Sol Ring']}:{data:['New']});
+  const stale = {names:['Old'],savedAt:Date.now()-8*DAY};
+  writeFileSync(join(dir,'catalog-names.json'),JSON.stringify(stale));
+  const offline = new ScryfallClient(store,{fetchImpl:async()=>{throw Error('offline');}});
+  assert.deepEqual(await offline.ensureCatalogNames(),['Old']);
+  client.catalog = stale;
+  assert.deepEqual(await client.ensureCatalogNames(),['New']);
+  await client.ensureCatalogNames(); assert.equal(calls.length,1);
+  assert.deepEqual(await client.autocomplete('Sol'),[{en_name:'Sol Ring',zh_name:'',color_identity:'',source:'scryfall'}]);
+});
+test('裁定缓存按 UUID 原子替换，拒绝无效 ID', t => {
+  const { store, dir } = setup(t, assert.fail);
+  assert.equal(store.readRulings(id), null);
+  for (const bad of [undefined, '', '../catalog-names', id + '/other']) {
+    assert.throws(() => store.readRulings(bad), /ID/);
+    assert.throws(() => store.writeRulings(bad, []), /ID/);
+  }
+  const before = Date.now();
+  store.writeRulings(id, [{ comment: 'old' }]);
+  store.writeRulings(id, []);
+  const saved = JSON.parse(readFileSync(join(dir, 'rulings', id + '.json'), 'utf8'));
+  assert.deepEqual(saved.rulings, []);
+  assert.ok(saved.savedAt >= before && saved.savedAt <= Date.now());
+  assert.deepEqual(new CacheStore(dir).readRulings(id), saved);
+  assert.deepEqual(readdirSync(join(dir, 'rulings')), [id + '.json']);
+});
+
+test('并发裁定请求共用一次分页读取，同日保持原序，30 天内复用磁盘缓存', async t => {
+  const ruling = (comment, published_at) => ({ comment, published_at, source: 'wotc' });
+  const old = ruling('Older', '2021-01-01');
+  const first = ruling('First', '2023-11-10');
+  const second = ruling('Second', '2023-11-10');
+  const { client, calls, dir } = setup(t, url => {
+    assert.equal(url.origin + url.pathname, 'https://api.scryfall.com/cards/' + id + '/rulings');
+    return url.search === '?page=2' ? { data: [second] } : { data: [old, { ...first, object: 'ruling' }], has_more: true };
+  });
+  const expected = [first, second, old];
+  const results = await Promise.all([client.getCardRulings(id), client.getCardRulings(id, { refresh: true })]);
+  assert.deepEqual(results, [expected, expected]);
+  assert.equal(calls.length, 2);
+  const path = join(dir, 'rulings', id + '.json');
+  const saveAge = age => writeFileSync(path, JSON.stringify({ savedAt: Date.now() - age, rulings: expected }));
+  saveAge(30 * DAY - 60000);
+  const cold = new ScryfallClient(new CacheStore(dir), { fetchImpl: client.fetchImpl });
+  assert.deepEqual(await cold.getCardRulings(id), expected);
+  assert.equal(calls.length, 2);
+  saveAge(30 * DAY + 1);
+  let attempts = 0;
+  cold.fetchImpl = async () => { attempts++; throw Error('offline'); };
+  assert.deepEqual(await cold.getCardRulings(id), expected);
+  assert.equal(attempts, 1);
+  cold.fetchImpl = async () => Response.json({ data: [] });
+  assert.deepEqual(await cold.getCardRulings(id), []);
+  cold.fetchImpl = async () => Response.json({ data: [old] });
+  assert.deepEqual(await cold.getCardRulings(id), []);
+  assert.deepEqual(await cold.getCardRulings(id, { refresh: true }), [old]);
+});
+
+test('裁定接口校验 UUID，传递刷新参数，区分空裁定及上游错误', async t => {
+  const { client, calls } = setup(t, () => ({ data: [] }));
+  const call = routes({ scryfall: client });
+  for (const bad of [{}, { id: 'bad' }]) assert.equal((await call('rulings', bad)).status, 400);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await call('rulings', { id }), { id, rulings: [] });
+  await call('rulings', { id, refresh: '0' });
+  assert.equal(calls.length, 1);
+  await call('rulings', { id, refresh: '1' });
+  assert.equal(calls.length, 2);
+  const other = '00000000-1234-5678-abcd-000000000002';
+  client.fetchImpl = async () => new Response(null, { status: 503 });
+  assert.deepEqual(await call('rulings', { id: other }), { id: other, rulings: [], error: 'Scryfall HTTP 503' });
+  client.fetchImpl = async () => Response.json({ data: [] });
+  assert.deepEqual(await call('rulings', { id: other }), { id: other, rulings: [] });
+});
+
+test('图片缓存超限按最近访问时间淘汰', t => {
+  const {store,dir} = setup(t,assert.fail,8);
+  store.writeImage('a.jpg',Buffer.alloc(4)); store.writeImage('b.jpg',Buffer.alloc(4));
+  for (const file of ['a.jpg','b.jpg']) utimesSync(join(dir,'images',file),1,1);
+  store.readImage('a.jpg');
+  store.writeImage('c.jpg',Buffer.alloc(4));
+  assert.deepEqual(readdirSync(join(dir,'images')).sort(),['a.jpg','c.jpg']);
+});
+
+function routes(deps) {
+  const {routes} = createApi(deps);
+  return (path, query) => routes.get('GET /api/'+path)(query);
+
+}
+test('图片路由先校验本地元数据白名单，已知 ID 返回二进制和私有缓存头', async t => {
+  const {client,store,calls} = setup(t,url => url.pathname==='/cards/named'?base:
+    url.hostname==='cards.scryfall.io'?new Response(new Uint8Array([1,2,3])):null);
+  const call = routes({store,scryfall:client});
+  for (const q of [{id},{id:'invalid'},{id,face:'-1'},{id,lang:'jp'}]) assert.equal((await call('image',q)).status,404);
+  assert.equal(calls.length,0);
+  await client.getCardDetails(base.name);
+  assert.equal((await call('image',{id,face:'1'})).status,404);
+  const r = await call('image',{id});
+  assert.equal(r.status,200); assert.equal(r.headers.get('content-type'),'image/jpeg');
+  assert.equal(r.headers.get('Cache-Control'),'private, max-age=86400'); assert.deepEqual([...new Uint8Array(await r.arrayBuffer())],[1,2,3]);
+});
+test('列表立即返回、同一 etag 返回未变化；搜索去重并优先本地，单卡采用牌册颜色', async t => {
+  const {client,store} = setup(t,assert.fail);
+  const vault = {version:1, dictionary:[{en_name:'Sol Ring',zh_name:'阳光戒',color_identity:'C'}],
+    lookupCard:async()=>({color_identity:'C'})};
+  let focus = { card: null, seq: 0 };
+  const session = {id:'abcdef12', state:{version:1}, getFocus: () => focus, listMentions:()=>[{en_name:'Sol Ring'}]};
+  const warm = [];
+  client.prefetchCollection = async names => { warm.push(names); };
+  client.ensureCatalogNames = async () => [];
+  client.autocomplete = async()=>[{en_name:'Sol Ring'},{en_name:'Sol Grail'}];
+  client.getCardDetails = async()=>({color_identity:'W',zh_name:'阳光戒'});
+  const call = routes({store,scryfall:client,vault,session});
+  const query = {conversationId:'abcdef12'};
+  const first = await call('conversation-cards',query);
+  assert.equal(first.cards[0].en_name,'Sol Ring');
+  assert.deepEqual(await call('conversation-cards',{...query,etag:first.etag}),{...query,etag:first.etag,focus,unchanged:true});
+  focus = { card: 'Sol Ring', seq: 1 };
+  const focused = await call('conversation-cards', {...query, etag:first.etag});
+  assert.notEqual(focused.etag, first.etag);
+  assert.deepEqual(focused.focus, focus);
+
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(warm,[['Sol Ring']]);
+  assert.deepEqual((await call('search',{q:'Sol'})).results.map(r=>r.en_name),['Sol Ring','Sol Grail']);
+  assert.equal((await call('card',{name:'Sol Ring'})).card.color_identity,'C');
+  vault.version++; vault.dictionary[0].in_vault_hint = 'owned';
+  assert.equal((await call('conversation-cards',{...query,etag:first.etag})).cards[0].in_vault_hint,'owned');
+});
+
+test('更换中文印刷清除旧卡图，更换英文印刷移除旧 ID 白名单', async t => {
+  const {store} = setup(t, assert.fail);
+  const record = {
+    card:{id, en_name:'Sol Ring', color_identity:'C'},
+    images:{en:[uris('en').normal], zh:[uris('zh-old').normal]},
+  };
+  store.writeCard(record);
+  store.writeImage(id + '_0_zh.jpg', Buffer.from('old print'));
+  store.writeCard({...record, images:{...record.images, zh:[uris('zh-new').normal]}});
+  assert.equal(store.readImage(id + '_0_zh.jpg'), null);
+  assert.equal(store.imageSource(id, 0, 'zh'), uris('zh-new').normal);
+  const newId = '00000000-1234-5678-abcd-000000000002';
+  store.writeCard({...record, card:{...record.card, id:newId}});
+  assert.equal(store.imageSource(id, 0, 'en'), null);
+  assert.equal(store.imageSource(newId, 0, 'en'), uris('en').normal);
+});
+
+test('LRU 遍历后另一进程已删除图片或数据时视为未命中', async t => {
+  const {store,dir} = setup(t,assert.fail,8);
+  const fs = (await import('node:fs')).default;
+  const {syncBuiltinESMExports} = await import('node:module');
+  const original = fs.readdirSync;
+  const imageDir = join(dir,'images');
+  store.writeImage('a.jpg',Buffer.alloc(4));
+  fs.readdirSync = function(path,...args) {
+    const names = original.call(this,path,...args);
+    if (path === imageDir && names.includes('a.jpg')) rmSync(join(imageDir,'a.jpg'));
+    return names;
+  };
+  syncBuiltinESMExports();
+  try {
+    store.writeImage('b.jpg',Buffer.alloc(8));
+    assert.equal(store.readImage('a.jpg'),null);
+    assert.equal(store.readCard('已删除的数据'),null);
+    assert.equal(store.readImage('b.jpg').length,8);
+  } finally {
+    fs.readdirSync = original;
+    syncBuiltinESMExports();
+  }
+});

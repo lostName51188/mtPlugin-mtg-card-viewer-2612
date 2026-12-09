@@ -1,0 +1,82 @@
+[
+  {
+    "title": "加速与抓牌",
+    "steps": [
+      "雅·修特拉起手有阳光戒和 Ancient Tomb，第二回合能否先下韵律研读？",
+      "我会留 Rhystic Study，息事宁人 (Smothering Tithe) 慢一回合。手里有「古墓」也要考虑对手。",
+      "顺便排查那个小工具。\nFlash 是弹窗样式，Opt 是设置页缩写；按 Cancel 会回到首页，再点 Reset 恢复布局。"
+    ],
+    "expected": [
+      "Sol Ring",
+      "Ancient Tomb",
+      "Rhystic Study",
+      "Smothering Tithe"
+    ]
+  },
+  {
+    "title": "双面地",
+    "steps": [
+      "这一格换成 Sea Gate Restoration // Sea Gate, Reborn，起手缺地就横进。Bala Ged Recovery 也能当绿源。",
+      "我倾向留下 Sea Gate Restoration。另一格放 [[Mystic Remora]]，或者 [克撒传 (Urza’s Saga)](http://127.0.0.1:41731/?card=Urza%27s%20Saga)。"
+    ],
+    "expected": [
+      "Sea Gate Restoration // Sea Gate, Reborn",
+      "Bala Ged Recovery // Bala Ged Sanctuary",
+      "Mystic Remora",
+      "Urza's Saga"
+    ]
+  },
+  {
+    "title": "贴表",
+    "steps": [
+      "下面是测试过的小包，括号里是系列。\n```txt\n1x Arcane Signet (ELD)\n1 Sol Ring\n1 Opt\n1 Flash\n1x Demonic Tutor\n```\n更换这几格后我会再跑一次。",
+      "这是导出脚本的一段：\n```js\nconst old = [\"Black Lotus\", \"Fear\", \"Time\"];\n```\n测试文件放在 file:///tmp/Entomb/Stasis.json"
+    ],
+    "expected": [
+      "Arcane Signet",
+      "Sol Ring",
+      "Opt",
+      "Flash",
+      "Demonic Tutor"
+    ]
+  },
+  {
+    "title": "坟场组合",
+    "steps": [
+      "先用 Entomb 找目标，再以 Reanimate 拉回。对面保留了 {U}，抉择是这里要处理的牌吗？",
+      "我说的是反击，不是抓牌。Necropotence 和 Tarmogoyf 我都想保留；Stasis 是备选。",
+      "提示文档挪到 https://example.com/Flash/Cancel，不用管。"
+    ],
+    "expected": [
+      "Entomb",
+      "Reanimate",
+      "Opt",
+      "Necropotence",
+      "Tarmogoyf",
+      "Stasis"
+    ]
+  },
+  {
+    "title": "互动位",
+    "steps": [
+      "- **Cancel**：三费反击，同色竞争大。\n- `Reset`：只在对手回合试。\n- 直觉：找三件时再考虑。",
+      "我会先换入 Opt（抉择）。牌表另一张是繁体別名「神秘印魚」，能早点补手。",
+      "```json\n{\"candidate\":\"Demonic Tutor\"}\n```\n这段只作格式示例。"
+    ],
+    "expected": [
+      "Cancel",
+      "Reset",
+      "Intuition",
+      "Opt",
+      "Mystic Remora"
+    ]
+  },
+  {
+    "title": "日常",
+    "steps": [
+      "凭直觉我觉得不用预约，不过挺好奇他们今天什么时候收摊。",
+      "原来的优惠券已经失效了，别为这种抉择费神。我得先告辞了，周末再聊。"
+    ],
+    "expected": []
+  }
+]

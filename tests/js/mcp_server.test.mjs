@@ -1,0 +1,125 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { openClient } from './stdio_client.mjs';
+import { CacheStore } from '../../plugins/mtg-card-viewer/core/cache_store.mjs';
+
+const id = '00000000-1234-5678-abcd-000000000001';
+function fixture(t) {
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(),'wb-mcp-'))), repo = join(tmp,"测试 (O'Brien)");
+  mkdirSync(repo); t.after(()=>rmSync(tmp,{recursive:true,force:true}));
+  const project = createHash('sha256').update(repo).digest('hex').slice(0,12);
+  const cache = join(tmp,'cache'), store = new CacheStore(join(cache,project));
+  store.writeCatalog(['Sol Ring']);
+  store.writeCard({savedAt:Date.now(),zhChecked:true,images:{en:[],zh:[]},
+    card:{id,en_name:'Sol Ring',zh_name:'阳光戒',faces:[{name:'Sol Ring',oracle_text:'Add {C}{C}.'}]}});
+  store.addAliases({'阳光戒':'Sol Ring'});
+  const ruling = 'An English ruling.';
+  store.writeRulings(id,[{published_at:'2025-01-01',comment:ruling,source:'wotc'}]);
+  const translationKey = createHash('sha1').update(JSON.stringify({v:1,kind:'rulings',cardName:'Sol Ring',texts:[ruling]})).digest('hex');
+  store.writeTranslation(translationKey,['中文裁定']);
+  return {tmp,repo,project,env:{CODEBUDDY_PROJECT_DIR:'',CLAUDE_PROJECT_DIR:'',CODEBUDDY_SESSION_ID:'',CLAUDE_SESSION_ID:'',
+    WORKBUDDY_MTG_CACHE_DIR:cache,MTG_TRANSLATE_API_KEY:'',OPENAI_API_KEY:'',MTG_TRANSLATE_OPENAI_API_KEY:'',GEMINI_API_KEY:'',GOOGLE_API_KEY:''}};
+}
+test('WorkBuddy 环境自动绑定项目真实路径并按宿主会话保存提及', async t => {
+  const {tmp, repo, env} = fixture(t);
+  const workspace = join(tmp, 'workspace-link');
+  symlinkSync(repo, workspace, 'dir');
+  const client = openClient(t, {cwd: tmp, env: {
+    ...env, CODEBUDDY_PROJECT_DIR: workspace, CLAUDE_PROJECT_DIR: tmp,
+    CODEBUDDY_SESSION_ID: '  wb-session-42  ', CLAUDE_SESSION_ID: 'other-session',
+  }});
+  await client.init();
+  assert.equal((await client.call('mtg_vault_status')).workspace_dir, repo);
+  const result = await client.call('mtg_record_mentions', {cards: ['Sol Ring']});
+  const expectedProject = createHash('sha256').update(realpathSync(workspace)).digest('hex').slice(0, 12);
+  assert.equal(result.project_id, expectedProject);
+  const file = join(env.WORKBUDDY_MTG_CACHE_DIR, expectedProject, 'sessions', 'wb-session-42.json');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).cards[0].en_name, 'Sol Ring');
+});
+test('真实 stdio 初始化、链接、建册与库存变化，原面板及项目保持有效', async t=>{
+  const {tmp,repo,project,env} = fixture(t);
+  const client = openClient(t,{cwd:tmp,env:{...env,WORKBUDDY_WORKSPACE_DIR:tmp},roots:[{uri:pathToFileURL(repo).href}]});
+  assert.equal((await client.init()).protocolVersion,'2024-11-05');
+  assert.deepEqual((await client.rpc('ping')).result,{});
+  const {tools} = (await client.rpc('tools/list')).result;
+  assert.equal(new Set(tools.map(t=>t.name)).size,6);
+  assert.equal((await client.rpc('unknown')).error.code,-32601);
+  assert.equal((await client.rpc('tools/call',{name:'mtg_lookup_card',arguments:{}})).error.code,-32602);
+  client.send({method:'notifications/cancelled',params:{requestId:999}});
+  const before = await client.call('mtg_vault_status');
+  assert.equal(before.project_id,project); assert.equal(before.vault_initialized,false);
+  assert.equal(before.workspace_dir,repo); assert.equal(before.workspace_confirmation_required,true);
+  assert.equal(before.vault_mode,'uninitialized'); assert.equal(before.python_available,true);
+  const page = await (await fetch(before.viewer_url)).text();
+  const token = page.match(/name="viewer-token" content="([a-f0-9]{64})"/)[1];
+  const api = async path=>(await fetch(before.base_url+'/api/'+path,{headers:{'X-Viewer-Token':token}})).json();
+  const uninitializedHealth = await api('health');
+  const open = await client.call('mtg_open_viewer',{card:'阳光戒',cards:['Sol Ring']});
+  const panel = before.base_url + '/?project=' + project;
+  assert.equal(open.viewer_url, panel);
+  assert.equal(open.panel_url, panel);
+  assert.deepEqual(open.card_links, [{ en_name: 'Sol Ring', zh_name: '阳光戒', url: panel,
+    direct_url: before.base_url + '/?card=Sol+Ring&project=' + project }]);
+  assert.deepEqual((await api('conversation-cards')).focus, { card: 'Sol Ring', seq: 1 });
+  assert.equal((await api('conversation-cards')).cards[0].mentions,1);
+  assert.equal((await client.call('mtg_record_mentions',{cards:['Sol Ring']})).card_links[0].url,open.viewer_url);
+  const batch = await client.call('mtg_open_viewer', { cards: ['Counterspell', 'Brainstorm'] });
+  assert.ok(batch.card_links.every(link => link.url === panel));
+  assert.deepEqual((await api('conversation-cards')).focus, { card: 'Counterspell', seq: 2 });
+  const lookup = await client.call('mtg_lookup_card',{card:'Sol Ring'});
+  assert.equal(lookup.panel_url, panel);
+  assert.equal(lookup.viewer_url, panel);
+  assert.deepEqual((await api('conversation-cards')).focus, { card: 'Sol Ring', seq: 3 });
+  assert.equal(lookup.vault.vault_initialized,false);assert.equal(lookup.rulings_count,1);
+  assert.equal((await client.call('mtg_get_rulings',{card:'Sol Ring'})).rulings[0].comment_zh,'原文无中文，AI 翻译\n中文裁定');
+  assert.equal((await api('conversation-cards')).cards[0].mentions,4);
+  assert.deepEqual((await api('conversation-cards')).focus, { card: 'Sol Ring', seq: 4 });
+  const pasted = await fetch(before.base_url+'/api/mentions/extract?project='+project,{
+    method:'POST', headers:{'X-Viewer-Token':token,'Content-Type':'application/json'},
+    body:JSON.stringify({text:'在这套牌里用阳光戒 (Sol Ring)。'}),
+  });
+  assert.equal(pasted.status,200);
+  assert.equal((await pasted.json()).cards[0].en_name,'Sol Ring');
+  assert.equal((await api('conversation-cards')).cards[0].mentions,5);
+  const [cmd,...prefix] = before.write_command_prefix;
+  function engine(args) {
+    const result = execFileSync(cmd,[...prefix,...args,'--agent','WorkBuddy','--reason','离线测试','--json'],{encoding:'utf8'});
+    assert.equal(JSON.parse(result).ok,true);
+  }
+  engine(['init']);
+  const after = await client.call('mtg_vault_status');
+  assert.equal(after.project_id,before.project_id); assert.equal(after.viewer_url,before.viewer_url);
+  assert.equal(after.workspace_dir,repo); assert.equal(after.workspace_confirmation_required,false);
+  assert.equal(after.vault_initialized,true); assert.equal(after.vault_mode,'project');
+  engine(['precon','add','Sol Ring','--source','测试预组','--bucket','神器与无色','--color-identity','C']);
+  const stock = await api('stock?name=Sol+Ring');
+  assert.equal(stock.vault_initialized,true); assert.equal(stock.found,true); assert.equal(stock.owned,false);
+  const inventory = await client.call('mtg_vault_search',{query:'Sol Ring',within_colors:'C'});
+  assert.match(inventory.results[0].label,/可能存在.*测试预组/);
+  for (const health of [uninitializedHealth, await api('health')]) {
+    assert.deepEqual(Object.keys(health).sort(),['ok','project_id','vault_initialized','vault_mode','catalog_count','vault_dict_count','translator_configured','translator_provider'].sort());
+    assert.equal(JSON.stringify(health).includes(tmp),false);
+  }
+});
+test('无工作区时返回参数错误，同一进程可用有效 repo_dir 重试并启动面板', async t => {
+  const {repo, tmp, env, project} = fixture(t);
+  const client = openClient(t, {cwd: repo, env});
+  assert.equal((await client.init('unknown')).protocolVersion, '2025-03-26');
+  for (const args of [{}, {repo_dir: 'relative'}, {repo_dir: join(tmp, 'absent')}]) {
+    const {error} = await client.rpc('tools/call', {name: 'mtg_vault_status', arguments: args});
+    assert.equal(error.code, -32602);
+    assert.match(error.message, /必须先设定一个工作区\/项目目录并与用户确认.*存在的项目绝对目录 repo_dir/);
+  }
+  const status = await client.call('mtg_vault_status', {repo_dir: repo});
+  assert.equal(status.workspace_dir, repo);
+  assert.equal(status.project_id, project);
+  assert.equal(status.vault_mode, 'uninitialized');
+  assert.equal((await client.call('mtg_open_viewer')).panel_url, status.panel_url);
+  assert.equal((await fetch(status.panel_url)).status, 200);
+});

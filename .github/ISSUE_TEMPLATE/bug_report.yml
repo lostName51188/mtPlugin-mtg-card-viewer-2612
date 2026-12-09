@@ -1,0 +1,31 @@
+name: Bug Report
+description: 反馈查牌、面板聚焦、裁定翻译或项目牌册引擎问题
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰描述实际现象与预期行为
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. WorkBuddy 中输入 ...
+        2. 点击 ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: 运行环境（请先脱敏，切勿贴出真实路径或 API Key）
+      placeholder: |
+        - OS: macOS / Linux / Windows
+        - WorkBuddy 版本: 5.12.3
+        - 插件版本: 1.1.0
+        - Node / Python 版本:
+    validations:
+      required: true

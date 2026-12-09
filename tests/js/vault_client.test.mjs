@@ -1,0 +1,146 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { VaultClient, detectPython, buildWriteCommandPrefixes, isInitialized } from '../../plugins/mtg-card-viewer/core/vault_client.mjs';
+
+function setup(t) {
+  const dir = mkdtempSync(join(tmpdir(),'mtg-cli-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const path = join(dir,'python-fixture');
+  mkdirSync(join(dir,'.mtg-vault'));
+  writeFileSync(join(dir,'.mtg-vault.json'),'{}');
+  writeFileSync(join(dir,'.mtg-vault/vault.sqlite3'),'fixture');
+  writeFileSync(path, [
+    '#!' + process.execPath,
+    "const fs = require('node:fs'), path = require('node:path');",
+    "const dir = path.dirname(process.argv[1]), args = process.argv.slice(5);",
+    "fs.appendFileSync(dir+'/calls', JSON.stringify(args)+'\\n');",
+    "const data = JSON.parse(fs.readFileSync(dir+'/fixture.json'));",
+    "if (args.pop() !== '--json') process.exit(2);",
+    "const key = args.join(' ');",
+    "if (!Object.hasOwn(data,key)) process.exit(2);",
+    "console.log(JSON.stringify({ok:true,data:data[key]}));",
+  ].join('\n'),{mode:0o700});
+  const inventory = 'inventory search  --scope all';
+  const row = (en_name,location,extra) => ({en_name,location,zh_name:'测试牌*',color_identity:'U',...extra});
+  const data = {
+    'deck list': [{deck_id:'01',title:'本人牌组',short_name:'我的',author:'我',is_owner_deck:1},
+      {deck_id:'02',title:'朋友牌组',short_name:'朋友',author:'乙',is_owner_deck:0}],
+    [inventory]: [], [inventory+' --gc']:[{en_name:'Owned'}],
+  };
+  for (const name of ['Owned','Proxy','Maybe','Friend']) data[inventory].push(row(name,'deck_cards',{deck_id:'02',physical_status:'genuine'}));
+  for (const name of ['Owned','Proxy','Maybe']) data[inventory].push(row(name,'precon_maybe_items',{}));
+  for (const name of ['Owned','Proxy']) data[inventory].push(row(name,'idle_proxies',{qty:1}));
+  data[inventory].push(row('Owned','binder_items',{qty:1}),row('None','in_transit_items',{status:'arrived'}),
+    row('Genuine','deck_cards',{deck_id:'01',physical_status:'genuine'}),
+    row('DeckProxy','deck_cards',{deck_id:'01',physical_status:'proxy'}),
+    row('DeckTransit','deck_cards',{deck_id:'01',physical_status:'in_transit'}),row('Ordered','in_transit_items',{status:'ordered'}));
+  data['card lookup Fear'] = {card:{en_name:'Fear of Death'}};
+  data['card lookup Time'] = {ambiguous:true,card:{en_name:'Time'}};
+  data['card lookup Front'] = {card:{en_name:'Front // Back',color_identity:'UR',is_game_changer:1},
+    deck_cards:['genuine','proxy','in_transit','untracked'].map(physical_status => ({physical_status,deck_id:'01'}))
+      .concat([{deck_id:'02',physical_status:'genuine'}]),
+    in_transit_items:['ordered','arrived','cancelled'].map(status => ({status})), binder_items:[]};
+  data['card lookup Friend'] = {card:{en_name:'Friend'},deck_cards:[{deck_id:'02',physical_status:'genuine'}]};
+  const save = () => writeFileSync(join(dir,'fixture.json'), JSON.stringify(data));
+  save();
+  return {client:new VaultClient(dir,{python:{cmd:path,prefixArgs:[]}}), data, inventory, save, calls:() => readFileSync(join(dir,'calls'),'utf8').trim().split('\n').map(JSON.parse)};
+}
+
+test('严格牌名、ambiguous、正面名和资产分组', async t => {
+  const {client} = setup(t);
+  for (const name of ['Fear','Time']) assert.equal((await client.lookupCard(name)).found,false);
+  const v = await client.lookupCard('Front');
+  assert.equal(v.owned,true); assert.equal(v.color_identity,'UR'); assert.equal(v.is_game_changer,true);
+  assert.deepEqual(v.own_deck_cards.map(r=>r.physical_status),['genuine','proxy','in_transit','untracked']);
+  assert.equal(v.own_deck_cards[0].deck_title,'本人牌组');
+  assert.equal(v.friend_deck_cards[0].deck_short_name,'朋友');
+  assert.equal(v.friend_deck_cards[0].deck_author,'乙');
+  assert.deepEqual(v.in_transit_items,[{status:'ordered'}]);
+  assert.equal((await client.lookupCard('Friend')).owned,false);
+});
+test('五级互斥提示、10 秒缓存与手动刷新 L1', async t => {
+  const {client,data,inventory,save,calls} = setup(t);
+  await client.refresh();
+  const hints = () => Object.fromEntries(client.dictionary.map(row=>[row.en_name,row.in_vault_hint]));
+  assert.deepEqual(hints(),{Owned:'owned',Proxy:'proxy_or_transit',Maybe:'precon_maybe',Friend:'friend_deck_only',
+    None:'none',Genuine:'owned',DeckProxy:'proxy_or_transit',DeckTransit:'proxy_or_transit',Ordered:'proxy_or_transit'});
+  assert.equal(client.dictionary[0].zh_name,'测试牌');
+  await client.lookupCard('Friend');
+  data[inventory].push({en_name:'Friend',location:'binder_items',qty:1});
+  data['card lookup Friend'].binder_items = [{qty:1}];
+  save();
+  assert.equal((await client.lookupCard('Friend')).owned,false);
+  assert.equal((await client.lookupCard('Friend',{refresh:true})).owned,true);
+  assert.equal(hints().Friend,'owned');
+  assert.equal(calls().filter(args=>args[0]==='deck').length,2);
+  assert.equal(calls().filter(args=>args[0]==='card').length,2);
+});
+test('CLI 不可用时返回独立资产错误', async t => {
+  const {client} = setup(t);
+  client.python = null;
+  const result = await client.lookupCard('Sol Ring');
+  assert.equal(result.found,false); assert.equal(result.owned,false); assert.ok(result.error);
+});
+
+test('解释器逐级探测与 Windows 启动器参数', async () => {
+  const calls = [];
+  const python = await detectPython({platform:'win32', env:{MTG_PYTHON:'preferred', WORKBUDDY_CONFIG_DIR: join(tmpdir(), 'nonexistent-wb-dir')}, execute:async(cmd,args)=>{
+    calls.push([cmd,args]);
+    if (cmd === 'preferred') throw Error('missing');
+    return {stdout:cmd === 'py' ? 'Python 3.11.2' : 'Python 3.9.9'};
+  }});
+  assert.deepEqual(calls,[['preferred',['--version']],['python3',['--version']],['py',['-3','--version']]]);
+  assert.deepEqual(python,{cmd:'py',prefixArgs:['-3']});
+  const repo = "/tmp/中文 项目 (O'Brien)";
+  const prefixes = await buildWriteCommandPrefixes(repo,python);
+  const argv = prefixes.write_command_prefix;
+  assert.deepEqual(argv.slice(0,2),['py','-3']);
+  assert.deepEqual(argv.slice(-2),['--repo-dir',repo]);
+  assert.match(argv[2], /engine[/\\]mtg_cards\.py$/);
+  if (process.platform !== 'win32') {
+    const {execFileSync} = await import('node:child_process');
+    const actual = execFileSync('sh',['-c','set -- '+prefixes.write_command_shell_prefix+'; printf "%s\\n" "$@"'],{encoding:'utf8'});
+    assert.deepEqual(actual.trimEnd().split('\n'),argv);
+  }
+});
+test('未建册实时感知与结构化未命中，与显示语言无关', async t => {
+  const dir = mkdtempSync(join(tmpdir(),'wb-vault-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  let code = 'CARD_NOT_FOUND';
+  const client = new VaultClient(dir,{python:{cmd:'python',prefixArgs:[]}, execute:async(_,args)=>{
+    if (args.includes('lookup')) throw Object.assign(Error(),{stdout:JSON.stringify({ok:false,data:{error_code:code},errors:['任意消息']})});
+    return {stdout:JSON.stringify({ok:true,data:[]})};
+  }});
+  assert.equal((await client.lookupCard('Test')).vault_initialized,false);
+  mkdirSync(join(dir,'.mtg-vault')); writeFileSync(join(dir,'.mtg-vault.json'),'{}');
+  writeFileSync(join(dir,'.mtg-vault/vault.sqlite3'),'');
+  assert.equal(isInitialized(dir),true);
+  assert.equal((await client.lookupCard('Test')).error,undefined);
+  code = 'ANOTHER_ERROR';
+  assert.equal((await client.lookupCard('Other')).error,'任意消息');
+});
+
+test('detectPython 优先探测 WorkBuddy 内置 binaries/python/versions/current', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-py-detect-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const verDir = join(dir, 'binaries/python/versions/3.13.12/bin');
+  mkdirSync(verDir, { recursive: true });
+  writeFileSync(join(dir, 'binaries/python/versions/current'), '3.13.12\n');
+  const pyBin = join(verDir, 'python3');
+  writeFileSync(pyBin, '#!/bin/sh\n');
+  const calls = [];
+  const res = await detectPython({
+    env: { WORKBUDDY_CONFIG_DIR: dir },
+    platform: 'darwin',
+    execute: async (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === pyBin) return { stdout: 'Python 3.13.12\n', stderr: '' };
+      throw new Error('unexpected');
+    },
+  });
+  assert.deepEqual(res, { cmd: pyBin, prefixArgs: [] });
+  assert.equal(calls[0][0], pyBin);
+});

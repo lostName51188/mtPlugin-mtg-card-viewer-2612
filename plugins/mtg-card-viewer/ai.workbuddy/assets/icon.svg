@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>MTG 查牌与项目牌册</title>
+  <rect width="128" height="128" rx="24" fill="#102840"/>
+  <g stroke="#edc777" stroke-width="4" stroke-linejoin="round">
+    <rect x="31" y="23" width="56" height="80" rx="7" transform="rotate(-15 59 63)" fill="#214764"/>
+    <rect x="44" y="22" width="56" height="82" rx="7" fill="#245579"/>
+    <path d="M72 39l5 14 12 8-12 8-5 14-5-14-12-8 12-8z" fill="#edc777" stroke="none"/>
+    <path d="M58 91h28" stroke-linecap="round"/>
+  </g>
+</svg>

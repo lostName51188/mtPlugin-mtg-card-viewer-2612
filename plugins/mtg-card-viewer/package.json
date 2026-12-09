@@ -1,0 +1,9 @@
+{
+  "name": "mtg-card-viewer",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  }
+}

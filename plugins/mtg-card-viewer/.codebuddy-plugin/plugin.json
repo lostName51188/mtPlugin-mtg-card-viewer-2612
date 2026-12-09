@@ -1,0 +1,52 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "mtg-card-viewer",
+  "version": "1.1.0",
+  "description": "万智牌查牌、官方裁定 AI 简体中文翻译与项目内牌册管理。",
+  "author": {
+    "name": "MageTech Studio",
+    "url": "https://github.com/magetechstudio-GH"
+  },
+  "homepage": "https://github.com/magetechstudio-GH/mtPlugin-mtg-card-viewer-2612",
+  "repository": "https://github.com/magetechstudio-GH/mtPlugin-mtg-card-viewer-2612",
+  "license": "MIT",
+  "keywords": [
+    "mtg",
+    "magic-the-gathering",
+    "commander",
+    "edh",
+    "workbuddy",
+    "mcp",
+    "scryfall"
+  ],
+  "extensions": {
+    "ai.workbuddy": {
+      "schemaVersion": "1.0.0",
+      "display": {
+        "displayName": {
+          "zh": "MTG 查牌与项目牌册",
+          "en": "MTG Card Viewer & Vault"
+        },
+        "description": {
+          "zh": "查看万智牌卡图、卡面规则和官方裁定。卡面优先显示官方中文印刷，缺中文时显示英文 Oracle。官方裁定支持 AI 简体中文翻译。可在项目内管理本人与牌友套牌。",
+          "en": "View MTG card images, official Chinese card text or English Oracle text, and optional AI translations of official rulings into Simplified Chinese. Manage personal and friend decks locally inside your project."
+        }
+      },
+      "connectors": [
+        {
+          "id": "mtg-card-viewer.mtg-card-viewer",
+          "name": "mtg-card-viewer",
+          "displayName": {
+            "zh": "MTG 查牌服务",
+            "en": "MTG Card Viewer"
+          },
+          "description": {
+            "zh": "本地查牌面板、Scryfall 规则裁定查询与项目牌册状态只读接口。",
+            "en": "Local MTG card viewer, Scryfall rules/rulings lookup, and project vault status tools."
+          },
+          "provider": "mtg-card-viewer-local"
+        }
+      ]
+    }
+  }
+}

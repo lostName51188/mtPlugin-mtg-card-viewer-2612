@@ -1,0 +1,16 @@
+name: Feature Request
+description: 提议新功能（例如新数据源接入、构筑辅助或面板交互增强）
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 期望解决的场景与目标
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案或参考资料
+    validations:
+      required: false
