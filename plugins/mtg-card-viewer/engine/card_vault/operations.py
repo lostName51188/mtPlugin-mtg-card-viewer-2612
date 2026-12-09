@@ -1,11 +1,12 @@
 """Inventory movements. The CLI owns the enclosing transaction."""
 import json
 import re
+import secrets
 from pathlib import Path
 
 from .colors import normalize_color_identity
-from .config import VaultError, BUCKETS, CATEGORIES, GC, filename
-from .db import now, one, put, rows
+from .config import VaultError, BUCKETS, CATEGORIES, GC, filename, safe_stem, DECK_ID_RE, DECK_PREFIX_RE
+from .db import meta, set_meta, now, one, put, rows
 from .catalog import catalog
 from .formats import infer_bucket, txt_entries
 from .queries import deck, lookup, resolve
@@ -120,15 +121,33 @@ def add_proxy(conn, name, qty, notes=""):
 
 def order(conn, name, qty, did=None, note=""):
     qty = positive(qty)
+    origin = dict(created_at=now())
     if did is not None:
-        existing = one(conn, "SELECT * FROM in_transit_items WHERE en_name=? AND target_deck_id=? AND status='ordered'",
+        existing = one(conn, "SELECT * FROM in_transit_items WHERE en_name=? AND target_deck_id=? AND status='ordered' ORDER BY id",
                        (name, did))
-        if existing:
-            update(conn, "in_transit_items", dict(qty=existing["qty"]+qty, note=merge_text(existing["note"], note),
-                                                  updated_at=now()), "id=?", (existing["id"],))
-            return existing["id"]
+        target_id = existing.get("id")
+        remaining = qty
+        qty += existing.get("qty", 0)
+        for source in rows(conn, "SELECT * FROM in_transit_items WHERE en_name=? "
+                           "AND target_deck_id IS NULL AND status='ordered' ORDER BY id", (name,)):
+            take = min(remaining, source["qty"])
+            note = merge_text(note, source["note"])
+            if take < source["qty"]:
+                update(conn, "in_transit_items", dict(qty=source["qty"]-take, updated_at=now()), "id=?", (source["id"],))
+                origin = dict(created_at=source["created_at"], status_label=source["status_label"])
+            elif target_id is None:
+                target_id = source["id"]
+            else:
+                conn.execute("DELETE FROM in_transit_items WHERE id=?", (source["id"],))
+            remaining -= take
+            if not remaining:
+                break
+        if target_id is not None:
+            update(conn, "in_transit_items", dict(target_deck_id=did, qty=qty,
+                   note=merge_text(existing.get("note", ""), note), updated_at=now()), "id=?", (target_id,))
+            return target_id
     put(conn, "in_transit_items", dict(en_name=name, qty=qty, target_deck_id=did, note=note,
-        created_at=now(), updated_at=now()))
+        updated_at=now(), **origin))
     return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
 
@@ -144,7 +163,7 @@ def release(conn, d, s, q, dest, reason):
     if not d["is_owner_deck"]:
         return
     if status == "genuine" and dest == "remove" and not reason.strip():
-        raise ValueError("--out-dest remove 需要 --reason")
+        raise ValueError("移除正版槽位需要 --reason")
     if status == "in_transit":
         if dest not in (None, "remove", "binder"):
             raise ValueError("在途牌只能取消或解除绑定")
@@ -335,20 +354,155 @@ def transit(conn, args, command):
 IMPORT_SOURCES = ("new", "binder", "proxy_new", "idle_proxy", "in_transit")
 
 
+def generate_deck_id(conn):
+    while True:
+        did = "dk_" + secrets.token_hex(4)
+        if not one(conn, "SELECT deck_id FROM decks WHERE deck_id=?", (did,)):
+            return did
+
+
+def deck_names(did, title):
+    if not title:
+        raise ValueError("标题不能为空")
+    if did.startswith("dk_"):
+        return title, title, filename(f"{did}_{safe_stem(title)}.md", ".md")
+    label = title.removeprefix(did + " ")
+    title = did + " " + label
+    return title, label, filename(title + ".md", ".md")
+
+
+def next_position(conn):
+    return conn.execute("SELECT coalesce(max(binder_section_order),0)+1 FROM decks").fetchone()[0]
+
+
+def resolve_sources(conn, raw, names, default, owner, *, require_all=False):
+    if not isinstance(raw, dict):
+        raise ValueError("source-json 需要牌名与来源的对象")
+    sources = {resolve(conn, n): source for n, source in raw.items()}
+    if sources.keys() - names or any(v not in IMPORT_SOURCES for v in sources.values()):
+        raise ValueError("source-json 含无效牌名或来源")
+    missing = names - sources.keys()
+    if owner and not default and missing:
+        overlap = sorted(n for n in missing if item(conn, "binder_items", n))
+        if overlap:
+            raise VaultError("BINDER_OVERLAP", "请声明卡本重叠牌的来源：" + "、".join(overlap), overlap=overlap)
+        if require_all:
+            raise ValueError("请提供 --default-source 或用 --source-json 补全：" + "、".join(sorted(missing)))
+    return {n: sources.get(n, default or "new") for n in names}
+
+
+def owner_sources(conn, args, slots):
+    raw = json.loads(args.source_json.read_text(encoding="utf-8")) if args.source_json else {}
+    return resolve_sources(conn, raw, {s["en_name"] for s in slots}, args.default_source, True, require_all=True)
+
+
+def target_author(args, default):
+    if args.friend is not None:
+        if args.friend.strip() in ("", "本人"):
+            raise ValueError("--friend 需要牌友姓名")
+        return args.friend.strip()
+    if args.author is not None and not args.author.strip():
+        raise ValueError("--author 不能为空")
+    return "本人" if args.owner else (args.author or default).strip()
+
+
+def deck_rows(conn, did):
+    return rows(conn, "SELECT * FROM deck_cards WHERE deck_id=? ORDER BY rowid", (did,))
+
+
+def deck_copy(conn, args):
+    src = deck(conn, args.deck_id)
+    slots = deck_rows(conn, src["deck_id"])
+    did = args.deck_id = generate_deck_id(conn)
+    title, label, note = deck_names(did, (args.title or f"{src['title']}（副本）").strip())
+    author = target_author(args, "参考副本" if src["is_owner_deck"] else src["author"])
+    owner = int(author == "本人")
+    if not owner and (args.default_source or args.source_json):
+        raise ValueError("牌友副本不能指定实体来源")
+    sources = owner_sources(conn, args, slots) if owner else {}
+    fields = {k: getattr(args, k) if getattr(args, k) is not None else src[k]
+              for k in ("colors", "bracket", "group_tag", "notes_markdown")}
+    put(conn, "decks", dict(**fields, deck_id=did, title=title, author=author, is_owner_deck=owner,
+        short_name=(args.short_name or title).strip(), binder_short_label=(args.binder_short_label or label).strip(),
+        note_filename=note, repo_txt_file=filename(f"{did}_{safe_stem(title)}.txt", ".txt"),
+        deck_layout_mode=src["deck_layout_mode"], num_commanders=src["num_commanders"],
+        binder_section_order=next_position(conn) if owner else None, updated_at=now()))
+    target = deck(conn, did)
+    for s in slots:
+        name = s["en_name"]
+        status = acquire(conn, target, name, s["qty"], sources[name]) if owner else "untracked"
+        put(conn, "deck_cards", {**s, "deck_id": did, "physical_status": status})
+    if src["deck_id"] not in args.reason:
+        args.reason = (args.reason + f" [copy from {src['deck_id']}]").strip()
+    args.preserve_binder_date = not owner
+    return dict(deck_id=did, source_deck_id=src["deck_id"], title=title, author=author,
+                is_owner_deck=owner, preview_deck_id_ephemeral=args.dry_run)
+
+
+def deck_meta(conn, args):
+    d = deck(conn, args.deck_id)
+    did = args.deck_id = d["deck_id"]
+    slots = deck_rows(conn, did)
+    author = target_author(args, d["author"])
+    owner = int(author == "本人")
+    was_owner = d["is_owner_deck"]
+    taking = not was_owner and owner
+    releasing = was_owner and not owner
+    if (args.release_to and not releasing) or ((args.source_json or args.default_source) and not taking):
+        raise ValueError("结算参数与归属变更方向不符")
+    fields = {k: getattr(args, k) for k in ("short_name", "binder_short_label", "group_tag", "colors",
+              "bracket", "notes_markdown", "binder_intro_note") if getattr(args, k) is not None}
+    if args.title is not None:
+        title, label, note = deck_names(did, args.title.strip())
+        fields.update(title=title, note_filename=note)
+        if args.binder_short_label is None and d["binder_short_label"] in (d["title"], d["title"].removeprefix(did+" ")):
+            fields["binder_short_label"] = label
+    if author != d["author"]:
+        fields["author"] = author
+        yaml = meta(conn, "yaml:"+did)
+        if yaml:
+            pattern = r"(?m)^([ \t]*- 作者/)" + re.escape(d["author"]) + r"(?=[ \t]*$)"
+            set_meta(conn, "yaml:"+did, re.sub(pattern, lambda m: m[1]+author, yaml))
+    if releasing:
+        if not args.release_to:
+            raise ValueError("转为牌友需要 --release-to")
+        if args.release_to == "remove" and not args.reason.strip() and any(s["physical_status"] == "genuine" for s in slots):
+            raise ValueError("将本人套牌转为牌友且移除正版槽位需要提供 --reason")
+        for s in slots:
+            dest = "idle_proxy" if args.release_to == "binder" and s["physical_status"] == "proxy" else args.release_to
+            release(conn, d, s, s["qty"], dest, args.reason)
+        update(conn, "deck_cards", dict(physical_status="untracked"), "deck_id=?", (did,))
+        fields.update(is_owner_deck=0, binder_section_order=None)
+    if taking:
+        sources = owner_sources(conn, args, slots)
+        fields.update(is_owner_deck=1, binder_section_order=next_position(conn))
+    if not fields:
+        raise ValueError("请指定要更新的元数据")
+    update(conn, "decks", dict(**fields, updated_at=now()), "deck_id=?", (did,))
+    target = deck(conn, did)
+    if releasing:
+        conn.execute("DELETE FROM meta WHERE key=?", ("binder_order:"+did,))
+    if taking:
+        for s in slots:
+            status = acquire(conn, target, s["en_name"], s["qty"], sources[s["en_name"]])
+            update(conn, "deck_cards", dict(physical_status=status), "deck_id=? AND en_name=? AND role=?",
+                   (did, s["en_name"], s["role"]))
+    args.preserve_binder_date = not (was_owner or owner)
+    return {k: target[k] for k in ("deck_id", "title", "author", "is_owner_deck")}
+
+
 def deck_import(conn, args):
     from .deck_input import apply_metadata
-    used = {r[0] for r in conn.execute("SELECT deck_id FROM decks")}
-    did = args.deck_id.zfill(2)
-    if args.deck_id == "auto":
-        did = next((f"{i:02}" for i in range(1, 100) if f"{i:02}" not in used), "")
-    if not re.fullmatch(r"\d{2}", did) or did in used:
-        raise ValueError("需要未注册的两位套牌编号")
+    auto = args.deck_id == "auto"
+    did = generate_deck_id(conn) if auto else args.deck_id.lower().zfill(2)
+    if not DECK_ID_RE.fullmatch(did) or one(conn, "SELECT deck_id FROM decks WHERE deck_id=?", (did,)):
+        raise ValueError("需要未注册的套牌编号")
     args.deck_id = did
-    source_file = Path(args.file)
-    file = filename(args.repo_txt_file or did+"_"+re.sub(r"^\d{2}_", "", source_file.stem)+".txt", ".txt")
-    title = args.title or Path(file).stem.partition("_")[2]
-    if not title.startswith(did+" "):
-        title = did+" "+title
+    raw = DECK_PREFIX_RE.sub("", Path(args.file).stem).strip() or "deck"
+    file = filename(args.repo_txt_file or f"{did}_{safe_stem(raw)}.txt", ".txt")
+    base_title = raw if did.startswith("dk_") else DECK_PREFIX_RE.sub("", Path(file).stem)
+    title, label, note = deck_names(did, (args.title or base_title).strip())
+    short = (args.short_name or title).strip()
     if not file.startswith(did+"_"):
         raise ValueError("套牌文件名必须含相同编号")
     owner = args.author == "本人"
@@ -361,17 +515,12 @@ def deck_import(conn, args):
     if len(set(commanders)) != len(commanders) or not 1 <= len(commanders) <= 2 or not set(commanders) <= names:
         raise ValueError("主将必须在牌表内且为一至两张不同的牌")
     args.commanders = len(commanders)
-    sources = {resolve(conn, n): source for n, source in args.sources.items()}
-    if sources.keys() - names or any(v not in IMPORT_SOURCES for v in sources.values()):
-        raise ValueError("source-json 含无效牌名或来源")
-    overlap = sorted(n for n in names - sources.keys() if owner and not args.default_source and item(conn, "binder_items", n))
-    if overlap:
-        raise VaultError("BINDER_OVERLAP", "请声明卡本重叠牌的来源：" + "、".join(overlap), overlap=overlap)
-    position = conn.execute("SELECT coalesce(max(binder_section_order),0)+1 FROM decks").fetchone()[0]
-    put(conn, "decks", dict(deck_id=did, title=title, short_name=args.short_name or title, note_filename=filename(title+".md", ".md"),
+    sources = resolve_sources(conn, args.sources, names, args.default_source, owner)
+    position = next_position(conn)
+    put(conn, "decks", dict(deck_id=did, title=title, short_name=short, note_filename=note,
         repo_txt_file=file, author=args.author, is_owner_deck=int(owner), num_commanders=args.commanders, colors=args.colors,
         bracket=args.bracket, group_tag=args.group_tag, binder_section_order=position if owner else None,
-        binder_short_label=title.split(" ", 1)[1], notes_markdown=args.notes or "", updated_at=now()))
+        binder_short_label=short if did.startswith("dk_") else label, notes_markdown=args.notes or "", updated_at=now()))
     quantities = {}
     for name, q, _ in entries:
         quantities[name] = quantities.get(name, 0) + q
@@ -385,6 +534,8 @@ def deck_import(conn, args):
         put(conn, "deck_cards", dict(deck_id=did, en_name=name, qty=q, role=role, note_section_label=cat,
             binder_section_label=cat, physical_status=acquire(conn, d, name, q, sources.get(name, args.default_source or "new"))))
     result = {"deck_id": did}
+    if auto and args.dry_run:
+        result["preview_deck_id_ephemeral"] = True
     if hasattr(args, "metadata_snapshot"):
         result["metadata_snapshot"] = args.metadata_snapshot
     if not args.colors:
@@ -418,13 +569,10 @@ def mutate(conn, args, command):
         return swap(conn, args)
     if command == "deck import":
         return deck_import(conn, args)
+    if command == "deck copy":
+        return deck_copy(conn, args)
     if command == "deck meta":
-        d = deck(conn, args.deck_id)
-        fields = {k: getattr(args, k) for k in ("title", "short_name", "group_tag", "colors", "bracket", "notes_markdown",
-                                                "binder_intro_note") if getattr(args, k) is not None}
-        if not fields:
-            raise ValueError("请指定要更新的元数据")
-        return update(conn, "decks", dict(**fields, updated_at=now()), "deck_id=?", (d["deck_id"],))
+        return deck_meta(conn, args)
     if command == "deck set-slot":
         src = args.source or {"genuine": "binder", "proxy": "idle_proxy",
                               "in_transit": "in_transit"}[args.status]

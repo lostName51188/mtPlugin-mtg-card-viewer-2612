@@ -46,13 +46,17 @@ export class ScryfallClient {
   async request(url, options = {}) {
     let response;
     this.turn = this.turn.then(async () => {
+      if (options.signal?.aborted) return;
       while (performance.now() - this.lastStart < 100) await delay(100 - (performance.now() - this.lastStart));
+      if (options.signal?.aborted) return;
       this.lastStart = performance.now();
+      const signal = options.signal || AbortSignal.timeout(12000);
       response = Promise.resolve().then(() => this.fetchImpl(url, {
-        ...options, headers: { ...headers, ...options.headers }, signal: AbortSignal.timeout(12000), redirect: 'error',
+        ...options, headers: { ...headers, ...options.headers }, signal, redirect: 'error',
       }));
     });
     await this.turn;
+    if (!response) options.signal?.throwIfAborted();
     const result = await response;
     if (result.status === 404) return null;
     if (!result.ok) throw new Error('Scryfall HTTP ' + result.status);
@@ -179,7 +183,7 @@ export class ScryfallClient {
     }
   }
 
-  async getCardImage(id, face, lang) {
+  async getCardImage(id, face, lang, signal) {
     const source = this.store.imageSource(id, face, lang);
     if (!source) return null;
     const key = id + '_' + face + '_' + lang + '.jpg';
@@ -187,7 +191,7 @@ export class ScryfallClient {
     if (cached) return cached;
     const url = new URL(source);
     if (url.origin !== 'https://cards.scryfall.io' || url.username || url.password) return null;
-    const response = await this.request(url);
+    const response = await this.request(url, { signal });
     if (!response) return null;
     const bytes = Buffer.from(await response.arrayBuffer());
     if (source !== this.store.imageSource(id, face, lang)) return null;

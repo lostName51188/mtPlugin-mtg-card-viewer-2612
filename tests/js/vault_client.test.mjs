@@ -169,3 +169,50 @@ test('detectPython 优先探测 WorkBuddy 内置 binaries/python/versions/curren
   assert.deepEqual(res, { cmd: pyBin, prefixArgs: [] });
   assert.equal(calls[0][0], pyBin);
 });
+
+test('列表与精确 ID 读取会更新新副本和作者的单卡资产缓存', async t => {
+  const {client, data, save, calls} = setup(t);
+  await client.listDecks();
+  await client.lookupCard('Friend');
+  const copy = {deck_id:'dk_abcdef00',title:'副本',author:'好友',is_owner_deck:0};
+  data['deck list'].push(copy);
+  data['deck show --by-id '+copy.deck_id] = {deck:copy,cards:[]};
+  data['card lookup Friend'].deck_cards.push({deck_id:copy.deck_id,physical_status:'untracked'});
+  save();
+  await client.getDeck(copy.deck_id);
+  assert.deepEqual(calls().find(args => args.includes('--by-id')), ['deck','show','--by-id',copy.deck_id,'--json']);
+  assert.equal((await client.lookupCard('Friend')).friend_deck_cards.at(-1).deck_title,'副本');
+  copy.author = '新作者'; save();
+  await client.listDecks();
+  assert.equal((await client.lookupCard('Friend')).friend_deck_cards.at(-1).deck_author,'新作者');
+  await assert.rejects(client.getDeck('-flag'),/无效/);
+});
+
+test('自定义命令与初始化判定可独立于项目运行', async () => {
+  const calls = [];
+  let ready = false;
+  const deck = {deck_id:'01'};
+  const vault = new VaultClient(null, {
+    cliCommand:{cmd:'fixture-cli', prefixArgs:['--profile','fixture']}, isInitializedFn:()=>ready,
+    execute: async (cmd,args,options) => {
+      assert.equal(cmd,'fixture-cli');
+      assert.deepEqual(args.slice(0,2), ['--profile','fixture']);
+      assert.equal(args.at(-1),'--json');
+      assert.ok(options.timeout > 0 && options.maxBuffer > 0);
+      assert.equal(options.env.PYTHONDONTWRITEBYTECODE,'1');
+      const query = args.slice(2,-1).join(' ');
+      calls.push(query);
+      const data = query === 'deck list' ? [deck] : query.startsWith('deck show') ? {deck,cards:[]} : [];
+      return {stdout:JSON.stringify({ok:true,data})};
+    },
+  });
+  assert.equal((await vault.lookupCard('Card')).vault_initialized,false);
+  assert.equal((await vault.listDecks()).vault_initialized,false);
+  assert.equal((await vault.getDeck('01')).vault_initialized,false);
+  assert.deepEqual(calls,[]);
+  ready = true;
+  assert.deepEqual((await vault.listDecks()).decks,[deck]);
+  assert.deepEqual((await vault.getDeck('01')).deck,deck);
+  assert.equal((await vault.lookupCard('Card')).vault_initialized,true);
+  assert.ok(calls.includes('deck show --by-id 01') && calls.includes('card lookup Card'));
+});

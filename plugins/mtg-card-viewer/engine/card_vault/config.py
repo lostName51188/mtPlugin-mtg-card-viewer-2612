@@ -1,11 +1,13 @@
 """Project-only configuration, path guards, and domain constants for the local vault."""
 import json
 import os
+import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN_VERSION_FALLBACK = "1.1.1"
+PLUGIN_VERSION_FALLBACK = "1.2.0"
 
 
 def _load_plugin_version():
@@ -33,6 +35,23 @@ UNLIMITED = BASICS | {"Relentless Rats", "Rat Colony", "Shadowborn Apostle", "Pe
                       "Dragon's Approach", "Slime Against Humanity", "Hare Apparent", "Tempest Hawk",
                       "Cid, Timeless Artificer"}
 LIMITS = {"Seven Dwarves": 7, "Nazgûl": 9}
+
+
+DECK_ID_RE = re.compile(r"(?:dk_[0-9a-f]{8}|[0-9]{2})\Z")
+DECK_PREFIX_RE = re.compile(r"^(?:dk_[0-9a-f]{8}|[0-9]{2})_")
+
+
+def safe_stem(text, fallback="deck", max_len=60):
+    name = unicodedata.normalize("NFC", text.strip())
+    name = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", name)
+    name = " ".join(name.split()).strip(" .")
+    end = min(len(name), max_len)
+    # Leave space for the ID, underscore and extension on byte-limited filesystems.
+    while len(name[:end].encode("utf-8")) > 239:
+        end -= 1
+    while 0 < end < len(name) and unicodedata.combining(name[end]):
+        end -= 1
+    return name[:end].rstrip(" .") or fallback
 
 
 CONFIG_NAME = ".mtg-vault.json"

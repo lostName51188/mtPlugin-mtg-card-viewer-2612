@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewer-token" content="">
+  <meta name="viewer-project" content="">
+  <meta name="viewer-browser-url" content="">
+  <title>套牌卡表 · MTG</title>
+  <link rel="stylesheet" href="/decks.css">
+  <script src="/decks.js" defer></script>
+</head>
+<body>
+<header class="toolbar"><div class="toolbar-inner">
+  <label class="deck-picker">套牌 <select id="deck-select"></select></label>
+  <div class="segments" aria-label="视图"><button id="visual">卡图</button><button id="text">文本</button></div>
+  <select id="group" aria-label="分组方式"><option value="category">按类别</option><option value="mana">按法术力值</option><option value="state">按实体状态</option><option value="flat">平铺</option></select>
+  <input id="search" type="search" placeholder="查找牌名、编号（/）" aria-label="套牌内搜索">
+  <button id="reload">刷新</button><button id="theme">主题</button>
+  <a id="open-wide" class="wide-link" target="_blank" rel="noopener noreferrer" hidden>大屏打开 ↗</a>
+  <button id="copy-wide" type="button" hidden>复制大屏链接</button>
+  <input id="wide-url-fallback" type="text" aria-label="手动复制大屏链接" readonly hidden>
+</div></header>
+<main>
+  <p id="conflict" role="alert" hidden>该链接属于另一项目，请在当前对话重新打开</p>
+  <p id="deck-status" role="status"></p>
+  <section id="overview" hidden>
+    <div class="summary"><div class="identity">
+      <div class="bar"><span id="ownership-label" class="badge"></span><button id="deck-id" title="复制套牌 ID"></button></div>
+      <h1 id="deck-title"></h1><p id="byline"></p><div id="commanders" class="bar"></div>
+      <dl id="numbers"></dl>
+    </div><section class="curve"><h2>法术力曲线</h2><div id="curve"></div></section></div>
+    <details id="tactics-panel" class="tactics-panel">
+      <summary class="tactics-head">战术指导 <span id="tactics-counts" class="badge"></span></summary>
+      <div id="tactics-tabs" role="tablist" aria-label="战术指导板块"></div>
+      <div id="tactics-body" role="tabpanel" tabindex="0"></div>
+    </details>
+    <div class="filters bar" aria-label="快捷筛选"><button data-filter="all">全部</button><button data-filter="gc">仅 GC</button><button data-filter="proxy">仅代牌</button><button data-filter="in_transit">仅在途</button>
+      <select id="category" aria-label="类别筛选"><option value="">所有类别</option></select>
+      <select id="physical" aria-label="实体状态筛选"><option value="">所有实体状态</option></select>
+      <select id="color" aria-label="标识色"><option value="">所有标识色</option><option value="W">白 W</option><option value="U">蓝 U</option><option value="B">黑 B</option><option value="R">红 R</option><option value="G">绿 G</option><option value="C">无色 C</option></select>
+      <button id="clear">清除筛选</button><span id="shown"></span>
+    </div>
+  </section>
+  <div id="groups"></div>
+</main>
+<dialog id="card-modal" aria-labelledby="title">
+  <nav class="modal-nav"><button id="previous" aria-label="上一张">←</button><span id="position"></span><button id="next" aria-label="下一张">→</button>
+    <button id="refresh">刷新单卡</button><button id="dismiss" aria-label="关闭单卡">关闭 ×</button></nav>
+  <p id="status" role="status"></p>
+  <article id="detail" hidden>
+    <aside class="art-pane"><button id="zoom" aria-label="放大卡图"><img id="art" alt=""></button>
+      <div class="segments"><button id="art-en">英文卡图</button><button id="art-zh">中文卡图</button></div>
+      <div class="bar"><button id="flip" hidden>🔄 翻转</button><a id="external" target="_blank" rel="noopener noreferrer">Scryfall ↗</a></div>
+    </aside>
+    <div class="info-pane"><header class="card-head"><h2 id="title"></h2><div class="bar"><span id="subtitle"></span><span id="mana"></span></div>
+      <p id="type-line"></p><div id="traits"></div></header>
+      <section class="panel" id="rules">
+        <div class="bar"><h2>规则说明</h2><div class="segments" role="group" aria-label="规则语言"><button data-mode="zh">中文</button><button data-mode="en">英文</button></div><button id="copy">复制</button></div>
+        <div id="rule-text"></div><small id="copy-status" role="status"></small>
+      </section>
+      <details id="rulings-box" class="panel rulings-box">
+        <summary class="rulings-toggle">
+          <span id="rulings-label">展开规则</span>
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z M14 3v5h5 M9 12h6 M9 16h6"/>
+          </svg>
+        </summary>
+        <div id="rulings-list" aria-live="polite"></div>
+      </details>
+      <section class="panel">
+        <div class="bar"><h2>我的牌册资产</h2><span id="ownership"></span><button id="stock">刷新库存</button></div>
+        <div id="assets"></div>
+      </section>
+
+    </div>
+  </article>
+</dialog>
+<dialog id="lightbox" aria-label="卡图大图"><button id="close">关闭</button><img id="large" alt="放大卡图"></dialog>
+</body></html>

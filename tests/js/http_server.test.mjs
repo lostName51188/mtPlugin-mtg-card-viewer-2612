@@ -29,6 +29,14 @@ test('项目端口冲突回退、HTML 注入、跨项目及跨站校验和刷新
   const conflict = await fetch(url+'/?project=other');
   assert.equal(conflict.status,409); assert.match(await conflict.text(), /该链接属于另一项目/);
   assert.equal((await fetch(url+'/api/card?project=other')).status,409);
+  const deckPage = await (await fetch(url+'/decks?project='+projectId)).text();
+  assert.ok(deckPage.includes('name="viewer-token" content="'+token+'"'));
+  for (const asset of ['decks.js','decks.css']) assert.ok(deckPage.includes('/'+asset+'?v='));
+  for (const path of ['/decks','/decks.js','/decks.css']) {
+    const res = await fetch(url+path+'?project=other');
+    assert.equal(res.status,409);
+    assert.ok(res.headers.get('content-type').includes(path === '/decks' ? 'text/html' : 'application/json'));
+  }
   const badHost = await new Promise((resolve,reject)=>{
     const req = request(url,{headers:{Host:'foreign.example'}},res=>{res.resume();resolve(res.statusCode)});
     req.on('error',reject);req.end();
@@ -74,6 +82,7 @@ test('焦点事件校验项目、Host 和令牌，广播成功后可关闭活跃
   t.after(() => rmSync(cache, { recursive: true, force: true }));
   const session = new SessionMentions(cache, 'aaaa');
   const http = await startHttp({ projectId: 'aaaa', api: {
+    onDeckFocusChange: cb => session.onDeckFocusChange(cb),
     onFocusChange: listener => session.onFocusChange(listener),
   } });
   t.after(() => http.server.close());
@@ -93,6 +102,7 @@ test('焦点事件校验项目、Host 和令牌，广播成功后可关闭活跃
     assert.equal(res.headers.get('content-type'), 'text/event-stream');
     return res.body.getReader();
   }));
+  session.setDeckFocus('01');
   session.recordMentions(['Sol Ring'], 'tool', { focusCard: 'Sol Ring' });
   http.server.close();
   for (const reader of readers) {
@@ -102,7 +112,7 @@ test('焦点事件校验项目、Host 和令牌，广播成功后可关闭活跃
       if (done) break;
       text += Buffer.from(value).toString();
     }
-    assert.equal(text, 'event: focus\ndata: {"card":"Sol Ring","seq":1}\n\n');
+    assert.equal(text, 'event: deck_focus\ndata: {"deck_id":"01","seq":1}\n\nevent: focus\ndata: {"card":"Sol Ring","seq":1}\n\n');
   }
   assert.ok(session.getFocus().updatedAt > 0);
   assert.deepEqual(new SessionMentions(cache, 'aaaa', session.id).getFocus(), session.getFocus());

@@ -36,6 +36,7 @@ export class CacheStore {
     this.imageLimit = imageLimit;
     this.imageUrlById = new Map();
     this.metaByName = new Map();
+    this.fullNameByFront = new Map();
     this.scanned = false;
     this.aliases = readJson(join(dir, 'zh-aliases.json')) || {};
     this.version = 0;
@@ -78,6 +79,7 @@ export class CacheStore {
     if (!record?.card?.en_name || !validId(record.card.id)) return;
     this.imageUrlById.set(record.card.id, record.images);
     const { en_name, zh_name, color_identity, is_game_changer } = record.card;
+    if (en_name.includes(' // ')) this.fullNameByFront.set(en_name.split(' // ')[0].toLowerCase(), en_name);
     const previous = this.metaByName.get(en_name.toLowerCase());
     if (previous && previous.id !== record.card.id) this.imageUrlById.delete(previous.id);
     if (!previous || previous.id !== record.card.id || previous.zh_name !== zh_name ||

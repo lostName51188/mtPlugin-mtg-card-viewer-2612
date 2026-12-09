@@ -43,7 +43,7 @@ npm run install:local
 如本机已安装并登录 GitHub CLI（`gh`），可对从 GitHub Pages 或 Release 下载的市场压缩包验证构建来源证明（确认产物由本仓库 `release.yml` 工作流原样构建）：
 
 ```bash
-gh attestation verify mtg-card-viewer-marketplace-v1.1.1.zip \
+gh attestation verify mtg-card-viewer-marketplace-v1.2.0.zip \
   --repo magetechstudio-GH/mtPlugin-mtg-card-viewer-2612
 ```
 

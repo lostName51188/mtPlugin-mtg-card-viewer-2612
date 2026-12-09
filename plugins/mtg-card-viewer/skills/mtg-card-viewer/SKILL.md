@@ -18,3 +18,7 @@ description: 当用户说“查牌”“看万智牌卡图”“查万智牌规�
 可在面板内手动展开「本对话提及」，或按 `/` 搜索切换其他牌。
 
 收到 `/mtg-card 牌名` 或自然语言查牌请求时，用 `mtg_lookup_card` 读取规则、库存及固定面板链接。卡面规则按面优先展示官方中文印刷文字，缺中文的牌面直接显示英文 Oracle。用 `mtg_get_rulings` 读取官方裁定。英文裁定支持 AI 简体中文翻译，显示译文时保留开头的「原文无中文，AI 翻译」。过期或跨项目链接用 `/mtg-card 牌名` 重新获取。翻译密钥只在宿主的私密环境变量中设置，严禁写入 `mcp.json` 或 `.mtg-vault.json`。
+
+**卡表名称默认带链接。** 输出或列举已入库套牌时，先调用 `mtg_list_decks`，把名称本身写成 `[套牌名称](<deck_url>)`，使用该行返回的真实链接。同名套牌按 `deck_id` 和作者区分。需要聚焦某套时调用 `mtg_open_deck_viewer` 并传 `deck_id`。链接以当前服务会话为准，服务重启后端口可能变化，应重新调用 `mtg_list_decks`。
+
+使用引擎前缀执行 `deck meta <ID> --title <新名>` 或 `--author <作者>`。本人转牌友需指定 `--friend <姓名> --release-to binder|remove`，移除正版需给出业务原因。牌友转本人用 `--owner`，明确 `--default-source` 或用 `--source-json` 覆盖每张牌。改名保留 ID，并更新 Markdown 文件名。`deck copy <ID>` 默认创建独立参考牌表；复制成本人套牌同样需要显式来源。自动 ID 形如 `dk_a1b2c3d4`，预演返回的 ID 仅在本次预演有效。

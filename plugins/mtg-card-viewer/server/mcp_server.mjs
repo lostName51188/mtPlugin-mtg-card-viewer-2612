@@ -5,7 +5,7 @@ const { realpathSync, statSync } = await import('node:fs');
 const { fileURLToPath } = await import('node:url');
 const { join, isAbsolute } = await import('node:path');
 const { CacheStore, cacheDirectory } = await import('../core/cache_store.mjs');
-const { VaultClient, buildWriteCommandPrefixes, isInitialized } = await import('../core/vault_client.mjs');
+const { VaultClient, buildWriteCommandPrefixes, isInitialized, validDeckId } = await import('../core/vault_client.mjs');
 const { Translator } = await import('../core/translator.mjs');
 const { ScryfallClient } = await import('../core/scryfall_client.mjs');
 const { createApi } = await import('../core/api_handlers.mjs');
@@ -24,6 +24,10 @@ function tool(name, description, properties, required = []) {
 }
 const tools = [
   tool('mtg_vault_status', '获取工作区真实目录并检查建册状态，返回面板链接和内置引擎写入命令前缀', {}),
+  tool('mtg_list_decks', '列出项目套牌与可点击的不可变 ID 链接', {}),
+  tool('mtg_open_deck_viewer', '打开卡表面板并聚焦指定套牌', {
+    deck_id: string('要聚焦的套牌 ID'), deck_ids: { type: 'array', items: string('套牌 ID') },
+  }),
   tool('mtg_open_viewer', '打开面板，登记本轮回复提及的全部单卡并在原面板聚焦主牌，返回固定面板链接', { card, cards }),
   tool('mtg_lookup_card', '读取单卡规则、裁定概览和项目库存，登记提及', { card }, ['card']),
   tool('mtg_get_rulings', '读取官方裁定及可用的简体中文翻译，登记提及', { card }, ['card']),
@@ -44,6 +48,9 @@ function validate(name, args) {
       typeof value === 'string' && (!field.minLength || value.trim()));
     if (!valid) throw new RpcError(-32602, '无效的参数 ' + key);
   }
+}
+function normalizeDeckId(id) {
+  return /^\d$/.test(id) ? id.padStart(2, '0') : id.toLowerCase();
 }
 function directory(path) {
   if (!path || !isAbsolute(path)) return null;
@@ -94,7 +101,8 @@ async function call(name, args, ctx) {
   if (args.repo_dir && vault.repoDir && directory(args.repo_dir) !== vault.repoDir) throw new RpcError(-32602, '当前进程已绑定另一项目');
   const link = name => http.baseUrl + '/?' + new URLSearchParams(name ? { card: name, project: projectId } : { project: projectId });
   const panelUrl = link();
-  const base = { base_url: http.baseUrl, project_id: projectId, panel_url: panelUrl, viewer_url: panelUrl };
+  const deckLink = id => http.baseUrl + '/decks?' + new URLSearchParams(id ? { deck: id, project: projectId } : { project: projectId });
+  const base = { decks_url: deckLink(), base_url: http.baseUrl, project_id: projectId, panel_url: panelUrl, viewer_url: panelUrl };
   const record = (names, focusCard) => api.record(names, name, { focusCard }).map(row => ({
     en_name: row.en_name, zh_name: row.zh_name || '', url: panelUrl, direct_url: link(row.en_name),
   }));
@@ -111,6 +119,27 @@ async function call(name, args, ctx) {
           ? '请先展示 workspace_dir 的完整路径并取得用户明确确认，再在该项目建册、导入或只查牌。'
           : healthy ? '项目牌册就绪'
             : '项目牌册读取失败（' + (vault.errorCode || 'VAULT_ERROR') + '）：' + vault.error };
+    }
+    case 'mtg_list_decks':
+    case 'mtg_open_deck_viewer': {
+      const requested = [...(args.deck_id ? [args.deck_id] : []), ...(args.deck_ids || [])];
+      if (requested.some(id => !validDeckId(id))) throw new Error('无效的套牌 ID 或超过 50 个');
+      const ids = [...new Set(requested.map(normalizeDeckId))];
+      if (ids.length > 50) throw new Error('无效的套牌 ID 或超过 50 个');
+      if (status.vault_initialized) {
+        await vault.refresh();
+        if (!vault.ok) throw new Error(vault.error);
+      }
+      const { decks } = await vault.listDecks();
+      const linked = decks.map(d => ({ ...d, deck_url: deckLink(d.deck_id) }));
+      if (name === 'mtg_list_decks') return { ...base, ...status, decks: linked };
+      const byId = new Map(linked.map(d => [d.deck_id, d]));
+      const missing = ids.filter(id => !byId.has(id));
+      if (missing.length) throw new Error('DECK_NOT_FOUND 未知套牌 ID ' + missing.join(', '));
+      const focus = args.deck_id && byId.get(ids[0]);
+      if (focus) api.setDeckFocus(focus.deck_id);
+      return { ...base, ...status, deck_url: focus?.deck_url || base.decks_url,
+        deck_links: ids.length ? ids.map(id => byId.get(id)) : linked };
     }
     case 'mtg_open_viewer':
     case 'mtg_record_mentions': {
@@ -174,4 +203,3 @@ connectStdio(async (method, params, ctx) => {
     return { isError: true, content: [{ type: 'text', text: error.message }] };
   }
 }, () => { closed = true; running?.close(); });
-

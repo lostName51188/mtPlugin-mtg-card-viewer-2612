@@ -31,6 +31,8 @@ function hint(row, decks) {
   return 'none';
 }
 
+export const validDeckId = id => typeof id === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(id);
+
 export function isInitialized(repoDir) {
   if (!repoDir) return false;
   const inside = (root, path) => {
@@ -112,8 +114,10 @@ export async function buildWriteCommandPrefixes(repoDir, python = detectPython()
 }
 
 export class VaultClient {
-  constructor(repoDir, { python = detectPython(), execute = run } = {}) {
+  constructor(repoDir, { cliCommand = null, isInitializedFn = null, python = cliCommand ? null : detectPython(), execute = run } = {}) {
     this.repoDir = repoDir;
+    this.cliCommand = cliCommand;
+    this.isInitializedFn = isInitializedFn;
     this.python = python;
     this.execute = execute;
     this.active = 0;
@@ -127,18 +131,23 @@ export class VaultClient {
     this.version = 0;
   }
 
+  checkInitialized() {
+    return this.isInitializedFn ? Boolean(this.isInitializedFn()) : isInitialized(this.repoDir);
+  }
+
   async command(args) {
     if (this.active >= 4) await new Promise(resolve => this.queue.push(resolve));
     else this.active++;
     try {
-      if (!this.repoDir) throw new Error('纯查牌模式未绑定项目');
-      const python = await this.python;
-      if (!python) throw new Error('需要 Python 3.10 或更高版本');
+      if (!this.cliCommand && !this.repoDir) throw new Error('纯查牌模式未绑定项目');
+      const runner = this.cliCommand || await this.python;
+      if (!runner) throw new Error('需要 Python 3.10 或更高版本');
       const timeout = Number(process.env.MTG_VAULT_TIMEOUT_MS) || 8000;
-      const argv = [...python.prefixArgs, engineEntryPath, '--repo-dir', this.repoDir, ...args, '--json'];
+      const engineArgs = this.cliCommand ? [] : [engineEntryPath, '--repo-dir', this.repoDir];
+      const argv = [...(runner.prefixArgs || []), ...engineArgs, ...args, '--json'];
       let stdout;
       try {
-        ({ stdout } = await this.execute(python.cmd, argv, {
+        ({ stdout } = await this.execute(runner.cmd, argv, {
           timeout,
           maxBuffer: 32 * 1024 * 1024,
           env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
@@ -201,8 +210,33 @@ export class VaultClient {
     }
   }
 
+  async syncDeckCache(decks, complete = true) {
+    await this.refreshing;
+    const changed = decks.some(d => {
+      const old = this.decks.get(d.deck_id);
+      return !old || ['updated_at', 'title', 'author', 'is_owner_deck'].some(key => old[key] !== d[key]);
+    });
+    if (!this.ok || changed || (complete && this.decks.size !== decks.length)) await this.refresh();
+    if (!this.ok) throw Object.assign(new Error(this.error), { code: this.errorCode });
+  }
+
+  async listDecks() {
+    if (!this.checkInitialized()) return { vault_initialized: false, decks: [] };
+    const decks = await this.command(['deck', 'list']);
+    await this.syncDeckCache(decks);
+    return { vault_initialized: true, decks };
+  }
+
+  async getDeck(deckId) {
+    if (!validDeckId(deckId)) throw new Error('无效的套牌 ID');
+    if (!this.checkInitialized()) return { vault_initialized: false, deck: null, cards: [] };
+    const data = await this.command(['deck', 'show', '--by-id', deckId]);
+    await this.syncDeckCache([data.deck], false);
+    return { vault_initialized: true, ...data };
+  }
+
   async lookupCard(name, { refresh = false } = {}) {
-    if (!isInitialized(this.repoDir)) return { ...empty(), vault_initialized: false };
+    if (!this.checkInitialized()) return { ...empty(), vault_initialized: false };
     if (refresh || !this.version) await this.refresh();
     else await this.refreshing;
     if (!this.ok) return { ...empty(), error: this.error, ...(this.errorCode ? { error_code: this.errorCode } : {}) };

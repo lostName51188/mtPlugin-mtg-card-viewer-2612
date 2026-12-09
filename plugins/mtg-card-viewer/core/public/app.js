@@ -9,14 +9,17 @@ const el = (tag, text = '', cls = '') => {
 const badge = (text, cls = '') => el('span', text, 'badge ' + cls);
 const hints = { owned:'已持有', proxy_or_transit:'代牌/在途', precon_maybe:'预组可能', friend_deck_only:'朋友套牌', none:'未入库' };
 const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', untracked:'未追踪' };
-const params = key => new URLSearchParams(location.search).get(key);
+const host = window.__MTG_HOST__ || {};
+const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
 const meta = name => document.querySelector('meta[name="' + name + '"]').content;
 const project = params('project') || meta('viewer-project');
 async function request(path, query, body, signal) {
-  const response = await fetch(path + '?' + new URLSearchParams({ ...query, project }), {
+  const token = meta('viewer-token');
+  const transport = (path === '/api/image' && host.imageFetch) || host.fetch || fetch;
+  const response = await transport(path + '?' + new URLSearchParams({ ...query, ...(project && { project }) }), {
     signal,
     method: body ? 'POST' : 'GET',
-    headers: { 'X-Viewer-Token': meta('viewer-token'), ...(body && { 'Content-Type': 'application/json' }) },
+    headers: { ...(token && { 'X-Viewer-Token': token }), ...(body && { 'Content-Type': 'application/json' }) },
     body: body ? JSON.stringify(body) : undefined,
   });
   if (response.status === 409) $('conflict').hidden = false;
@@ -63,6 +66,7 @@ function applyFocus(focus, keepSelection = false) {
 }
 
 async function subscribe() {
+  if (host.skipSse) return;
   if (suspended || streamController) return;
   const controller = new AbortController();
   streamController = controller;
@@ -105,7 +109,8 @@ async function poll(listOnly = false) {
   clearTimeout(timer);
   const seq = ++pollSeq;
   try {
-    const result = await api('conversation-cards', { etag, sort:$('sort').value });
+    const result = await api('conversation-cards', { etag, sort:$('sort').value,
+      ...(host.getConversationId && { conversationId:host.getConversationId() }) });
     if (seq !== pollSeq) return;
     serverId = result.conversationId;
     if (boundId && serverId !== boundId) {
@@ -320,7 +325,7 @@ async function displayArt(src) {
     if (url.origin !== location.origin || url.pathname !== '/api/image') return;
     const response = await request(url.pathname, Object.fromEntries(url.searchParams));
     if (!response.ok) throw Error();
-    const blob = await response.blob();
+    const blob = response.blob ? await response.blob() : new Blob([await response.arrayBuffer()]);
     if (artRequest === src) $('art').src = artObject = URL.createObjectURL(blob);
   } catch {
     if (artRequest === src) { artRequest = null; $('zoom').hidden = true; }
@@ -527,5 +532,6 @@ $('theme').onclick = () => {
 };
 syncTheme();
 themeQuery.addEventListener('change', syncTheme);
+if (host.hidePaste) $('paste').hidden = true;
 if (params('card')) selectCard(params('card'));
 poll();

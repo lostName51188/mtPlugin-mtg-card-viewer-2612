@@ -15,6 +15,18 @@ export class SessionMentions {
     }
     this.state.focus ??= { card: null, seq: 0, updatedAt: 0 };
     this.focusListeners = new Set();
+    this.deckFocus = { deck_id: '', seq: 0 };
+    this.deckListeners = new Set();
+  }
+
+  setDeckFocus(deckId) {
+    this.deckFocus = { deck_id: deckId, seq: this.deckFocus.seq + 1 };
+    for (const listener of this.deckListeners) listener({ ...this.deckFocus });
+  }
+
+  onDeckFocusChange(listener) {
+    this.deckListeners.add(listener);
+    return () => this.deckListeners.delete(listener);
   }
 
   getFocus() { return { ...this.state.focus }; }
@@ -67,4 +79,3 @@ export class SessionMentions {
   listMentions() { return this.state.cards.slice(); }
   clearMentions() { this.save([]); }
 }
-

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-10
+
+### Added
+- **Independent Moxfield-Style Deck Viewer (`/decks`)**: Added a dedicated multi-card deck browser supporting both Visual Card Wall and compact Text List views, grouping by category / mana value / physical status / flat, mana curve histogram, quick filters (Game Changer, proxy, in-transit, category, color identity, search), and an embedded same-window single-card preview modal with full card imagery, official Chinese or English Oracle text, official rulings, and vault inventory details.
+- **Five-Section Tactical Guide Module (`core/tactics_guide.mjs`)**: Replaced raw deck notes with a structured 5-tab tactical guide panel (`1. 核心思路`, `2. 起手调度`, `3. 导师策略`, `4. 针对策略`, `5. 组合技列表`) with server-side card-name tokenization. Both in-deck cards and external hate/counterplay cards render as clickable links that open the same-window single-card modal without resetting the active tab or scroll position during background metadata enrichment.
+- **Immutable Deck IDs (`dk_<8hex>`), `deck meta`, and `deck copy`**: Indexed decks by a single immutable `deck_id` so renaming a deck, changing its author, or toggling ownership preserves all deck viewer links; added `deck copy` to clone a deck under a fresh unique `deck_id`.
+- **MCP Deck Listing & Direct Links**: Added `mtg_list_decks` and `deck_url` generation so assistants can link recorded deck names directly to `/decks?deck=<deck_id>`.
+- **Host-Neutral Extension Points**: Added neutral `window.__MTG_HOST__` integration hooks, optional wide-screen loopback viewer links (`open-wide` / `copy-wide` with manual-copy fallback), and pluggable `vaultClientFactory` / `tacticsDir` options in `createApi`.
+
+### Changed
+- **Hardened Schema v3 Lineage & Path Guards**: Expanded `assert_schema_lineage` to validate per-table v3 column sets before restore/write operations, and strengthened protected-path matching against case-insensitive filesystem aliases.
+- **Non-Blocking Deck Metadata Prefetching**: Added incremental Scryfall metadata caching and background prefetching so `/api/deck` renders immediately and updates card thumbnails and Chinese names in place.
+
 ## [1.1.1] - 2026-12-09
 
 ### Fixed

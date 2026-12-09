@@ -19,7 +19,7 @@ function setup(t, respond, limit) {
   const fetchImpl = async (input, options) => {
     const url = new URL(input);
     calls.push({url, options, time:performance.now()});
-    assert.equal(options.headers['User-Agent'],'mtPlugin-mtg-card-viewer/1.1.1'); assert.equal(options.headers.Accept,'application/json');
+    assert.equal(options.headers['User-Agent'],'mtPlugin-mtg-card-viewer/1.2.0'); assert.equal(options.headers.Accept,'application/json');
     assert.ok(options.signal instanceof AbortSignal);
     const result = respond(url,options);
     if (result instanceof Response) return result;
@@ -180,6 +180,17 @@ test('图片缓存超限按最近访问时间淘汰', t => {
   store.readImage('a.jpg');
   store.writeImage('c.jpg',Buffer.alloc(4));
   assert.deepEqual(readdirSync(join(dir,'images')).sort(),['a.jpg','c.jpg']);
+});
+
+test('两个实例交替写入共享图片目录时按实际总量淘汰', async t => {
+  const {store,dir} = setup(t,assert.fail,8);
+  const other = new CacheStore(dir,8);
+  store.writeImage('a.jpg',Buffer.alloc(4));
+  utimesSync(join(dir,'images','a.jpg'),1,1);
+  await new Promise(resolve=>setTimeout(resolve,10));
+  other.writeImage('b.jpg',Buffer.alloc(4));
+  store.writeImage('c.jpg',Buffer.alloc(4));
+  assert.deepEqual(readdirSync(join(dir,'images')).sort(),['b.jpg','c.jpg']);
 });
 
 function routes(deps) {

@@ -27,3 +27,7 @@ description: 当用户说“检查项目牌册”“创建本地牌册”“初�
 **换牌。** 用 `deck show <编号>` 核对当前槽位，与用户确认换入来源和换出去向。使用 `deck swap <编号> --out <牌名> --in <牌名> --source <来源> --out-dest <去向> --dry-run` 预演，确认后去掉 `--dry-run` 执行，并回读套牌和库存。
 
 **查库存（`/mtg-vault`）**。查牌选牌用 `mtg_vault_search`，可传 `color` 或 `within_colors`。卡本、本人套牌、代牌、在途和牌友槽位要按来源说明。预组行必须写「可能存在（预组出处）」并列具体出处，找到实物后才用 `precon promote`。卡本用 `binder add`，闲置代牌用 `proxy add`，订单用 `transit add/arrive/cancel`。每个写操作均沿用状态返回的前缀和审计参数。提交前确认 `.mtg-vault/vault.sqlite3-wal` 不存在或为空。有内容或收到 `WAL_NOT_CHECKPOINTED` 时用同一前缀运行 `checkpoint` 再检查。将项目数据库、配置和投影一起提交，忽略 backups、lock、wal、shm。
+
+**卡表名称默认带链接。** 输出或列举已入库套牌时，先调用 `mtg_list_decks`，把名称本身写成 `[套牌名称](<deck_url>)`，使用该行返回的真实链接。同名套牌按 `deck_id` 和作者区分。需要聚焦某套时调用 `mtg_open_deck_viewer` 并传 `deck_id`。链接以当前服务会话为准，服务重启后端口可能变化，应重新调用 `mtg_list_decks`。
+
+使用引擎前缀执行 `deck meta <ID> --title <新名>` 或 `--author <作者>`。本人转牌友需指定 `--friend <姓名> --release-to binder|remove`，移除正版需给出业务原因。牌友转本人用 `--owner`，明确 `--default-source` 或用 `--source-json` 覆盖每张牌。改名保留 ID，并更新 Markdown 文件名。`deck copy <ID>` 默认创建独立参考牌表；复制成本人套牌同样需要显式来源。自动 ID 形如 `dk_a1b2c3d4`，预演返回的 ID 仅在本次预演有效。

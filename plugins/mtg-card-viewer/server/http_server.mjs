@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { Server } from 'node:http';
 import { readFileSync, statSync } from 'node:fs';
 
-const assets = new Map([['/styles.css', 'text/css'], ['/app.js', 'application/javascript']]);
+const assets = new Map([['/styles.css', 'text/css'], ['/app.js', 'application/javascript'],
+  ['/decks.css', 'text/css'], ['/decks.js', 'application/javascript']]);
 const asset = path => new URL('../core/public' + path, import.meta.url);
 const conflict = '该链接属于另一项目，请在当前对话重新打开';
 
@@ -57,11 +58,11 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
     const url = new URL(req.url, 'http://127.0.0.1');
     const path = url.pathname;
     if (url.searchParams.getAll('project').some(id => id !== projectId)) {
-      if (path === '/') return send(409, 'text/html; charset=utf-8', '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><h1>' + conflict + '</h1></html>');
+      if (['/', '/decks'].includes(path)) return send(409, 'text/html; charset=utf-8', '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><h1>' + conflict + '</h1></html>');
       return json(409, { error: conflict });
     }
-    if (req.method === 'GET' && path === '/') {
-      let html = readFileSync(asset('/index.html'), 'utf8')
+    if (req.method === 'GET' && ['/', '/decks'].includes(path)) {
+      let html = readFileSync(asset(path === '/decks' ? '/decks.html' : '/index.html'), 'utf8')
         .replace('name="viewer-token" content=""', 'name="viewer-token" content="' + token + '"')
         .replace('name="viewer-project" content=""', 'name="viewer-project" content="' + projectId + '"');
       for (const name of assets.keys()) {
@@ -91,10 +92,14 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
       const unsubscribe = api.onFocusChange(({ card, seq }) => {
         res.write('event: focus\ndata: ' + JSON.stringify({ card, seq }) + '\n\n');
       });
+      const unsubscribeDeck = api.onDeckFocusChange?.(focus => {
+        res.write('event: deck_focus\ndata: ' + JSON.stringify(focus) + '\n\n');
+      });
       const heartbeat = setInterval(() => res.write(': ping\n\n'), 25000);
       res.once('close', () => {
         clearInterval(heartbeat);
         unsubscribe();
+        unsubscribeDeck?.();
         server.streams.delete(res);
       });
       return;
@@ -114,7 +119,13 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
       cooldown.set(key, expires);
       if (query.name) cooldown.set(query.name.trim().toLowerCase(), now + 10000);
     }
-    const result = await handler(req.method === 'POST' ? await readBody(req) : query);
+    const imageRequest = path === '/api/image' ? new AbortController() : null;
+    if (imageRequest) {
+      const timeout = setTimeout(() => imageRequest.abort(), 12000);
+      res.once('close', () => { clearTimeout(timeout); imageRequest.abort(); });
+    }
+    const result = await handler(req.method === 'POST' ? await readBody(req) : query, imageRequest?.signal);
+    if (res.destroyed) return;
     // A first lookup can resolve an unknown name to a printing ID.
     if (expires && result?.card?.id) cooldown.set(result.card.id, expires);
     if (!(result instanceof Response)) return json(200, result);
@@ -134,4 +145,3 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
   }
   return { server, baseUrl: 'http://127.0.0.1:' + server.address().port };
 }
-

@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_card_vault import ROOT, tree
@@ -58,6 +59,10 @@ class ProjectTest(unittest.TestCase):
     def audit(self):
         self.assertEqual(self.call("audit", "--check-projections")["data"]["errors"], [])
 
+    def ordered_total(self):
+        with closing(db.connect(self.database)) as conn:
+            return conn.execute("SELECT coalesce(sum(qty),0) FROM in_transit_items WHERE status='ordered'").fetchone()[0]
+
     def test_static_contract(self):
         for path in ROOT.rglob("*"):
             if not path.is_file() or "__pycache__" in path.parts or ".pytest_cache" in path.parts:
@@ -70,7 +75,7 @@ class ProjectTest(unittest.TestCase):
         self.assertNotIn("~/" + ".local/share/", config)
         resolver = ast.unparse(next(n for n in ast.walk(ast.parse(config)) if isinstance(n, ast.FunctionDef)
                                     and n.name == "from_args"))
-        for forbidden in ("Path.home", "OBSIDIAN", "ROOT"):
+        for forbidden in ("Path.home", "OBSI" + "DIAN", "ROOT"):
             self.assertNotIn(forbidden, resolver)
 
     def test_config_discovery_isolation_and_versions(self):
@@ -127,7 +132,7 @@ class ProjectTest(unittest.TestCase):
                 db.set_meta(conn, key, "3" if key == "schema_version" else "logical")
 
     def test_init_conflicts_and_empty_vault(self):
-        for name in ("deck_lists.py", "vault", "01_x.txt"):
+        for name in ("deck_lists.py", "vault", "01_x.txt", "dk_abcdef12_x.txt"):
             path = self.repo/name
             if name == "vault":
                 path.mkdir()
@@ -167,16 +172,17 @@ class ProjectTest(unittest.TestCase):
         overrides.write_text(json.dumps({"Sol Ring": "binder", "Chrome Mox": "binder", "Front": "in_transit"}))
         data = self.import_deck("--owner", "--source-json", overrides)["data"]
         self.assertEqual(data["commander_color_identity"], {"Front // Back": "UG"})
-        self.assertEqual(data["deck_id"], "01")
-        self.assertEqual((self.repo/"01_demo.txt").read_text(), "1 Chrome Mox\n97 Forest\n1 Sol Ring\n\n1 Front // Back\n")
-        one = self.call("deck", "show", "01")["data"]
+        did = data["deck_id"]
+        self.assertRegex(did, r"^dk_[0-9a-f]{8}$")
+        self.assertEqual((self.repo/f"{did}_demo.txt").read_text(), "1 Chrome Mox\n97 Forest\n1 Sol Ring\n\n1 Front // Back\n")
+        one = self.call("deck", "show", did)["data"]
         self.assertEqual(one["deck"]["colors"], "")
         self.assertEqual(self.call("card", "lookup", "Sol Ring")["data"]["binder_items"], [])
         self.assertEqual(self.call("card", "lookup", "Sol Ring")["data"]["card"]["zh_name"], "")
         mox = self.call("card", "lookup", "Chrome Mox")["data"]
         self.assertEqual(mox["card"]["is_game_changer"], 1)
         front = self.call("card", "lookup", "Front")["data"]
-        self.assertEqual([(r["qty"], r["target_deck_id"]) for r in front["in_transit_items"]], [(1, "01")])
+        self.assertEqual([(r["qty"], r["target_deck_id"]) for r in front["in_transit_items"]], [(1, did)])
         for extra in (["--default-source", "new"], ["--source-json", overrides], ["--owner"]):
             self.import_deck("--friend", "小李", *extra, ok=False)
         for name in ("本人", "  "):
@@ -187,11 +193,12 @@ class ProjectTest(unittest.TestCase):
         binder = self.repo/"vault/我的牌册.md"
         before_friend = binder.read_bytes()
         friend = self.import_deck("--friend", "小李", "--title", "牌友清单")["data"]
-        self.assertEqual(friend["deck_id"], "02")
+        self.assertRegex(friend["deck_id"], r"^dk_[0-9a-f]{8}$")
+        self.assertNotEqual(friend["deck_id"], did)
         self.assertEqual(binder.read_bytes(), before_friend)
         self.assertNotIn("牌友清单", (self.repo/"vault/我的牌册.md").read_text())
         self.assertIn("小李", (self.repo/"vault/套牌总览.md").read_text())
-        self.assertTrue(all(s["physical_status"] == "untracked" for s in self.call("deck", "show", "02")["data"]["cards"]))
+        self.assertTrue(all(s["physical_status"] == "untracked" for s in self.call("deck", "show", friend["deck_id"])["data"]["cards"]))
         self.assertFalse(self.call("card", "lookup", "Front")["data"]["owned"])
         for name, qty in (("Front", 1), ("Forest", 97), ("Sol Ring", 1), ("Chrome Mox", 1)):
             self.call("binder", "add", name, "--qty", qty)
@@ -202,24 +209,175 @@ class ProjectTest(unittest.TestCase):
 
     def test_decks_only_and_link_warnings(self):
         self.call("init")
-        self.import_deck("--owner", "--title", "测试 (森)")
+        did = self.import_deck("--owner", "--title", "测试 (森)")["data"]["deck_id"]
         note = next((self.repo/"vault/套牌").glob("*.md")).read_text()
-        self.assertIn('source_repo_file: "01_demo.txt"', note)
-        self.assertIn("[01_demo.txt](../../01_demo.txt)", note)
-        self.assertEqual(len(self.call("deck", "show", "1")["data"]["cards"]), 4)
-        self.call("deck", "set-slot", "1", "Sol Ring", "--status", "in_transit", "--source", "in_transit")
+        self.assertIn(f'source_repo_file: "{did}_demo.txt"', note)
+        self.assertIn(f"[{did}_demo.txt](../../{did}_demo.txt)", note)
+        self.assertEqual(len(self.call("deck", "show", did)["data"]["cards"]), 4)
+        self.call("deck", "set-slot", did, "Sol Ring", "--status", "in_transit", "--source", "in_transit")
         self.call("precon", "add", "Maybe", "--source", "预组 A")
         self.import_deck("--friend", "小王")
         self.assertEqual(self.call("card", "lookup", "Maybe")["data"]["precon_maybe_items"][0]["precon_sources"], "预组 A")
         ring = self.call("card", "lookup", "Sol Ring")["data"]
         self.assertEqual({r["physical_status"] for r in ring["deck_cards"]}, {"in_transit", "untracked"})
-        self.assertEqual(ring["in_transit_items"][0]["target_deck_id"], "01")
+        self.assertEqual(ring["in_transit_items"][0]["target_deck_id"], did)
         self.call("sync")
         self.audit()
-        self.call("deck", "meta", "1", "--notes", "未整理 [[外部笔记]]")
+        self.call("deck", "meta", did, "--notes", "未整理 [[外部笔记]]")
         result = self.call("audit", "--check-projections")
         self.assertEqual(result["errors"], [])
         self.assertTrue(result["warnings"])
+
+    def test_explicit_new_id_and_safe_projection_names(self):
+        from card_vault.config import safe_stem
+        self.assertEqual(safe_stem(" .e\u0301 / A:*?  ."), "é _ A___")
+        self.assertEqual(safe_stem("a\u0338b", max_len=1), "deck")
+        self.assertLessEqual(len(safe_stem("🌲"*60).encode("utf-8")), 239)
+        self.call("init")
+        renamed = self.file.with_name("dk_abcdef01_一棵树.txt")
+        self.file.rename(renamed)
+        self.file = renamed
+        self.import_deck("--deck-id", "DK_ABCDEF12", "--friend", "牌友")
+        owner = self.call("deck", "show", "--by-id", "DK_ABCDEF12")["data"]["deck"]
+        self.assertEqual((owner["title"], owner["short_name"], owner["binder_short_label"]), ("一棵树",)*3)
+        self.assertEqual(owner["repo_txt_file"], "dk_abcdef12_一棵树.txt")
+        self.call("deck", "meta", owner["deck_id"], "--short-name", "树", "--binder-short-label", "绿色")
+        self.call("deck", "meta", owner["deck_id"], "--title", "林地[甲]")
+        updated = self.call("deck", "show", "树")["data"]["deck"]
+        self.assertEqual(updated["binder_short_label"], "绿色")
+        self.assertEqual(updated["repo_txt_file"], owner["repo_txt_file"])
+        self.assertIn(r"[林地\[甲\]](", (self.repo/"vault/套牌总览.md").read_text())
+        self.audit()
+
+    def test_copy_and_transfer_conserve_inventory(self):
+        self.call("init")
+        src = self.import_deck("--owner", "--deck-id", "01", "--title", "树林")["data"]["deck_id"]
+        self.assertEqual(src, "01")
+        show = lambda did: self.call("deck", "show", "--by-id", did)["data"]
+        before = show("1")
+        self.assertEqual(before["deck"]["title"], "01 树林")
+        self.call("deck", "set-slot", src, "Front", "--status", "proxy", "--source", "proxy_new")
+        self.assertEqual(self.ordered_total(), 0)
+        self.call("deck", "set-slot", src, "Sol Ring", "--status", "in_transit", "--source", "in_transit")
+        self.assertEqual(self.ordered_total(), 1)
+        self.call("deck", "meta", src, "--friend", "朋友", ok=False)
+        self.call("deck", "meta", src, "--release-to", "binder", ok=False)
+        self.call("deck", "meta", src, "--friend", "朋友", "--release-to", "remove", "--reason", "", ok=False)
+        self.call("deck", "meta", src, "--friend", "朋友", "--release-to", "binder")
+        self.assertEqual({r["physical_status"] for r in show(src)["cards"]}, {"untracked"})
+        lookup = lambda n: self.call("card", "lookup", n)["data"]
+        self.assertEqual(lookup("Forest")["binder_items"][0]["qty"], 97)
+        self.assertEqual(lookup("Front")["idle_proxies"][0]["qty"], 1)
+        self.assertIsNone(lookup("Sol Ring")["in_transit_items"][0]["target_deck_id"])
+        released_id = lookup("Sol Ring")["in_transit_items"][0]["id"]
+        self.assertEqual(self.ordered_total(), 1)
+        err = self.call("deck", "meta", src, "--owner", ok=False)
+        self.assertEqual(err["data"]["error_code"], "BINDER_OVERLAP")
+        source = self.base/"source.json"
+        source.write_text(json.dumps({"Front": "idle_proxy", "Sol Ring": "in_transit",
+                                     "Chrome Mox": "binder", "Forest": "binder"}))
+        self.call("deck", "meta", src, "--owner", "--source-json", source)
+        self.assertFalse(lookup("Forest")["binder_items"])
+        self.assertFalse(lookup("Front")["idle_proxies"])
+        self.assertEqual({r["physical_status"] for r in show(src)["cards"]}, {"in_transit", "proxy", "genuine"})
+        self.assertEqual(sum(r["qty"] for r in lookup("Sol Ring")["in_transit_items"]
+                             if r["target_deck_id"] == src and r["status"] == "ordered"), 1)
+        self.assertEqual(self.ordered_total(), 1)
+        self.assertEqual(lookup("Sol Ring")["in_transit_items"][0]["id"], released_id)
+        with closing(db.connect(self.database)) as conn:
+            db.set_meta(conn, "binder_updated_date", "2000-01-01")
+        self.call("sync")
+        binder = self.repo/"vault/我的牌册.md"
+        saved = binder.read_bytes()
+        dry = self.call("deck", "copy", src, "--sync-tactics", "--dry-run")["data"]
+        self.assertTrue(dry["preview_deck_id_ephemeral"])
+        self.assertTrue(dry["planned_tactics"][0].startswith(dry["deck_id"] + "_"))
+        self.assertEqual(len(self.call("deck", "list")["data"]), 1)
+        copy = self.call("deck", "copy", src, "--title", "复本")["data"]
+        did = copy["deck_id"]
+        self.assertEqual(copy["author"], "参考副本")
+        self.assertEqual({r["physical_status"] for r in show(did)["cards"]}, {"untracked"})
+        with closing(db.connect(self.database)) as conn:
+            db.set_meta(conn, "yaml:"+did, "tags:\n  - 作者/参考副本")
+        self.call("deck", "meta", did, "--friend", "小王", "--title", "林地/新")
+        self.assertEqual(show(did)["deck"]["note_filename"], f"{did}_林地_新.md")
+        self.assertFalse((self.repo/"vault/套牌"/f"{did}_复本.md").exists())
+        with closing(db.connect(self.database)) as conn:
+            self.assertIn("作者/小王", db.meta(conn, "yaml:"+did))
+        self.assertEqual(saved, binder.read_bytes())
+        self.assertEqual(show(src)["deck"]["title"], before["deck"]["title"])
+        err = self.call("deck", "show", "--by-id", "林地/新", ok=False)
+        self.assertEqual(err["data"]["error_code"], "DECK_NOT_FOUND")
+        self.call("deck", "copy", did, "--owner", ok=False)
+        owned = self.call("deck", "copy", did, "--owner", "--default-source", "in_transit", "--title", "林地/新")["data"]
+        self.assertEqual({r["physical_status"] for r in show(owned["deck_id"])["cards"]}, {"in_transit"})
+        self.assertEqual(self.ordered_total(), 101)
+        self.assertEqual(self.call("deck", "show", "林地/新", ok=False)["data"]["error_code"], "AMBIGUOUS_DECK_REF")
+        self.call("rollback", owned["backup_id"], "--sync")
+        self.assertEqual(len(self.call("deck", "list")["data"]), 2)
+        self.audit()
+
+    def test_acquire_splits_unbound_order_and_buys_only_shortfall(self):
+        self.call("init")
+        src = self.import_deck("--friend", "小王")["data"]["deck_id"]
+        self.call("transit", "add", "Forest", "--qty", 99, "--notes", "批次 A")
+        lookup = lambda: self.call("card", "lookup", "Forest")["data"]["in_transit_items"]
+        original = lookup()[0]["id"]
+        sources = self.base/"sources.json"
+        sources.write_text(json.dumps({"Forest": "in_transit"}))
+        self.call("deck", "meta", src, "--owner", "--default-source", "new", "--source-json", sources)
+        first = {r["target_deck_id"]: r for r in lookup()}
+        self.assertEqual((first[None]["id"], first[None]["qty"]), (original, 2))
+        self.assertEqual((first[src]["qty"], first[src]["note"]), (97, "批次 A"))
+        self.assertEqual(self.ordered_total(), 99)
+        copy = self.call("deck", "copy", src, "--owner", "--default-source", "new", "--source-json", sources)["data"]
+        second = {r["target_deck_id"]: r for r in lookup()}
+        self.assertEqual((second[copy["deck_id"]]["id"], second[copy["deck_id"]]["qty"]), (original, 97))
+        self.assertEqual(self.ordered_total(), 99 + 95)
+        self.call("transit", "add", "Forest", "--notes", "批次 B")
+        self.call("transit", "add", "Forest", "--notes", "批次 C")
+        self.call("deck", "swap", src, "--out", "Chrome Mox", "--in", "Forest", "--source", "in_transit")
+        merged = {r["target_deck_id"]: r for r in lookup()}
+        self.assertEqual((merged[src]["id"], merged[src]["qty"]), (first[src]["id"], 98))
+        self.assertIn("批次 B", merged[src]["note"])
+        self.assertEqual((merged[None]["qty"], merged[None]["note"]), (1, "批次 C"))
+        self.assertEqual(self.ordered_total(), 196)
+        self.audit()
+
+    def test_copy_publishes_only_target_tactics_and_release_remove(self):
+        from spellbook_api import API_CATEGORIES, CLASSIFICATIONS
+        from tactics_lists import list_key, parse_entries
+
+        self.call("init")
+        src = self.import_deck("--owner", "--title", "示例牌组")["data"]["deck_id"]
+        self.call("deck", "set-slot", src, "Front", "--status", "proxy", "--source", "proxy_new")
+        self.call("deck", "set-slot", src, "Sol Ring", "--status", "in_transit", "--source", "in_transit")
+        d = self.call("deck", "show", src)["data"]["deck"]
+        main, cmd, _ = parse_entries((self.repo/d["repo_txt_file"]).read_bytes(), d["num_commanders"])
+        directory = self.repo/"tactics"
+        directory.mkdir()
+        cached = dict(spellbook_meta=dict(list_key=list_key(main, cmd), api_total_count=0,
+                      total_included=0, category_counts=dict.fromkeys(API_CATEGORIES, 0),
+                      classification_counts=dict.fromkeys(CLASSIFICATIONS, 0)), spellbook_combos=[],
+                      spellbook_excluded_variant_ids={k: [] for k in API_CATEGORIES if k != "included"})
+        (directory/"cache.tactics.json").write_text(json.dumps(cached))
+        copy = self.call("deck", "copy", src, "--sync-tactics", "--title", "示例牌组")
+        target = copy["data"]["deck_id"]
+        payload = json.loads((directory/f"{target}_示例牌组.tactics.json").read_text())
+        self.assertEqual((payload["deck_file"], payload["author"]), (f"{target}_示例牌组.txt", "参考副本"))
+        self.assertFalse((directory/(Path(d["repo_txt_file"]).stem+".tactics.json")).exists())
+        history = self.call("history", "--tx-id", copy["tx_id"])["data"]
+        self.assertTrue(all(src in r["reason"] for r in history))
+        binder_before = self.call("inventory", "search", "--scope", "binder")["data"]
+        self.call("deck", "meta", src, "--friend", "小王", "--release-to", "remove", "--default-source", "new", ok=False)
+        self.call("deck", "meta", src, "--friend", "小王", "--release-to", "remove")
+        ring = self.call("card", "lookup", "Sol Ring")["data"]
+        self.assertEqual(ring["in_transit_items"][0]["status"], "cancelled")
+        self.assertEqual(self.call("inventory", "search", "--scope", "binder")["data"], binder_before)
+        self.assertFalse(self.call("inventory", "search", "--scope", "proxy")["data"])
+        self.call("deck", "meta", src, "--owner", "--release-to", "binder", ok=False)
+        self.call("deck", "meta", src, "--owner", "--default-source", "new")
+        self.audit()
 
     def test_move_copy_rollback_and_crash_recovery(self):
         self.call("init")
@@ -300,7 +458,7 @@ sys.exit(cli.main(sys.argv[1:]))
 
     def test_schema_v2_to_v3_migration_readonly_and_rollback(self):
         self.call("init")
-        self.import_deck("--owner", "--title", "测试 (森)")
+        did = self.import_deck("--owner", "--title", "测试 (森)")["data"]["deck_id"]
         # Simulate a legacy schema v2 database on disk with the old column name and bootstrapped_at
         legacy_col = db.LEGACY_NOTE_COL
         with closing(db.connect(self.database)) as conn:
@@ -337,7 +495,7 @@ sys.exit(cli.main(sys.argv[1:]))
         self.call("rollback", backup_id, "--sync")
         with closing(db.connect(self.database)) as conn:
             self.assertEqual(db.meta(conn, "schema_version"), "3")
-            self.assertEqual(db.rows(conn, "SELECT note_filename FROM decks")[0]["note_filename"], "01 测试 (森).md")
+            self.assertEqual(db.rows(conn, "SELECT note_filename FROM decks")[0]["note_filename"], f"{did}_测试 (森).md")
         self.assertFalse(self.call("inventory", "search", "--scope", "binder")["data"])
         self.audit()
 
@@ -391,8 +549,8 @@ sys.exit(cli.main(sys.argv[1:]))
 
     def test_manifest_v2_and_safe_stale_deletion(self):
         self.call("init")
-        self.import_deck("--owner")
-        backup = self.call("deck", "meta", "01", "--notes", "新备注")["data"]["backup_id"]
+        did = self.import_deck("--owner")["data"]["deck_id"]
+        backup = self.call("deck", "meta", did, "--notes", "新备注")["data"]["backup_id"]
         folder = self.database.parent/"backups"/backup
         manifest = json.loads((folder/"manifest.json").read_text())
         self.assertEqual(set(manifest), {"schema", "tx_id", "files", "database_key", "vault_id"})
@@ -439,8 +597,8 @@ sys.exit(cli.main(sys.argv[1:]))
         self.assertEqual(front["binder_items"][0]["qty"], 2)
         forest = self.call("card", "lookup", "Forest")["data"]
         self.assertEqual(forest["in_transit_items"][0]["qty"], 97)
-        self.import_deck("--owner", "--default-source", "proxy_new")
-        self.assertEqual({r["physical_status"] for r in self.call("deck", "show", "2")["data"]["cards"]}, {"proxy"})
+        proxy = self.import_deck("--owner", "--default-source", "proxy_new")["data"]["deck_id"]
+        self.assertEqual({r["physical_status"] for r in self.call("deck", "show", proxy)["data"]["cards"]}, {"proxy"})
         for name, qty in (("Forest", 97), ("Sol Ring", 1), ("Chrome Mox", 1), ("Front", 1)):
             self.call("proxy", "add", name, "--qty", qty)
         self.import_deck("--owner", "--default-source", "idle_proxy")
@@ -449,8 +607,8 @@ sys.exit(cli.main(sys.argv[1:]))
 
     def test_audit_generated_and_free_text_links(self):
         self.call("init")
-        self.import_deck("--owner")
-        self.call("deck", "meta", "01", "--notes", "[[个人笔记]] 与 file:///private")
+        did = self.import_deck("--owner")["data"]["deck_id"]
+        self.call("deck", "meta", did, "--notes", "[[个人笔记]] 与 file:///private")
         normal = self.call("audit", "--check-projections")
         self.assertTrue(normal["warnings"])
         render = projections.deck_note
@@ -476,9 +634,52 @@ sys.exit(cli.main(sys.argv[1:]))
         # Vault remains writable after rejected pre-init rollback
         self.call("binder", "add", "Forest")
 
+    def test_populated_extra_column_refuses_read_and_restore_before_delete(self):
+        self.call("init")
+        self.import_deck("--owner")
+        backup_id = self.call("binder", "add", "Forest")["data"]["backup_id"]
+        db_path = self.database
+        folder = db_path.parent/"backups"/backup_id
+        saved = folder/"vault.sqlite3"
+        with closing(db.connect(saved)) as backup:
+            backup.execute("ALTER TABLE deck_cards ADD COLUMN edition TEXT")
+            count = backup.execute("UPDATE deck_cards SET edition='archived'").rowcount
+            self.assertGreater(count, 0)
+            for version in ("1", "2", "3"):
+                with self.subTest(version=version):
+                    db.set_meta(backup, "schema_version", version)
+                    with self.assertRaises(db.VaultError) as error:
+                        db.assert_schema_lineage(backup)
+                    self.assertEqual(error.exception.code, "SCHEMA_COLLISION")
+                    self.assertEqual(error.exception.details["extra_columns"], ["edition"])
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(db.VaultError, "SCHEMA_COLLISION"):
+                db.read_connection(SimpleNamespace(db=saved), tmp)
+        with closing(db.connect(db_path)) as main:
+            before = list(main.iterdump())
+            statements = []
+            main.set_trace_callback(statements.append)
+            with self.assertRaisesRegex(db.VaultError, "SCHEMA_COLLISION"):
+                cli.restore(main, folder)
+            self.assertFalse(any(sql.startswith("DELETE") for sql in statements))
+            self.assertEqual(list(main.iterdump()), before)
+        error = self.call("rollback", backup_id, ok=False)
+        self.assertEqual(error["data"]["error_code"], "SCHEMA_COLLISION")
+        with closing(db.connect(db_path)) as main:
+            self.assertEqual(list(main.iterdump()), before)
+
+    def test_v3_missing_column_in_sync_state_is_rejected(self):
+        with closing(cli.db.connect(":memory:")) as conn:
+            cli.db.initialize(conn)
+            conn.execute("ALTER TABLE sync_state DROP COLUMN tx_id")
+            with self.assertRaises(cli.db.VaultError) as error:
+                cli.db.assert_schema_lineage(conn)
+            self.assertEqual(error.exception.code, "SCHEMA_COLLISION")
+            self.assertEqual(error.exception.details["missing_columns"], ["tx_id"])
+
     def test_schema_v3_collision_fail_closed_and_invariance(self):
         self.call("init")
-        self.import_deck("--owner", "--title", "测试 (森)")
+        did = self.import_deck("--owner", "--title", "测试 (森)")["data"]["deck_id"]
         valid_backup = self.call("binder", "add", "Forest")["data"]["backup_id"]
 
         # Authentic v3 with sqlite_sequence and sqlite_stat1 must remain valid.

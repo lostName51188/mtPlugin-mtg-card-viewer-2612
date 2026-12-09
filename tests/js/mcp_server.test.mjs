@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync } from 'node:fs';
+import { mkdirSync,mkdtempSync,writeFileSync,readFileSync,realpathSync,rmSync,symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -48,7 +48,7 @@ test('真实 stdio 初始化、链接、建册与库存变化，原面板及项�
   assert.equal((await client.init()).protocolVersion,'2024-11-05');
   assert.deepEqual((await client.rpc('ping')).result,{});
   const {tools} = (await client.rpc('tools/list')).result;
-  assert.equal(new Set(tools.map(t=>t.name)).size,6);
+  assert.equal(new Set(tools.map(t=>t.name)).size,8);
   assert.equal((await client.rpc('unknown')).error.code,-32601);
   assert.equal((await client.rpc('tools/call',{name:'mtg_lookup_card',arguments:{}})).error.code,-32602);
   client.send({method:'notifications/cancelled',params:{requestId:999}});
@@ -59,6 +59,9 @@ test('真实 stdio 初始化、链接、建册与库存变化，原面板及项�
   const page = await (await fetch(before.viewer_url)).text();
   const token = page.match(/name="viewer-token" content="([a-f0-9]{64})"/)[1];
   const api = async path=>(await fetch(before.base_url+'/api/'+path,{headers:{'X-Viewer-Token':token}})).json();
+  assert.deepEqual(await api('decks'), {vault_initialized:false,decks:[]});
+  assert.deepEqual(await api('deck?id=01'), {vault_initialized:false,deck:null,cards:[]});
+  assert.equal((await client.call('mtg_list_decks')).decks_url,before.decks_url);
   const uninitializedHealth = await api('health');
   const open = await client.call('mtg_open_viewer',{card:'阳光戒',cards:['Sol Ring']});
   const panel = before.base_url + '/?project=' + project;
@@ -100,8 +103,49 @@ test('真实 stdio 初始化、链接、建册与库存变化，原面板及项�
   engine(['precon','add','Sol Ring','--source','测试预组','--bucket','神器与无色','--color-identity','C']);
   const stock = await api('stock?name=Sol+Ring');
   assert.equal(stock.vault_initialized,true); assert.equal(stock.found,true); assert.equal(stock.owned,false);
+  const listFile = join(tmp, 'forest.txt');
+  writeFileSync(listFile,'99 Forest\n1 Sol Ring\n');
+  engine(['deck','import','01',listFile,'--owner']);
+  const {decks} = await client.call('mtg_list_decks');
+  for (const [query, expected] of [['',400],['?id=a-b',400],['?id=missing',404]]) {
+    const res = await fetch(before.base_url+'/api/deck'+query, {headers:{'X-Viewer-Token':token}});
+    assert.equal(res.status,expected);
+    if (expected===404) assert.equal((await res.json()).error_code,'DECK_NOT_FOUND');
+  }
+  assert.equal(decks[0].card_count,100);
+  assert.deepEqual(decks[0].commanders,[{en_name:'Sol Ring',zh_name:''}]);
+  const opened = await client.call('mtg_open_deck_viewer',{deck_id:'1',deck_ids:['01','1']});
+  assert.equal(opened.deck_links.length,1);
+  assert.equal(opened.deck_url,before.base_url+'/decks?deck=01&project='+project);
+  for (const args of [{deck_ids:['01','missing']},{deck_id:'--json'}]) {
+    const {result} = await client.rpc('tools/call',{name:'mtg_open_deck_viewer',arguments:args});
+    assert.equal(result.isError,true);
+  }
+  engine(['deck','copy','01']);
+  const list = await api('decks');
+  const copy = list.decks.find(d => d.deck_id !== '01');
+  const events = await fetch(before.base_url+'/api/events', {
+    headers:{'X-Viewer-Token':token}, signal:AbortSignal.timeout(5000),
+  });
+  const reader = events.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    const focused = await client.call('mtg_open_deck_viewer', {
+      deck_id:copy.deck_id.toUpperCase(),deck_ids:[copy.deck_id,'1','01'],
+    });
+    assert.deepEqual(focused.deck_links.map(d=>d.deck_id),[copy.deck_id,'01']);
+    assert.equal(new URL(focused.deck_url).searchParams.get('deck'),copy.deck_id);
+    let event = '';
+    while (!event.includes('\n\n')) {
+      const part = await reader.read();
+      assert.equal(part.done,false);
+      event += part.value;
+    }
+    assert.equal(event,'event: deck_focus\ndata: '+JSON.stringify({deck_id:copy.deck_id,seq:2})+'\n\n');
+  } finally { await reader.cancel(); }
+  assert.equal((await api('deck?id='+copy.deck_id)).deck.author,'参考副本');
+  assert.equal((await api('card?name=Sol+Ring')).vault.friend_deck_cards[0].deck_id,copy.deck_id);
   const inventory = await client.call('mtg_vault_search',{query:'Sol Ring',within_colors:'C'});
-  assert.match(inventory.results[0].label,/可能存在.*测试预组/);
+  assert.match(inventory.results.find(r => r.location === 'precon_maybe_items').label,/可能存在.*测试预组/);
   for (const health of [uninitializedHealth, await api('health')]) {
     assert.deepEqual(Object.keys(health).sort(),['ok','project_id','vault_initialized','vault_mode','catalog_count','vault_dict_count','translator_configured','translator_provider'].sort());
     assert.equal(JSON.stringify(health).includes(tmp),false);
@@ -155,6 +199,11 @@ test('MCP 与面板 API 对 SCHEMA_COLLISION 库透传错误码且不修改磁�
   assert.equal(lookup.vault.error_code, 'SCHEMA_COLLISION');
   assert.match(lookup.vault.error, /SCHEMA_COLLISION/);
 
+  for (const name of ['mtg_list_decks','mtg_open_deck_viewer']) {
+    const {result} = await client.rpc('tools/call',{name,arguments:{}});
+    assert.equal(result.isError,true);
+    assert.match(result.content[0].text,/SCHEMA_COLLISION/);
+  }
   const searchRes = await client.rpc('tools/call', {name: 'mtg_vault_search', arguments: {query: 'Sol Ring'}});
   assert.equal(searchRes.result.isError, true);
   assert.match(searchRes.result.content[0].text, /SCHEMA_COLLISION/);
@@ -165,5 +214,10 @@ test('MCP 与面板 API 对 SCHEMA_COLLISION 库透传错误码且不修改磁�
   assert.equal(stock.error_code, 'SCHEMA_COLLISION');
   assert.match(stock.error, /SCHEMA_COLLISION/);
 
+  for (const path of ['/api/decks','/api/deck?id=01']) {
+    const res = await fetch(status.base_url + path, {headers: {'X-Viewer-Token': token}});
+    assert.equal(res.status,503);
+    assert.equal((await res.json()).error_code,'SCHEMA_COLLISION');
+  }
   assert.deepEqual(readFileSync(dbPath), bytesBefore);
 });

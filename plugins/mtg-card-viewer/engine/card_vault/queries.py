@@ -1,4 +1,5 @@
 """Structured, read-only views of the vault."""
+import json
 from collections import Counter
 from pathlib import Path
 from .colors import normalize_color_identity
@@ -49,27 +50,47 @@ def lookup(conn, value):
     return data
 
 
+def deck_by_id(conn, deck_id):
+    key = deck_id.strip().lower()
+    if len(key) == 1 and key.isdecimal():
+        key = key.zfill(2)
+    d = one(conn, "SELECT * FROM decks WHERE deck_id=?", (key,)) if key else None
+    if not d:
+        raise VaultError("DECK_NOT_FOUND", f"未知套牌 ID {deck_id}")
+    return d
+
+
+def deck_list(conn, owner_only=False):
+    result = rows(conn, """SELECT d.*,
+        (SELECT coalesce(sum(qty),0) FROM deck_cards WHERE deck_id=d.deck_id) AS card_count,
+        (SELECT json_group_array(json_object('en_name',en_name,'zh_name',zh_name))
+         FROM (SELECT dc.en_name,c.zh_name FROM deck_cards dc JOIN cards c USING(en_name)
+               WHERE dc.deck_id=d.deck_id AND dc.role='commander' ORDER BY dc.rowid)) AS commanders
+        FROM decks d WHERE (?=0 OR is_owner_deck=1) ORDER BY d.deck_id""", (owner_only,))
+    for d in result:
+        d["commanders"] = json.loads(d["commanders"])
+    return result
+
+
 def deck(conn, ref):
     ref = ref.strip()
-    if not ref:
-        raise ValueError("套牌引用不能为空")
-    row = one(conn, "SELECT * FROM decks WHERE deck_id=?", (ref,))
-    if not row and len(ref) == 1 and ref.isdecimal():
-        row = one(conn, "SELECT * FROM decks WHERE deck_id=?", (ref.zfill(2),))
-    if row:
-        return row
+    try:
+        return deck_by_id(conn, ref)
+    except VaultError:
+        pass
     fields = ("repo_txt_file", "short_name", "binder_short_label", "title")
     condition = " OR ".join(f"casefold({field})=:ref" for field in fields)
     matches = rows(conn, "SELECT * FROM decks WHERE "+condition+" ORDER BY deck_id", {"ref": ref.casefold()})
     if not matches:
         raise ValueError("未知套牌 "+ref)
     if len(matches) > 1:
-        raise ValueError(f"套牌名称不唯一 {ref!r}：{[d['deck_id'] for d in matches]}")
+        raise VaultError("AMBIGUOUS_DECK_REF", f"套牌名称不唯一 {ref!r}：请改用 deck_id",
+                         candidates=[{k: d[k] for k in ("deck_id", "title", "author")} for d in matches])
     return matches[0]
 
 
 def slots(conn, did):
-    return rows(conn, "SELECT dc.*, c.zh_name,c.mana_cost,c.color_identity,c.is_game_changer,c.is_mdfc,c.is_saga,c.is_enchantment "
+    return rows(conn, "SELECT dc.*, c.primary_category,c.zh_name,c.mana_cost,c.color_identity,c.is_game_changer,c.is_mdfc,c.is_saga,c.is_enchantment "
                 "FROM deck_cards dc JOIN cards c USING(en_name) WHERE deck_id=? ORDER BY dc.rowid", (did,))
 
 

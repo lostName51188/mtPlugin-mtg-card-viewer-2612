@@ -25,7 +25,7 @@ body:
       placeholder: |
         - OS: macOS / Linux / Windows
         - WorkBuddy 版本: 5.12.3
-        - 插件版本: 1.1.1
+        - 插件版本: 1.2.0
         - Node / Python 版本:
     validations:
       required: true

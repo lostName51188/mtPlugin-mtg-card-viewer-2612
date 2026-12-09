@@ -9,6 +9,10 @@
 - **项目内本地牌册引擎（SQLite + 标准 Markdown）**：在用户确认的项目目录内维护本人卡本、本人套牌、牌友套牌（不计入个人资产）、闲置代牌、在途订单与预组可能清单，自动生成 `vault/我的牌册.md`、`vault/套牌总览.md` 与 `vault/套牌/*.md`。
 - **强工作区确认与安全边界**：首次使用必须向用户展示并确认完整工作区路径；拒绝初始化在系统根目录、用户主目录本身或 WorkBuddy 配置目录内。
 
+- **套牌卡表面板**。点击已入库的套牌名称，在 `/decks` 切换卡图与文本视图，按类别、法术力或实体状态浏览，并在同窗查看单卡、官方裁定与持有情况。自动导入与复制使用不可变 ID，改名后链接继续指向原套牌。
+
+插件提供 8 个 MCP 工具：`mtg_vault_status`、`mtg_lookup_card`、`mtg_get_rulings`、`mtg_open_viewer`、`mtg_vault_search`、`mtg_record_mentions`、`mtg_list_decks`、`mtg_open_deck_viewer`。用 `mtg_list_decks` 获取当前会话的卡表链接，或用 `mtg_open_deck_viewer` 按 ID 聚焦。
+
 ## 平台支持
 
 - **macOS**：已实机验证（WorkBuddy 5.12.3 + Node.js 20+ + Python 3.10+）

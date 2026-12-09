@@ -28,6 +28,7 @@ deck diff
 deck swap
 deck set-slot
 deck import
+deck copy
 deck meta
 inventory search
 binder add
@@ -87,10 +88,11 @@ def parser():
         for command in commands.split("|"):
             parsers[command].add_argument(*flags, **kwargs)
 
-    arg("deck show|deck diff|deck swap|deck set-slot|deck meta", "deck_id")
+    arg("deck show|deck diff|deck swap|deck set-slot|deck meta|deck copy", "deck_id")
     arg("card lookup|deck set-slot|binder remove|transit add|transit arrive|transit cancel|proxy add|proxy remove|precon add|precon promote|precon remove|catalog upsert", "card")
     arg("binder add|binder set", "card", nargs="?")
     arg("deck list", "--owner-only", action="store_true")
+    arg("deck show", "--by-id", action="store_true")
     arg("deck diff", "--file")
     arg("deck diff", "--other")
     arg("deck swap", "--out", action="extend", nargs="+", required=True)
@@ -106,23 +108,26 @@ def parser():
     arg("deck import", "inputs", nargs="*")
     arg("deck import", "--deck-id")
     arg("deck import", "--file")
-    authors = parsers["deck import"].add_mutually_exclusive_group(required=True)
-    authors.add_argument("--author")
-    authors.add_argument("--owner", action="store_true")
-    authors.add_argument("--friend")
+    for cmd in ("deck import", "deck meta", "deck copy"):
+        authors = parsers[cmd].add_mutually_exclusive_group(required=cmd == "deck import")
+        authors.add_argument("--author")
+        authors.add_argument("--owner", action="store_true")
+        authors.add_argument("--friend")
     arg("deck import", "--commander", action="append", default=[])
-    arg("deck import", "--default-source", choices=ops.IMPORT_SOURCES)
-    arg("deck import", "--source-json", type=Path)
+    arg("deck import|deck meta|deck copy", "--default-source", choices=ops.IMPORT_SOURCES)
+    arg("deck import|deck meta|deck copy", "--source-json", type=Path)
     arg("deck import", "--metadata-json", type=Path)
     arg("deck import", "--fetch-scryfall", action="store_true")
     arg("deck import", "--commanders", type=int, choices=[1, 2], default=1)
     arg("deck import", "--repo-txt-file")
     for flag in ("--title", "--short-name"):
-        arg("deck import|deck meta", flag)
+        arg("deck import|deck meta|deck copy", flag)
     for flag, default in (("--colors", ""), ("--bracket", ""), ("--group-tag", "待分档")):
         arg("deck import", flag, default=default)
-        arg("deck meta", flag)
-    arg("deck meta", "--notes", "--notes-markdown", dest="notes_markdown")
+        arg("deck meta|deck copy", flag)
+    arg("deck meta", "--release-to", choices=("binder", "remove"))
+    arg("deck meta|deck copy", "--binder-short-label")
+    arg("deck meta|deck copy", "--notes", "--notes-markdown", dest="notes_markdown")
     arg("deck meta", "--binder-intro-note")
     arg("inventory search", "term", nargs="?", default="")
     arg("inventory search", "--scope", choices=["all", *queries.INVENTORY_TABLES], default="all")
@@ -180,9 +185,9 @@ def inspect(conn, a, p):
     if cmd == "card lookup":
         return queries.lookup(conn, a.card)
     if cmd == "deck list":
-        return db.rows(conn, "SELECT * FROM decks WHERE (?=0 OR is_owner_deck=1) ORDER BY deck_id", (a.owner_only,))
+        return queries.deck_list(conn, a.owner_only)
     if cmd == "deck show":
-        d = queries.deck(conn, a.deck_id)
+        d = (queries.deck_by_id if a.by_id else queries.deck)(conn, a.deck_id)
         return {"deck": d, "cards": queries.slots(conn, d["deck_id"])}
     if cmd == "deck diff":
         return queries.deck_diff(conn, a.deck_id, a.file, a.other, p)
@@ -210,7 +215,7 @@ def targets(conn, p, tactics=None, target="all"):
         outputs.update(tactics)
     for path in db.load_state(conn, p):
         if path not in outputs and ((target != "repo" and path.parent == p.docs/"套牌" and path.suffix == ".md") or
-                                    (target != "docs" and path.parent == p.repo and re.fullmatch(r"\d{2}_.+\.txt", path.name))):
+                                    (target != "docs" and path.parent == p.repo and re.fullmatch(r"(?:\d{2}|dk_[0-9a-f]{8})_.+\.txt", path.name))):
             outputs[path] = None
     return outputs
 
@@ -220,31 +225,35 @@ def restore(conn, folder):
     if snapshot.resolve() != snapshot:
         raise ValueError("备份数据库路径重定向")
     conn.execute("ATTACH DATABASE ? AS saved", (snapshot.as_uri()+"?mode=ro",))
+    version = db.assert_schema_lineage(conn, schema="saved")
+    if version is None:
+        raise VaultError("SCHEMA_COLLISION", "备份数据库缺少版本表")
+    # The transaction upgrades the destination before restore.
+    if db.assert_schema_lineage(conn) != db.SCHEMA_VERSION:
+        raise VaultError("SCHEMA_COLLISION", "目标数据库尚未升级到当前版本")
     saved_id = conn.execute("SELECT value FROM saved.meta WHERE key='vault_id'").fetchone()
     if not saved_id or saved_id[0] != db.meta(conn, "vault_id"):
         raise ValueError("备份数据库身份不匹配")
     saved_init = conn.execute("SELECT value FROM saved.meta WHERE key IN ('initialized_at','bootstrapped_at') LIMIT 1").fetchone()
     if not saved_init or not saved_init[0]:
         raise ValueError("不能回滚到初始化前的空快照")
-    saved_ver = conn.execute("SELECT value FROM saved.meta WHERE key='schema_version'").fetchone()
-    if (saved_ver[0] if saved_ver else "1") not in db.SUPPORTED_SCHEMA_VERSIONS:
-        raise VaultError("UNSUPPORTED_SCHEMA", "备份数据库版本不受支持，无法回滚")
-    db.assert_schema_lineage(conn, schema="saved")
+    columns = {}
+    for table in db.TABLE_KEYS:
+        if version == db.SCHEMA_VERSION:
+            # Both schemas match the same v3 column sets. Select by name so
+            # migrated databases can have a different physical column order.
+            src = dst = sorted(db.V3_TABLE_COLUMNS[table])
+        else:
+            src = sorted(db._table_columns(conn, table, "saved"))
+            aliases = db.LEGACY_COLUMN_ALIASES.get(table, {})
+            dst = [aliases.get(col, col) for col in src]
+            if not src or len(set(dst)) != len(src):
+                raise VaultError("SCHEMA_COLLISION", "旧版备份缺表或列映射冲突", table=table)
+        columns[table] = (", ".join(src), ", ".join(dst))
     for table in reversed(db.TABLE_KEYS):
         conn.execute(f"DELETE FROM main.{table}")
-    for table in db.TABLE_KEYS:
-        main_cols = {r[1] for r in conn.execute(f"PRAGMA main.table_info({table})")}
-        aliases = db.LEGACY_COLUMN_ALIASES.get(table, {})
-        saved_info = [r[1] for r in conn.execute(f"PRAGMA saved.table_info({table})")]
-        src_cols, dst_cols = [], []
-        seen_dst = set()
-        for col in saved_info:
-            target = col if col in main_cols else aliases.get(col)
-            if target and target in main_cols and target not in seen_dst:
-                src_cols.append(col)
-                dst_cols.append(target)
-                seen_dst.add(target)
-        conn.execute(f"INSERT INTO main.{table} ({', '.join(dst_cols)}) SELECT {', '.join(src_cols)} FROM saved.{table}")
+    for table, (src, dst) in columns.items():
+        conn.execute(f"INSERT INTO main.{table} ({dst}) SELECT {src} FROM saved.{table}")
     db.ensure_schema(conn)
 
 
@@ -315,7 +324,7 @@ def check_init_destination(a, p):
     if p.db.exists() or (p.repo / ".mtg-vault/vault.sqlite3").exists():
         raise ValueError("项目数据库已存在")
     if not (p.repo/CONFIG_NAME).exists() and (any((p.repo/n).exists() for n in ("deck_lists.py", "vault"))
-            or p.docs.exists() or any(p.repo.glob("[0-9][0-9]_*.txt"))):
+            or p.docs.exists() or any(p.repo.glob("dk_*_*.txt")) or any(p.repo.glob("[0-9][0-9]_*.txt"))):
         raise ValueError("项目含已有牌册文件，请换目录")
     if a.no_sync:
         raise ValueError("init 必须同步初始投影")
@@ -464,7 +473,7 @@ def transaction(conn, prior, p, a, write, publication=None):
                 result.update(stats)
             today = datetime.now().astimezone().date().isoformat()
             binder_date = today
-            if cmd == "deck import" and a.author != "本人":
+            if (cmd == "deck import" and a.author != "本人") or getattr(a, "preserve_binder_date", False):
                 binder_date = db.meta(conn, "binder_updated_date") or db.meta(conn, "updated_date") or db.initialized_at(conn)[:10]
             db.set_meta(conn, "binder_updated_date", binder_date)
             db.set_meta(conn, "updated_date", today)

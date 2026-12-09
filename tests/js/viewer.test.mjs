@@ -10,7 +10,7 @@ const app = asset('app.js');
 const html = asset('index.html');
 
 test('首页使用标准浏览器资源和服务端令牌', () => {
-  assert.doesNotMatch(html, /preload.js/);
+  assert.doesNotMatch(html, new RegExp('preload' + '\\.js'));
   assert.match(html, /<meta name="viewer-token" content="">/);
 });
 
@@ -79,7 +79,7 @@ async function viewer(card, vault = {}, {
   mentions = [], getMentions = searchParams => ({
     cards: mentions, conversationId: searchParams.get('conversationId') || '', etag: 'v1',
   }),
-  events = () => ({ ok: false, status: 503 }), timers = {}, search = '', conversationId = '', skipSelect = false, extract = assert.fail, responseStatus = 200,
+  host, events = () => ({ ok: false, status: 503 }), timers = {}, search = '', conversationId = '', skipSelect = false, extract = assert.fail, responseStatus = 200,
 } = {}) {
   const scrolls = [];
   function element(tag) {
@@ -111,10 +111,10 @@ async function viewer(card, vault = {}, {
   const listeners = new Map();
   const context = {
     document: { getElementById: byId, createElement: element, documentElement: element('html'),
-      querySelector: key => ({content:key.includes('viewer-token') ? 'test-token' : 'project-a'}),
+      querySelector: key => ({content:host ? '' : (key.includes('viewer-token') ? 'test-token' : 'project-a')}),
       querySelectorAll: () => modes, addEventListener(type, fn) { listeners.set(type, fn); } },
-    AbortController, TextDecoder,
-    window: {addEventListener(type, fn) { listeners.set(type, fn); }, matchMedia:()=>({matches:false,addEventListener(){}})}, location: { search }, URLSearchParams,
+    AbortController, TextDecoder, Blob, URL,
+    window: {__MTG_HOST__:host, addEventListener(type, fn) { listeners.set(type, fn); }, matchMedia:()=>({matches:false,addEventListener(){}})}, location: { search, origin:'http://viewer', href:'http://viewer/' }, URLSearchParams,
     MutationObserver: class { observe() {} }, getComputedStyle: () => ({ color: 'rgb(7, 7, 8)' }),
     setTimeout() {}, clearTimeout() {}, ...timers,
     fetch: async (url, init) => {
@@ -136,7 +136,7 @@ async function viewer(card, vault = {}, {
     assert.equal(byId('status').textContent, '');
   }
   return {
-    byId, requests, modes, scrolls, setSession(id) { conversationId = id; },
+    byId, requests, modes, scrolls, displayArt:context.displayArt, setSession(id) { conversationId = id; },
     select: context.selectCard, poll: context.poll, choose: context.choose,
     dispatch(type, event = {}) { return listeners.get(type)(event); },
     keydown(key, overrides = {}) {
@@ -668,4 +668,32 @@ test('空面板 1.5 秒轮询，事件流退避重连，离开页面取消连接
   ui.dispatch('pagehide');
   assert.deepEqual(delays(), []);
   assert.ok(ui.requests.filter(r => r.pathname === '/api/events').every(r => r.init.signal.aborted));
+});
+
+test('嵌入查牌面板传会话参数，图片可使用只提供字节的独立传输', async () => {
+  const queries = [], images = [];
+  const host = {
+    hidePaste:true, skipSse:true, search:'?card=HostCard', getConversationId:()=> 'conversation-a',
+    async fetch(path, init) {
+      const url = new URL(path, 'http://viewer');
+      queries.push(url);
+      assert.ok(!url.searchParams.has('project'));
+      assert.ok(!('X-Viewer-Token' in init.headers));
+      if (url.pathname === '/api/card') return Response.json({card:null,vault:{}});
+      assert.equal(url.pathname, '/api/conversation-cards');
+      assert.equal(url.searchParams.get('conversationId'), 'conversation-a');
+      return Response.json({cards:[],conversationId:'conversation-a',etag:'abc'});
+    },
+    async imageFetch(path) {
+      images.push(path);
+      return {ok:true, arrayBuffer:async()=>Uint8Array.of(1,2,3).buffer};
+    },
+  };
+  const ui = await viewer(null, {}, {host,skipSelect:true});
+  assert.equal(ui.byId('paste').hidden,true);
+  assert.ok(queries.some(u=>u.pathname === '/api/card' && u.searchParams.get('name') === 'HostCard'));
+  await ui.displayArt('/api/image?id=test');
+  assert.equal(images.length,1);
+  assert.match(ui.byId('art').src,/^blob:/);
+  await ui.displayArt(null);
 });

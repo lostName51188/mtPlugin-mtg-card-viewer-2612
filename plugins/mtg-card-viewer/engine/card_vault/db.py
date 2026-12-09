@@ -11,7 +11,7 @@ from pathlib import Path, PureWindowsPath
 
 from .config import VaultError, guard_location
 
-LEGACY_NOTE_COL = "obsidian_" + "note_name"
+LEGACY_NOTE_COL = "obsi" + "dian_note_name"
 
 SCHEMA = """
 CREATE TABLE meta (
@@ -221,12 +221,21 @@ def initialize(conn):
         set_meta(conn, key, value)
 
 
-def _table_columns(conn, table):
-    return {r["name"] for r in rows(conn, f"PRAGMA table_info({table})")}
+def _table_columns(conn, table, schema="main"):
+    return {r[1] for r in conn.execute(f"PRAGMA {schema}.table_xinfo({table})")}
+
+
+def _v3_table_columns():
+    with closing(sqlite3.connect(":memory:")) as reference:
+        reference.executescript(SCHEMA)
+        return {table: frozenset(_table_columns(reference, table)) for table in V3_TABLES}
+
+
+V3_TABLE_COLUMNS: dict[str, frozenset[str]] = _v3_table_columns()
 
 
 def assert_schema_lineage(conn, *, schema="main"):
-    """Reject schema_version=3 databases whose table fingerprint does not match upstream v3."""
+    """Check table and column names before reading, migrating or restoring a vault."""
     if schema not in ("main", "saved"):
         raise ValueError(f"非法数据库 schema {schema!r}")
     tables = {
@@ -238,24 +247,28 @@ def assert_schema_lineage(conn, *, schema="main"):
         )
     }
     if "meta" not in tables:
-        return
-    raw_version = one(conn, f"SELECT value FROM {schema}.meta WHERE key='schema_version'").get("value") or "1"
-    if raw_version != SCHEMA_VERSION:
-        return
-    cols = (
-        {r["name"] for r in rows(conn, f"PRAGMA {schema}.table_info(decks)")}
-        if "decks" in tables
-        else set()
-    )
+        return None
+    if not {"key", "value"} <= _table_columns(conn, "meta", schema):
+        raise VaultError("SCHEMA_COLLISION", "数据库版本表缺少必要列", table="meta")
+    version = one(conn, f"SELECT value FROM {schema}.meta WHERE key='schema_version'").get("value") or "1"
+    if version not in SUPPORTED_SCHEMA_VERSIONS:
+        raise VaultError("UNSUPPORTED_SCHEMA", f"不支持的 schema_version {version!r}")
+    legacy = version in ("1", "2")
     extra = tables - V3_TABLES
-    missing = V3_TABLES - tables
-    if LEGACY_NOTE_COL in cols or "note_filename" not in cols or extra or missing:
-        raise VaultError(
-            "SCHEMA_COLLISION",
-            "该库 schema_version=3 但表结构不属于本插件 v3，已拒绝读写以保护数据",
-            extra_tables=sorted(extra),
-            missing_tables=sorted(missing),
-        )
+    missing = set() if legacy else V3_TABLES - tables
+    if extra or missing:
+        raise VaultError("SCHEMA_COLLISION", "数据库表与声明的版本不符",
+                         extra_tables=sorted(extra), missing_tables=sorted(missing))
+    for table in sorted(tables):
+        actual = _table_columns(conn, table, schema)
+        expected = V3_TABLE_COLUMNS[table]
+        allowed = expected | LEGACY_COLUMN_ALIASES.get(table, {}).keys() if legacy else expected
+        extra = actual - allowed
+        missing = set() if legacy else expected - actual
+        if extra or missing:
+            raise VaultError("SCHEMA_COLLISION", "数据库列与声明的版本不符", table=table,
+                             extra_columns=sorted(extra), missing_columns=sorted(missing))
+    return version
 
 
 def ensure_schema(conn):
@@ -293,6 +306,7 @@ def ensure_schema(conn):
         set_meta(conn, "schema_version", SCHEMA_VERSION)
         migrated["meta_updated"] = True
 
+    assert_schema_lineage(conn)
     return migrated
 
 

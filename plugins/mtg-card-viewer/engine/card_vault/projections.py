@@ -121,9 +121,9 @@ def md_link(target_path, from_dir, paths=None):
     return "/".join(quote(seg, safe="") for seg in rel.parts)
 
 
-def note_link(paths, note):
+def note_link(paths, note, label=None):
     path = paths.docs / "套牌" / filename(note, ".md")
-    label = path.stem.replace("[", r"\[").replace("]", r"\]")
+    label = (path.stem if label is None else label).replace("[", r"\[").replace("]", r"\]")
     return f"[{label}]({md_link(path, paths.docs, paths)})"
 
 
@@ -152,7 +152,7 @@ def deck_note(conn, d, cards, combos, paths):
     parts.extend(["## 完整 100 张分类牌表", *deck_groups(d, cards, False), "## 纯英文牌表（可直接复制导入 Moxfield / 模拟器）",
                   "```text\n"+english(cards)+"```"])
     overview = [did]+([] if d["is_owner_deck"] else [author])+[
-        note_link(paths, d["note_filename"]), cmds, d["colors"], d["bracket"], len(gc), land_text, len(combos)]
+        note_link(paths, d["note_filename"], d["title"]), cmds, d["colors"], d["bracket"], len(gc), land_text, len(combos)]
     return document(parts), overview
 
 
@@ -279,7 +279,7 @@ def render(conn, paths, tactics=None, target="all"):
             sagas = total(lambda r: r["is_saga"])
             enchant = total(lambda r: r["is_enchantment"] or r["is_saga"] or r["note_section_label"] == "结界")
             summary = f"{sagas} 传记 / {enchant} 结界 / "+summary
-        body.extend([f"## {number(i)}、在用：{note_link(paths, d['note_filename'])}（共 {total(lambda r: True)} 张｜{summary}）",
+        body.extend([f"## {number(i)}、在用：{note_link(paths, d['note_filename'], d['title'])}（共 {total(lambda r: True)} 张｜{summary}）",
                      "牌册备注（保留记录时的状态）" if d["binder_intro_note"] else "", d["binder_intro_note"], *deck_groups(d, cards, True)])
     raw = meta(conn, "binder_yaml")
     title = frontmatter("---\n"+raw+"\n---")[1]["title"]
