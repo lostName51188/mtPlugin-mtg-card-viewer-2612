@@ -161,6 +161,7 @@ jobs:
 
   deploy-pages:
     name: Deploy Marketplace Zip to Pages
+    if: ${{ always() && needs.stage-pages.result == 'success' }}
     needs: [stage-pages]
     runs-on: ubuntu-latest
     environment:
