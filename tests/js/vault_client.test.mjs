@@ -216,3 +216,63 @@ test('自定义命令与初始化判定可独立于项目运行', async () => {
   assert.equal((await vault.lookupCard('Card')).vault_initialized,true);
   assert.ok(calls.includes('deck show --by-id 01') && calls.includes('card lookup Card'));
 });
+
+test('库存汇总计入卡本、代牌、已订购在途与本人套牌，排除预组和朋友套牌', async t => {
+  const {client, data, inventory, save} = setup(t);
+  const deckRow = (en_name,deck_id,physical_status,qty) => ({en_name,location:'deck_cards',deck_id,physical_status,qty});
+  data[inventory] = [
+    {en_name:'Sol Ring',location:'binder_items',qty:2,zh_name:'阳光戒*',color_identity:''},
+    deckRow('Sol Ring','01','genuine',1),
+    {en_name:'Sol Ring',location:'precon_maybe_items',qty:1},
+    {en_name:'Arcane Denial',location:'idle_proxies',qty:1,color_identity:'U'},
+    {en_name:'Wasteland',location:'in_transit_items',qty:1,status:'ordered'},
+    {en_name:'Wasteland',location:'in_transit_items',qty:1,status:'cancelled'},
+    deckRow('Friend Card','02','genuine',4),
+  ];
+  save();
+  const result = await client.listInventory();
+  const by = Object.fromEntries(result.cards.map(card => [card.en_name,card]));
+  assert.equal(result.vault_initialized,true);
+  // 卡本 2 + 本人套牌 1；预组只是「可能存在」不计入。
+  assert.equal(by['Sol Ring'].qty,3);
+  assert.equal(by['Sol Ring'].binder,2);
+  assert.equal(by['Sol Ring'].deck,1);
+  assert.equal(by['Sol Ring'].precon_maybe,1);
+  assert.equal(by['Sol Ring'].owned,true);
+  assert.equal(by['Sol Ring'].zh_name,'阳光戒');
+  assert.deepEqual(by['Sol Ring'].decks.map(deck => deck.title),['本人牌组']);
+  assert.equal(by['Arcane Denial'].qty,1);
+  // 已取消的在途不计入。
+  assert.equal(by['Wasteland'].qty,1);
+  // 朋友套牌只作参考，不计入本人库存、也不算持有。
+  assert.equal(by['Friend Card'].qty,0);
+  assert.equal(by['Friend Card'].owned,false);
+  assert.equal(result.total_cards,4);
+  assert.equal(result.total_copies,5);
+});
+
+test('库存汇总在未建册时返回空结构，引擎报错时透传 error_code', async t => {
+  const dir = mkdtempSync(join(tmpdir(),'wb-inv-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const client = new VaultClient(dir,{python:{cmd:'python',prefixArgs:[]}});
+  const empty = await client.listInventory();
+  assert.equal(empty.vault_initialized,false);
+  assert.deepEqual(empty.cards,[]);
+  assert.equal(empty.total_cards,0);
+  mkdirSync(join(dir,'.mtg-vault'));
+  writeFileSync(join(dir,'.mtg-vault.json'),'{}');
+  writeFileSync(join(dir,'.mtg-vault/vault.sqlite3'),'');
+  const broken = new VaultClient(dir,{python:{cmd:'python',prefixArgs:[]}, execute: async () => {
+    throw Object.assign(new Error('exit 1'), {stdout: JSON.stringify({
+      ok:false, data:{error_code:'SCHEMA_COLLISION'}, errors:['已拒绝读写以保护数据'],
+    })});
+  }});
+  const failed = await broken.listInventory();
+  assert.equal(failed.error_code,'SCHEMA_COLLISION');
+  assert.match(failed.error,/保护数据/);
+});
+
+test('库存范围只接受引擎认识的取值', async t => {
+  const {client} = setup(t);
+  await assert.rejects(() => client.listInventory({scope:'everything'}),/无效的库存范围/);
+});

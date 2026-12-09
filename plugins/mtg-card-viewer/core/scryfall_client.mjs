@@ -199,6 +199,23 @@ export class ScryfallClient {
     return bytes;
   }
 
+  /** 取一张卡图：先看本地缓存，未命中再下载；来源必须是 Scryfall 图站。
+   * 供卡图墙的缩略图代理复用（未指定印刷版本的牌只有默认卡图）。
+   */
+  async getCachedImage(key, source) {
+    if (!source) return null;
+    const cached = this.store.readImage(key);
+    if (cached) return cached;
+    let url;
+    try { url = new URL(source); } catch { return null; }
+    if (url.origin !== 'https://cards.scryfall.io' || url.username || url.password) return null;
+    const response = await this.request(url);
+    if (!response) return null;
+    const bytes = Buffer.from(await response.arrayBuffer());
+    this.store.writeImage(key, bytes);
+    return bytes;
+  }
+
   async autocomplete(q) {
     const data = await this.json('/cards/autocomplete?' + new URLSearchParams({ q }));
     return (data?.data || []).map(en_name => ({ en_name, zh_name: '', color_identity: '', source: 'scryfall' }));

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { withTacticsFile, buildTacticsGuide, safeUrl } from './tactics_guide.mjs';
 import { validId } from './cache_store.mjs';
+import { CardMeta } from './card_meta.mjs';
 import { CardMatcher } from './card_matcher.mjs';
 import { isInitialized, validDeckId } from './vault_client.mjs';
 
@@ -39,6 +40,7 @@ export function createApi({ store, vault, scryfall, session, translator, project
   const routes = new Map();
   const get = (path, handler) => routes.set('GET ' + path, handler);
   const fail = (status, error) => Response.json({ error }, { status });
+  const meta = new CardMeta(store, scryfall);
   let matcher, dictionaryKey;
   function dictionary() {
     const key = [vault.version, scryfall?.catalog?.savedAt, store?.version].join('/');
@@ -176,6 +178,25 @@ export function createApi({ store, vault, scryfall, session, translator, project
   });
 
   get('/api/stock', ({ name }) => name?.trim() ? vault.lookupCard(name, { refresh: true }) : fail(400, '缺少牌名'));
+
+  // 库存数据源：按牌名汇总 + 展示层分类字段（种类 / 法术力值 / 颜色）。
+  get('/api/inventory', async ({ scope }) => {
+    try {
+      const data = await vault.listInventory({ scope: scope || 'all' });
+      data.cards = await meta.attachAll(data.cards);
+      return data;
+    } catch (error) {
+      return fail(500, error.message || '读取库存失败');
+    }
+  });
+
+  // 库存缩略图：未指定印刷版本的牌只有默认卡图，必须经本机代理才能过 CSP。
+  get('/api/card-image', async ({ id }) => {
+    if (!validId(id)) return fail(404, '未知卡图');
+    const bytes = await scryfall.getCachedImage('meta_' + id + '.jpg', meta.imageOf(id)).catch(() => null);
+    return bytes ? new Response(bytes, { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400' } })
+      : fail(404, '未知卡图');
+  });
 
   get('/api/rulings', async ({ id, name = '', zhName = '', refresh }) => {
     if (!validId(id)) return fail(400, '无效的牌张 ID');

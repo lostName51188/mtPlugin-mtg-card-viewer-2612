@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url';
 const engineEntryPath = fileURLToPath(new URL('../engine/mtg_cards.py', import.meta.url));
 const run = promisify(execFile);
 const priority = ['none', 'friend_deck_only', 'precon_maybe', 'proxy_or_transit', 'owned'];
+const inventoryScopes = new Set(['all', 'binder', 'precon', 'proxy', 'transit', 'deck']);
+const inventoryLocations = { binder_items: 'binder', idle_proxies: 'proxy', in_transit_items: 'transit',
+  precon_maybe_items: 'precon_maybe', deck_cards: 'deck' };
 const empty = () => ({
   vault_initialized: true, found: false, owned: false, is_game_changer: false, color_identity: '', binder_items: [],
   own_deck_cards: [], friend_deck_cards: [], idle_proxies: [], in_transit_items: [], precon_maybe_items: [],
@@ -271,5 +274,48 @@ export class VaultClient {
     }
     if (generation === this.version) this.lookups.set(key, { time: Date.now(), value });
     return value;
+  }
+
+  /** 库存汇总：卡本现货 + 闲置代牌 + 已订购在途 + 本人套牌内的牌，按牌名聚合。
+   * 预组候选只标「可能有」，朋友套牌不计入持有 —— 与引擎 `inventory search` 的口径一致。
+   */
+  async listInventory({ scope = 'all' } = {}) {
+    const blank = { total_cards: 0, total_copies: 0, cards: [] };
+    if (!inventoryScopes.has(scope)) throw new Error('无效的库存范围');
+    if (!this.checkInitialized()) return { ...blank, vault_initialized: false };
+    if (!this.version) await this.refresh();
+    else await this.refreshing;
+    if (!this.ok) return { ...blank, vault_initialized: true, error: this.error, ...(this.errorCode ? { error_code: this.errorCode } : {}) };
+    const rows = await this.command(['inventory', 'search', '', '--scope', scope]);
+    const cards = new Map();
+    for (const row of rows) {
+      const card = cards.get(row.en_name) || {
+        en_name: row.en_name, zh_name: (row.zh_name || '').replace(/\*+$/, ''), color_identity: row.color_identity || '',
+        qty: 0, binder: 0, proxy: 0, transit: 0, deck: 0, precon_maybe: 0, owned: false, decks: [],
+      };
+      const qty = Number(row.qty) || 0;
+      switch (inventoryLocations[row.location]) {
+        case 'binder': card.binder += qty; card.owned = true; break;
+        case 'proxy': card.proxy += qty; break;
+        // 在途只有「已订购」算进库存，已到货和已取消由别的位置体现。
+        case 'transit': if (row.status === 'ordered') card.transit += qty; break;
+        case 'precon_maybe': card.precon_maybe += qty; break;
+        case 'deck': {
+          const deck = this.decks.get(row.deck_id);
+          if (deck?.is_owner_deck !== 1) break;
+          card.deck += qty;
+          if (row.physical_status === 'genuine') card.owned = true;
+          if (!card.decks.some(item => item.deck_id === deck.deck_id)) {
+            card.decks.push({ deck_id: deck.deck_id, title: deck.title, short_name: deck.short_name, author: deck.author });
+          }
+          break;
+        }
+      }
+      cards.set(row.en_name, card);
+    }
+    const list = [...cards.values()].map(card => ({ ...card, qty: card.binder + card.proxy + card.transit + card.deck }));
+    list.sort((a, b) => a.en_name.localeCompare(b.en_name));
+    return { vault_initialized: true, total_cards: list.length,
+      total_copies: list.reduce((sum, card) => sum + card.qty, 0), cards: list };
   }
 }

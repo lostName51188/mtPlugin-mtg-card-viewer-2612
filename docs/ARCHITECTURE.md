@@ -7,7 +7,7 @@
 1. **MCP 服务与本地面板（`server/` + `core/`，Node.js 20+）**：
    - `server/mcp_server.mjs` 通过 stdio 向 WorkBuddy 暴露 8 个只读/聚焦工具（`mtg_vault_status`、`mtg_lookup_card`、`mtg_get_rulings`、`mtg_open_viewer`、`mtg_vault_search`、`mtg_record_mentions`、`mtg_list_decks`、`mtg_open_deck_viewer`），启动时从 `.codebuddy-plugin/plugin.json` 动态读取版本号。
    - `server/http_server.mjs` 仅在 `127.0.0.1` 监听本地端口，提供查牌面板静态资源、REST API 及 `GET /api/events` SSE 推送，使对话中的所有查牌链接复用同一个右侧预览标签页并在切牌时原地聚焦。
-   - `core/scryfall_client.mjs` 与 `core/cache_store.mjs` 负责 Scryfall 卡面/官方裁定拉取与本地持久化缓存；`core/translator.mjs` 仅负责可选的官方裁定 AI 简体中文翻译（卡面文字直接显示官方印刷中文或英文 Oracle）。
+   - `core/scryfall_client.mjs` 与 `core/cache_store.mjs` 负责 Scryfall 卡面/官方裁定拉取与本地持久化缓存；`core/card_meta.mjs` 缓存库存接口筛选用的种类/法术力值/颜色（只留在面板数据目录，不写入牌册数据库）；`core/translator.mjs` 仅负责可选的官方裁定 AI 简体中文翻译（卡面文字直接显示官方印刷中文或英文 Oracle）。
 2. **WorkBuddy 技能层（`skills/`）**：
    - `skills/mtg-card-viewer/SKILL.md`：规范工作区确认、默认正文牌名加链、单标签页原地聚焦与查牌体验。
    - `skills/mtg-project-vault/SKILL.md`：规范本地建册、本人/牌友套牌录入、卡本重叠确认、换牌与库存查询（改名避开外部同名牌册技能冲突）。
