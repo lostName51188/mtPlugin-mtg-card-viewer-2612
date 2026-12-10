@@ -5,6 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { VaultClient, detectPython, buildWriteCommandPrefixes, isInitialized } from '../../plugins/mtg-card-viewer/core/vault_client.mjs';
 
+function lookupSlot(deck, physical_status) {
+  return { deck_id: deck.deck_id, physical_status, is_owner_deck: deck.is_owner_deck,
+    deck_title: deck.title, deck_short_name: deck.short_name, deck_author: deck.author };
+}
+
 function setup(t) {
   const dir = mkdtempSync(join(tmpdir(),'mtg-cli-'));
   t.after(() => rmSync(dir,{recursive:true,force:true}));
@@ -41,11 +46,12 @@ function setup(t) {
     row('DeckTransit','deck_cards',{deck_id:'01',physical_status:'in_transit'}),row('Ordered','in_transit_items',{status:'ordered'}));
   data['card lookup Fear'] = {card:{en_name:'Fear of Death'}};
   data['card lookup Time'] = {ambiguous:true,card:{en_name:'Time'}};
+  const [ownDeck, friendDeck] = data['deck list'];
   data['card lookup Front'] = {card:{en_name:'Front // Back',color_identity:'UR',is_game_changer:1},
-    deck_cards:['genuine','proxy','in_transit','untracked'].map(physical_status => ({physical_status,deck_id:'01'}))
-      .concat([{deck_id:'02',physical_status:'genuine'}]),
+    deck_cards:['genuine','proxy','in_transit','untracked'].map(status => lookupSlot(ownDeck, status))
+      .concat(lookupSlot(friendDeck, 'genuine')),
     in_transit_items:['ordered','arrived','cancelled'].map(status => ({status})), binder_items:[]};
-  data['card lookup Friend'] = {card:{en_name:'Friend'},deck_cards:[{deck_id:'02',physical_status:'genuine'}]};
+  data['card lookup Friend'] = {card:{en_name:'Friend'},deck_cards:[lookupSlot(friendDeck, 'genuine')]};
   const save = () => writeFileSync(join(dir,'fixture.json'), JSON.stringify(data));
   save();
   return {client:new VaultClient(dir,{python:{cmd:path,prefixArgs:[]}}), data, inventory, save, calls:() => readFileSync(join(dir,'calls'),'utf8').trim().split('\n').map(JSON.parse)};
@@ -89,6 +95,20 @@ test('五级互斥提示、10 秒缓存与手动刷新 L1', async t => {
   assert.equal(hints().Friend,'owned');
   assert.equal(calls().filter(args=>args[0]==='deck').length,2);
   assert.equal(calls().filter(args=>args[0]==='card').length,2);
+});
+test('套牌转为本人后普通单卡查询采用最新归属', async t => {
+  const {client, data, save, calls} = setup(t);
+  await client.refresh();
+  const friend = data['deck list'][1];
+  const slot = lookupSlot({...friend, author:'本人', is_owner_deck:1}, 'genuine');
+  data['card lookup Friend'].deck_cards = [slot];
+  save();
+
+  const result = await client.lookupCard('Friend');
+  assert.equal(result.owned, true);
+  assert.deepEqual(result.own_deck_cards, [slot]);
+  assert.deepEqual(result.friend_deck_cards, []);
+  assert.equal(calls().filter(args => args[0] === 'deck').length, 1);
 });
 test('CLI 不可用时返回独立资产错误', async t => {
   const {client} = setup(t);
@@ -186,15 +206,17 @@ test('列表与精确 ID 读取会更新新副本和作者的单卡资产缓存'
   const {client, data, save, calls} = setup(t);
   await client.listDecks();
   await client.lookupCard('Friend');
-  const copy = {deck_id:'dk_abcdef00',title:'副本',author:'好友',is_owner_deck:0};
+  const copy = {deck_id:'dk_abcdef00',title:'副本',short_name:'副本',author:'好友',is_owner_deck:0};
   data['deck list'].push(copy);
   data['deck show --by-id '+copy.deck_id] = {deck:copy,cards:[]};
-  data['card lookup Friend'].deck_cards.push({deck_id:copy.deck_id,physical_status:'untracked'});
+  data['card lookup Friend'].deck_cards.push(lookupSlot(copy, 'untracked'));
   save();
   await client.getDeck(copy.deck_id);
   assert.deepEqual(calls().find(args => args.includes('--by-id')), ['deck','show','--by-id',copy.deck_id,'--json']);
   assert.equal((await client.lookupCard('Friend')).friend_deck_cards.at(-1).deck_title,'副本');
-  copy.author = '新作者'; save();
+  copy.author = '新作者';
+  data['card lookup Friend'].deck_cards.at(-1).deck_author = copy.author;
+  save();
   await client.listDecks();
   assert.equal((await client.lookupCard('Friend')).friend_deck_cards.at(-1).deck_author,'新作者');
   await assert.rejects(client.getDeck('-flag'),/无效/);
