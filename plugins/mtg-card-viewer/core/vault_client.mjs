@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { homedir } from 'node:os';
@@ -10,7 +10,7 @@ const engineEntryPath = fileURLToPath(new URL('../engine/mtg_cards.py', import.m
 const run = promisify(execFile);
 const priority = ['none', 'friend_deck_only', 'precon_maybe', 'proxy_or_transit', 'owned'];
 const empty = () => ({
-  vault_initialized: true, found: false, owned: false, is_game_changer: false, color_identity: '', binder_items: [],
+  vault_initialized: true, found: false, owned: false, is_game_changer: false, color_identity: '', binder_entries: [], binder_items: [],
   own_deck_cards: [], friend_deck_cards: [], idle_proxies: [], in_transit_items: [], unbound_transit_printings: [], precon_maybe_items: [],
 });
 
@@ -33,6 +33,43 @@ function hint(row, decks) {
 }
 
 export const validDeckId = id => typeof id === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(id);
+
+export const validBinderId = id => typeof id === 'string' && /^bd_[0-9a-f]{2,29}$/.test(id);
+export const validBinderScope = id => id === 'pool' || id === 'all' || validBinderId(id);
+
+const maxBuffer = 32 * 1024 * 1024;
+
+function childCommand(cmd, argv, { env, input, timeout, onWriteTimeout }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, argv, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const output = { stdout: [], stderr: [] };
+    let size = 0, failure;
+    const timer = setTimeout(() => {
+      if (onWriteTimeout) onWriteTimeout();
+      else {
+        failure = new Error('项目引擎查询超时');
+        child.kill('SIGKILL');
+      }
+    }, timeout);
+    for (const stream of ['stdout', 'stderr']) {
+      child[stream].on('data', chunk => {
+        size += chunk.length;
+        if (size <= maxBuffer) output[stream].push(chunk);
+        else failure ??= new Error('项目引擎输出过长');
+      });
+    }
+    child.on('error', error => { failure = error; });
+    child.stdin.on('error', error => { if (error.code !== 'EPIPE') failure = error; });
+    child.once('close', () => {
+      clearTimeout(timer);
+      if (failure) return reject(failure);
+      const stdout = Buffer.concat(output.stdout).toString();
+      if (!stdout) return reject(new Error(Buffer.concat(output.stderr).toString() || '项目引擎无输出'));
+      resolve({ stdout });
+    });
+    child.stdin.end(input);
+  });
+}
 
 export function isInitialized(repoDir) {
   if (!repoDir) return false;
@@ -123,6 +160,7 @@ export class VaultClient {
     this.execute = execute;
     this.active = 0;
     this.queue = [];
+    this.writeQueue = Promise.resolve();
     this.dictionary = [];
     this.decks = new Map();
     this.lookups = new Map();
@@ -136,25 +174,24 @@ export class VaultClient {
     return this.isInitializedFn ? Boolean(this.isInitializedFn()) : isInitialized(this.repoDir);
   }
 
-  async command(args) {
-    if (this.active >= 4) await new Promise(resolve => this.queue.push(resolve));
-    else this.active++;
-    try {
+  async command(args, { input, timeout, write = false } = {}) {
+    const stdin = input === undefined || typeof input === 'string' ? input : JSON.stringify(input);
+    const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
+    const runCommand = async onWriteTimeout => {
       if (!this.cliCommand && !this.repoDir) throw new Error('纯查牌模式未绑定项目');
       const runner = this.cliCommand || await this.python;
       if (!runner) throw new Error('需要 Python 3.10 或更高版本');
-      const timeout = Number(process.env.MTG_VAULT_TIMEOUT_MS) || 8000;
       const engineArgs = this.cliCommand ? [] : [engineEntryPath, '--repo-dir', this.repoDir];
       const argv = [...(runner.prefixArgs || []), ...engineArgs, ...args, '--json'];
+      const options = { env, maxBuffer, timeout: timeout ?? (write
+        ? Number(env.MTG_VAULT_WRITE_TIMEOUT_MS) || 60000 : Number(env.MTG_VAULT_TIMEOUT_MS) || 8000) };
       let stdout;
       try {
-        ({ stdout } = await this.execute(runner.cmd, argv, {
-          timeout,
-          maxBuffer: 32 * 1024 * 1024,
-          env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
-        }));
+        ({ stdout } = input !== undefined || write
+          ? await childCommand(runner.cmd, argv, { ...options, input: stdin, onWriteTimeout })
+          : await this.execute(runner.cmd, argv, options));
       } catch (error) {
-        if (!error.stdout) throw new Error('项目引擎查询失败（' + (error.code || error.signal) + '）');
+        if (!error.stdout) throw error;
         stdout = error.stdout;
       }
       const report = JSON.parse(stdout);
@@ -162,11 +199,50 @@ export class VaultClient {
         throw Object.assign(new Error(report.errors?.join('；') || '项目引擎查询失败'), { code: report.data?.error_code });
       }
       return report.data;
-    } finally {
-      const next = this.queue.shift();
-      if (next) next();
-      else this.active--;
+    };
+    try {
+      if (write) {
+        return await new Promise((resolve, reject) => {
+          const timeoutError = () => reject(Object.assign(new Error('写入耗时超时，请刷新核对最终状态'), { code: 'VAULT_WRITE_TIMEOUT' }));
+          this.writeQueue = this.writeQueue.then(() => runCommand(timeoutError)).then(resolve, reject);
+        });
+      }
+      if (this.active >= 4) await new Promise(resolve => this.queue.push(resolve));
+      else this.active++;
+      try { return await runCommand(); }
+      finally {
+        const next = this.queue.shift();
+        if (next) next();
+        else this.active--;
+      }
+    } catch (error) {
+      if (/database(?: table| schema)? is (?:locked|busy)|SQLITE_(?:BUSY|LOCKED)/i.test([error.message, error.stderr, error.code].join(' '))) {
+        error.code = 'VAULT_LOCKED';
+      }
+      throw error;
     }
+  }
+
+  async listBinders() {
+    const emptyStats = { entry_count: 0, card_count: 0, unique_cards: 0 };
+    if (!this.checkInitialized()) return { vault_initialized: false, migration_required: false, state_revision: null,
+      binders: [], pool_stats: { ...emptyStats }, total_stats: { ...emptyStats } };
+    return this.command(['binder', 'list']);
+  }
+
+  async getBinder(scope) {
+    if (!validBinderScope(scope)) throw Object.assign(new Error('无效的牌册 ID'), { code: 'INVALID_INPUT' });
+    return this.command(['binder', 'show', ...(scope === 'pool' ? ['--pool'] : scope === 'all' ? ['--all'] : ['--by-id', scope])]);
+  }
+
+  async applyBinderChanges(payload, { dryRun = false } = {}) {
+    const result = await this.command(['binder', 'apply', '--payload-stdin', '--agent', 'binders-ui',
+      '--reason', '牌册页面保存修改', ...(dryRun ? ['--dry-run'] : [])], { input: JSON.stringify(payload), write: !dryRun });
+    if (!dryRun) {
+      await this.refreshing;
+      await this.refresh();
+    }
+    return result;
   }
 
   refresh() {
@@ -269,7 +345,7 @@ export class VaultClient {
         const card = data.card;
         Object.assign(value, { found: true, zh_name: (card.zh_name || '').replace(/\*+$/, ''), mana_cost: card.mana_cost,
           is_game_changer: card.is_game_changer === 1, color_identity: card.color_identity || '',
-          binder_items: data.binder_items || [], idle_proxies: data.idle_proxies || [],
+          binder_entries: data.binder_entries || [], binder_items: data.binder_items || [], idle_proxies: data.idle_proxies || [],
           unbound_transit_printings: data.unbound_transit_printings || [],
           precon_maybe_items: data.precon_maybe_items || [],
           in_transit_items: (data.in_transit_items || []).filter(row => row.status === 'ordered'),

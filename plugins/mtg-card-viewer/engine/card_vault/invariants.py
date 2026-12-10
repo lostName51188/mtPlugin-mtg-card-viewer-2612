@@ -1,9 +1,11 @@
 """Checks shared by mutations and the audit command."""
+import re
+
 from .colors import CANONICAL_IDENTITY
 from .config import GC, UNLIMITED, LIMITS
 from .db import rows
 from .formats import normalize_slot_note
-from . import printings
+from . import binders, printings
 
 
 def validate_all(conn):
@@ -74,7 +76,47 @@ def validate_all(conn):
                 valid = False
             if not valid:
                 errors.append(dict(code="INVALID_PRINTING_ATTR", **row))
+    seen_names = set()
+    for binder in rows(conn, "SELECT * FROM binders"):
+        try:
+            if not re.fullmatch(r"bd_[0-9a-f]{2,29}", binder["binder_id"] or ""):
+                raise ValueError("无效牌册 ID")
+            fields = binders.binder_fields(binder)
+            folded = fields["name"].casefold()
+            if folded in seen_names or any(binder[k] != v for k, v in fields.items()):
+                raise ValueError("名称重复或文本未归一化")
+            seen_names.add(folded)
+        except ValueError:
+            errors.append(dict(code="BINDER_SPEC_INVALID", binder_id=binder["binder_id"]))
+    check("BINDER_SLOT_OUT_OF_RANGE", """SELECT e.entry_id FROM binder_entries e LEFT JOIN binders b USING(binder_id)
+        WHERE (e.binder_id IS NULL AND (page IS NOT NULL OR pocket IS NOT NULL))
+           OR (e.binder_id IS NOT NULL AND (b.binder_id IS NULL OR typeof(page)!='integer' OR page NOT BETWEEN 1 AND pages
+               OR typeof(pocket)!='integer' OR pocket NOT BETWEEN 1 AND page_rows*page_cols))""")
+    check("BINDER_ENTRY_TOTAL_MISMATCH", """WITH stock AS (SELECT en_name,qty FROM binder_items),
+        entries AS (SELECT en_name,sum(qty) qty FROM binder_entries GROUP BY en_name)
+        SELECT * FROM (SELECT * FROM stock EXCEPT SELECT * FROM entries)
+        UNION SELECT * FROM (SELECT * FROM entries EXCEPT SELECT * FROM stock)""")
+    check("BINDER_ENTRY_PRINTING_MISMATCH", """WITH stock AS (
+        SELECT en_name,set_code,collector_number,lang,finish,qty FROM item_printings WHERE location='binder'),
+        entries AS (SELECT en_name,set_code,collector_number,lang,finish,sum(qty) FROM binder_entries
+        WHERE set_code IS NOT NULL GROUP BY en_name,set_code,collector_number,lang,finish)
+        SELECT * FROM (SELECT * FROM stock EXCEPT SELECT * FROM entries)
+        UNION SELECT * FROM (SELECT * FROM entries EXCEPT SELECT * FROM stock)""")
+    for row in rows(conn, "SELECT * FROM binder_entries"):
+        try:
+            binders.integer(row["qty"], "qty")
+            binders.integer(row["slot_order"], "slot_order", 0)
+            attrs = binders.EMPTY_PRINTING if row["set_code"] is None else printings.attributes(row)
+            valid = (re.fullmatch(r"be_[0-9a-f]{2,37}", row["entry_id"] or "")
+                     and all(row[k] == v for k, v in attrs.items())
+                     and binders.string(row["note"], "note", 300) == row["note"]
+                     and binders.string(row["en_name"], "en_name", 200, required=True, normalize=False) == row["en_name"])
+        except ValueError:
+            valid = False
+        if not valid:
+            errors.append(dict(code="BINDER_ENTRY_INVALID_ATTR", entry_id=row["entry_id"]))
     check("ORPHAN_CARD_PRINTING", """SELECT en_name,set_code,collector_number FROM card_printings
         EXCEPT SELECT en_name,set_code,collector_number FROM deck_card_printings
-        EXCEPT SELECT en_name,set_code,collector_number FROM item_printings""")
+        EXCEPT SELECT en_name,set_code,collector_number FROM item_printings
+        EXCEPT SELECT en_name,set_code,collector_number FROM binder_entries WHERE set_code IS NOT NULL""")
     return errors

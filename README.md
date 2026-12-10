@@ -2,7 +2,11 @@
 
 面向 **WorkBuddy**（Agent Plugins 1.0.0）的万智牌（Magic: The Gathering）查牌、官方裁定译文与项目内指挥官牌册管理插件。
 
-v1.4.1 中，同一浏览器来源、同一项目下，单卡页与套牌页可以并存，每类最多一个活跃页面。新开的同类页面接管后，旧页停止轮询和事件订阅。若旧页仍显示，可点「在此接管为唯一页面」恢复。套牌弹窗的「在单卡页打开 ↗」可直接查看该牌。
+v1.5.0 中，单卡页 `/`、套牌页 `/decks`、牌册页 `/binders` 在同一浏览器来源和项目下各保留一个活跃页面。点击牌张可以预览或跳转单卡页。再次打开已有草稿的牌册时，原标签页保留草稿并接收定位指令。
+
+使用 `mtg_list_binders` 查询牌册目录，再用 `mtg_open_binder_viewer` 传入 `binder_id` 打开指定牌册，也可传 `pool`（未入册牌仓）或 `all`（全部馆藏）。在文字列表、卡图网格或实体页格中按标识色、法术力值、类别和印刷版本筛选。一个格位可混放多条牌张并调整顺序。
+
+Schema v5 将原有现货及印刷分配迁入未入册牌仓。Schema v4 可只读浏览，先用项目引擎运行 `schema migrate --dry-run`，确认后运行 `schema migrate --apply --agent WorkBuddy --reason "升级项目牌册"`。添加、移动、改数量和调整牌册规格都进入当前标签页的项目草稿。点击「查看变更并确认保存」核对预演，再点「确认写入」。遇到外部修改时可逐项选择保留草稿或采用最新值。
 
 「我的套牌」默认收起。点击套牌名或在途订单的目标编号可打开该套牌。简中规则和部分卡图由大学院废墟提供，社区自制卡图属于非官方粉丝内容，遵循 Wizards of the Coast Fan Content Policy。[mtgch.com](https://mtgch.com/) · [Fan Content Policy](https://company.wizards.com/en/legal/fancontentpolicy)
 

@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlencode
 
-from . import db
+from . import binders, db
 from .colors import normalize_color_identity
 from .config import BASICS, GC, USER_AGENT
 from .catalog import catalog
@@ -144,14 +144,17 @@ def prepare_import(a, paths):
 
 
 RENAME_TABLES = (
-    "deck_cards", "binder_items", "in_transit_items", "precon_maybe_items", "idle_proxies",
-    "card_printings", "deck_card_printings", "item_printings",
+    "deck_cards", "in_transit_items", "precon_maybe_items", "idle_proxies",
+    "card_printings", "deck_card_printings",
 )
 
 
 def rename_card(conn, old_name, new_name):
     conn.execute("PRAGMA defer_foreign_keys=ON")
     conn.execute("UPDATE cards SET en_name=?,is_game_changer=? WHERE en_name=?", (new_name, int(new_name in GC), old_name))
+    binders.rename_card_stock(conn, old_name, new_name)
+    conn.execute("UPDATE item_printings SET en_name=? WHERE location IN ('proxy','transit') AND en_name=?",
+                 (new_name, old_name))
     for table in RENAME_TABLES:
         conn.execute(f"UPDATE {table} SET en_name=? WHERE en_name=?", (new_name, old_name))
 

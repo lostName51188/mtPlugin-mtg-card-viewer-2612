@@ -5,7 +5,7 @@
 本插件由三层组成，全部封装在 `plugins/mtg-card-viewer/` 运行时目录内：
 
 1. **MCP 服务与本地面板（`server/` + `core/`，Node.js 20+）**：
-   - `server/mcp_server.mjs` 通过 stdio 向 WorkBuddy 暴露 8 个只读/聚焦工具（`mtg_vault_status`、`mtg_lookup_card`、`mtg_get_rulings`、`mtg_open_viewer`、`mtg_vault_search`、`mtg_record_mentions`、`mtg_list_decks`、`mtg_open_deck_viewer`），启动时从 `.codebuddy-plugin/plugin.json` 动态读取版本号。
+   - `server/mcp_server.mjs` 通过 stdio 向 WorkBuddy 暴露 10 个只读/聚焦工具（`mtg_vault_status`、`mtg_lookup_card`、`mtg_get_rulings`、`mtg_open_viewer`、`mtg_vault_search`、`mtg_record_mentions`、`mtg_list_decks`、`mtg_open_deck_viewer`、`mtg_list_binders`、`mtg_open_binder_viewer`），启动时从 `.codebuddy-plugin/plugin.json` 动态读取版本号。
    - `server/http_server.mjs` 仅在 `127.0.0.1` 监听本地端口，提供查牌面板静态资源、REST API 及 `GET /api/events` SSE 推送，使对话中的所有查牌链接复用同一个右侧预览标签页并在切牌时原地聚焦。
    - `core/scryfall_client.mjs` 与 `core/cache_store.mjs` 负责 Scryfall 卡面/官方裁定拉取与本地持久化缓存；`core/translator.mjs` 仅负责可选的官方裁定 AI 简体中文翻译（卡面中文依序查询 Scryfall 简中、mtgch.com 与 Scryfall 繁中）。
 2. **WorkBuddy 技能层（`skills/`）**：
@@ -15,9 +15,17 @@
    - 入口为 `engine/mtg_cards.py`（CLI `prog="mtg-vault-cli"`），以项目根目录 `.mtg-vault.json` 与 `.mtg-vault/vault.sqlite3` 为唯一事实源。
    - 使用逻辑状态键（`docs:...` / `repo:...`）追踪已生成投影，防止路径移动或外部手动修改导致静默覆盖（`EXTERNAL_DRIFT`）。
 
+## 牌册编辑器
+
+`/binders` 与单卡及套牌页分别参与同源、同项目的单例协调。工具 `mtg_list_binders` 返回目录，`mtg_open_binder_viewer` 通过 `binder_focus` 指定活动牌册。侧边栏与浏览器属于不同源，并发保存使用项目修订号仲裁。
+
+页面读取同一 `state_revision` 的目录和全馆藏条目，在本地按操作顺序叠加草稿，供三种视图及目标格位预览共用。Schema v4 打开只读视图，迁移至 Schema v5 后可编辑命名容器与混放格位。标签页按项目在 sessionStorage 保存草稿和原值，仅在有草稿时监听离开事件。
+
+预演与写入都调用 `POST /api/binders/apply`。409 版本冲突时重读快照并核对各操作依赖的原值，冲突选择完成后再次预演。提交成功后使用服务端分配的正式 ID 刷新。活动页面监听 `binder_updated` 并每 60 秒在可见时检查目录修订号。
+
 ## 卡表面板与不可变 ID
 
-卡表链接以 `deck_id` 定位。自动导入和复制分配新 ID，改名、改作者都保留 ID。面板通过 `GET /api/decks` 列出套牌，用 `GET /api/deck?id=…` 严格按 ID 读取。同一项目的两个面板共享 HTTP 服务、令牌、库存字典与 Scryfall 缓存。会话分别广播单卡 `focus` 和套牌 `deck_focus` 事件。
+卡表链接以 `deck_id` 定位。自动导入和复制分配新 ID，改名、改作者都保留 ID。面板通过 `GET /api/decks` 列出套牌，用 `GET /api/deck?id=…` 严格按 ID 读取。同一项目的三个面板共享 HTTP 服务、令牌、库存字典与 Scryfall 缓存。会话分别广播单卡 `focus`、套牌 `deck_focus`、牌册 `binder_focus` 和 `binder_updated` 事件。
 
 卡表响应包含槽位、按张数统计的非地法术力曲线、MDFC 地牌数和本地战术快照。缺失的卡面元数据按批补齐，失败的牌名冷却五分钟。卡图仅在靠近视口时加载，打开单卡浮窗会中止网格图片请求。浮窗按需读取裁定和库存。
 
@@ -40,6 +48,8 @@
 | v1.4.0 | 两个面板均可从资产行打开对应套牌。中文查询独立限流，临时故障十分钟后重试。图片按实际格式校验，元数据升级会清除旧图。 |
 | v1.4.0 中文缓存修订 | 单卡与指定印刷从 mtgch 的图片尺寸对象选图。响应结构错误时保留十分钟退避；停用 mtgch 时，Scryfall 仍按期重试。读到签名无效的缓存图时，从原图源补取并覆盖。 |
 | v1.4.0 中文图与并发刷新修订 | 中文图可来自字符串、数组或尺寸对象，按优先级取首个可信图源。指定印刷按布局共用图片或保留缺图的牌面。mtgch 结果项或副面结构无效时退避十分钟。同牌并发查询按发起顺序保护已写入的结果，临时故障保留有效期内已确认的 v2 缓存。 |
+| v1.5.0 Phase 2 | 牌册快照与原子保存接入 Node。页面之间可从实体位置聚焦牌册，已有草稿的页面保留编辑权。 |
+| v1.5.0 牌册编辑器 | 三种视图共享一个跨容器草稿。记录操作涉及的原值，按快照修订号预演和原子保存。同格条目按 slot_order 呈现，规格重排按整格进行。 |
 | 宿主接入 | 嵌入面板可使用宿主查询服务，并将当前套牌交给浏览器打开。 |
 | Rev 2 修订 | MCP 将一位数字补齐到两位，将字母转为小写，再按规范 ID 去重、生成链接并聚焦套牌。 |
 
@@ -98,3 +108,9 @@
 批量入册先逐条核对版本张数。版本合计超过该条申报张数时，整批以 `PRINTING_OVERFLOW` 拒绝。校验通过后，卡本按 `max` 或 `keep-verified` 合并时，版本分配受库存实际增量限制。总数未增加时，已登记的同系列、编号、语言和工艺保留原数量，新版本仅可使用尚未分配的张数。
 
 版本图与普通卡图共用本地鉴权的 `GET /api/image`。版本查询以 `set`、`cn`、`lang`、`face` 与英文牌名定位，先查指定语言。简中返回 404 时按系列和编号核对 mtgch.com 中文图，其余情况可回退到同一印刷的默认语言。发生回退时，响应头 `X-Printing-Lang-Fallback` 给出实际语言。版本元数据按系列、编号及请求语言独立缓存 30 天。Scryfall 返回 404 且找不到版本时缓存 24 小时。读取共享版本元数据后，才核对本次请求的英文牌名；不符时返回空。版本图与普通图共用 500 MB 图片缓存。
+
+### 牌册服务（v1.5.0 开发中，Phase 2）
+
+单卡、套牌和牌册各有独立的项目窗口。牌册位置链接携带项目与牌册 ID。活跃牌册有草稿时会接收新窗口转交的聚焦指令。页面从浏览器缓存恢复后若已有新主窗口，旧页进入休眠并保留草稿。当前牌册页面仅提供导航占位。
+
+目录和条目分别从引擎的一次读取取得库存与版本。Node 补全卡面数据，并按系列和编号汇集 Scryfall 最多三页多语言印刷记录，缓存七天。批量保存携带预期版本号，由服务端重建操作和元数据。HTTP 入口先核验媒体类型、令牌与请求来源，再读取限长请求体。引擎按实例串行写入。调用方遇到写超时时可刷新核对，下一次写入须等前一进程退出。成功后 SSE 广播新版本号。
