@@ -45,8 +45,11 @@ def lookup(conn, value):
         return {"ambiguous": True, "query": value, "candidates": found}
     name = found[0]["en_name"]
     data = {"card": one(conn, "SELECT * FROM cards WHERE en_name=?", (name,))}
-    for table in ("binder_items", "idle_proxies", "precon_maybe_items", "in_transit_items", "deck_cards"):
+    for table in ("binder_items", "idle_proxies", "precon_maybe_items", "in_transit_items"):
         data[table] = rows(conn, f"SELECT * FROM {table} WHERE en_name=? ORDER BY rowid", (name,))
+    data["deck_cards"] = rows(conn, """SELECT dc.*, d.is_owner_deck, d.title AS deck_title,
+        d.short_name AS deck_short_name, d.author AS deck_author
+        FROM deck_cards dc JOIN decks d USING(deck_id) WHERE dc.en_name=? ORDER BY dc.rowid""", (name,))
     for table, ref in (("binder_items", "binder"), ("idle_proxies", "proxy")):
         for row in data[table]:
             row["printings"] = printings.allocations(conn, ref, name)
