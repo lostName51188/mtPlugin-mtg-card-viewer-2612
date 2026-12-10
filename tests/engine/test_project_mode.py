@@ -712,6 +712,20 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         self.assertFalse(self.call("inventory", "search", "--scope", "binder")["data"])
         self.audit()
 
+    def test_card_lookup_reports_current_deck_ownership(self):
+        self.call("init")
+        title = "牌友清单"
+        did = self.import_deck("--friend", "小李", "--title", title, "--short-name", "清单")["data"]["deck_id"]
+        self.call("deck", "meta", did, "--author", "本人", "--default-source", "new")
+
+        [slot] = self.call("card", "lookup", "Sol Ring")["data"]["deck_cards"]
+        self.assertEqual(slot["deck_id"], did)
+        self.assertEqual(slot["physical_status"], "genuine")
+        self.assertEqual(slot["is_owner_deck"], 1)
+        self.assertEqual(slot["deck_title"], title)
+        self.assertEqual(slot["deck_short_name"], "清单")
+        self.assertEqual(slot["deck_author"], "本人")
+
     def test_decks_only_and_link_warnings(self):
         self.call("init")
         did = self.import_deck("--owner", "--title", "测试 (森)")["data"]["deck_id"]
