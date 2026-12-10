@@ -1,5 +1,6 @@
 """Command line and transaction boundary for the local vault."""
 import argparse
+import errno
 import json
 import os
 import re
@@ -291,14 +292,64 @@ def pending_entries(folder, files, p):
     return entries
 
 
-def rollback_pending_entries(entries, operation):
-    for path, old, after in reversed(entries):
-        actual = proj.disk(path)
-        if actual == old:
-            continue
-        if proj.digest(actual) != after:
-            raise ValueError(f"EXTERNAL_DRIFT {operation} {path}")
-        proj.atomic(path, old)
+def rollback_pending_entries(folder, entries, operation):
+    recovery = folder / "recovery"
+    if recovery.is_symlink():
+        raise ValueError(f"恢复目录不能重定向 {recovery}")
+    for i in reversed(range(len(entries))):
+        path, old, after = entries[i]
+        error = f"EXTERNAL_DRIFT {operation} {path}"
+        moved = recovery / str(i)
+        if not moved.exists() and not moved.is_symlink():
+            if path.is_symlink() or (path.is_dir() and old != proj.DIRECTORY_MARKER):
+                raise ValueError(error)
+            if path.is_dir():
+                continue
+            if path.exists():
+                recovery.mkdir(exist_ok=True)
+                try:
+                    os.replace(path, moved)
+                except FileNotFoundError:
+                    pass  # A concurrent save can remove the path before the move.
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    # On EXDEV, concurrent saves have only the prior check-then-write protection.
+                    actual = proj.disk(path)
+                    if actual == old:
+                        continue
+                    if proj.digest(actual) != after:
+                        raise ValueError(error)
+                    proj.atomic(path, old)
+                    continue
+
+        # The stable recovery path also covers interruption after the move.
+        has_moved = moved.exists() or moved.is_symlink()
+        saved_error = f"{error}；移走的版本保存在 {moved}" if has_moved else error
+        if moved.is_dir() or moved.is_symlink():
+            raise ValueError(saved_error)
+        actual = proj.disk(moved)
+        if actual != old and proj.digest(actual) != after:
+            if has_moved:
+                try:
+                    os.link(moved, path)
+                except OSError as exc:
+                    raise ValueError(saved_error) from exc
+                moved.unlink()
+            raise ValueError(error)
+
+        if path.is_symlink() or proj.disk(path) != old:
+            if old is None or path.exists() or path.is_symlink():
+                raise ValueError(saved_error)
+            try:
+                if actual == old:
+                    os.link(moved, path)
+                else:
+                    mode = moved.stat().st_mode & 0o777 if has_moved else None
+                    proj.atomic(path, old, exclusive=True, mode=mode)
+            except FileExistsError as exc:
+                raise ValueError(saved_error) from exc
+        moved.unlink(missing_ok=True)
 
 
 def remove_empty_init_dirs(p, dirs_before):
@@ -314,16 +365,30 @@ def recover_unpublished_init(p):
             continue
         try:
             m = proj.read_manifest(folder)
+            if m.get("operation") != "init" or "init_destination" not in m:
+                raise ValueError("无法确认事务属于首次建册")
+            if m["init_destination"] != proj.init_destination(p):
+                raise ValueError("首次建册的数据库、项目或投影路径不匹配")
+            dirs_before = m["init_dirs_before"]
+            if not isinstance(dirs_before, list) or any(name not in (".", "套牌") for name in dirs_before):
+                raise ValueError("无效首次建册目录清单")
+            if not re.fullmatch("[0-9a-f]{32}", m["tx_id"]):
+                raise ValueError("无效首次建册事务编号")
+            entries = pending_entries(folder, m["files"], p)
+            temps = []
+            for i, (record, (path, _, after)) in enumerate(zip(m["files"], entries)):
+                temp = proj.init_temp(path, m["tx_id"], i) if after is not None else None
+                if record["temp"] != (db.state_key(temp, p) if temp is not None else None):
+                    raise ValueError("无效首次建册投影临时文件")
+                if temp is not None:
+                    temps.append(temp)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             raise ValueError(f"孤立 pending {folder.name}: {exc}") from exc
-        entries = pending_entries(folder, m["files"], p)
-        rollback_pending_entries(entries, "未完成建册")
-        dirs_before = m.get("init_dirs_before")
-        if dirs_before is not None:
-            remove_empty_init_dirs(p, {p.docs / name for name in dirs_before})
-        elif any(path == p.repo / CONFIG_NAME and old is None for path, old, _ in entries):
-            # A legacy init without an existing config also required absent docs.
-            remove_empty_init_dirs(p, set())
+        rollback_pending_entries(folder, entries, "未完成建册")
+        for temp in temps:
+            temp.unlink(missing_ok=True)
+        remove_empty_init_dirs(p, {p.docs / name for name in dirs_before})
+        check_init_destination(p)
         pending.unlink()
 
 
@@ -335,7 +400,7 @@ def recover(conn, p):
         m = proj.manifest(folder, db.meta(conn, "vault_id"))
         entries = pending_entries(folder, m["files"], p)
         if not db.one(conn, "SELECT seq FROM audit_log WHERE tx_id=? LIMIT 1", (m["tx_id"],)):
-            rollback_pending_entries(entries, "未完成事务")
+            rollback_pending_entries(folder, entries, "未完成事务")
         pending.unlink()
 
 
@@ -371,14 +436,12 @@ def init_database_exists(p):
     return p.db.exists() or (p.repo / DEFAULT_CONFIG["db"]).exists()
 
 
-def check_init_destination(a, p):
+def check_init_destination(p):
     if init_database_exists(p):
         raise ValueError("项目数据库已存在")
     if not (p.repo/CONFIG_NAME).exists() and (any((p.repo/n).exists() for n in ("deck_lists.py", "vault"))
             or p.docs.exists() or any(p.repo.glob("dk_*_*.txt")) or any(p.repo.glob("[0-9][0-9]_*.txt"))):
         raise ValueError("项目含已有牌册文件，请换目录")
-    if a.no_sync:
-        raise ValueError("init 必须同步初始投影")
 
 
 def run(a):
@@ -420,7 +483,9 @@ def run(a):
         if cmd == "init":
             if write and not init_database_exists(p):
                 recover_unpublished_init(p)
-            check_init_destination(a, p)
+            check_init_destination(p)
+            if a.no_sync:
+                raise ValueError("init 必须同步初始投影")
         creating = write and not p.db.exists()
         # Build a new vault on the destination volume. A rejected import must
         # never publish a partly initialized database under the final name.
@@ -579,13 +644,21 @@ def transaction(conn, prior, p, a, write, publication=None):
         if not write:
             conn.rollback()
             return None, dict(result, dry_run=True)
-        folder = proj.backup(p, prior, tx, changes, init_dirs_before=dirs_before if cmd == "init" else None)
+        init_temps = None
+        if cmd == "init":
+            init_temps = {path: proj.init_temp(path, tx, i)
+                          for i, (path, (_, new)) in enumerate(changes.items()) if new is not None}
+        folder = proj.backup(p, prior, tx, changes, init_dirs_before=dirs_before if cmd == "init" else None,
+                             init_temps=init_temps)
         result["backup_id"] = folder.name
         (folder/"pending").touch()
         for path, (old, new) in changes.items():
             if proj.disk(path) != old:
                 raise ValueError("EXTERNAL_DRIFT "+str(path))
-            proj.atomic(path, new)
+            if init_temps is not None and path in init_temps:
+                proj.atomic(path, new, temp=init_temps[path])
+            else:
+                proj.atomic(path, new)
             applied.append((path, old, new))
         for path, data in outputs.items():
             if data is None:

@@ -1,5 +1,6 @@
 """Project-only acceptance tests. All databases, lock files and documents are temporary."""
 import ast
+import errno
 import hashlib
 import io
 import json
@@ -1174,35 +1175,42 @@ sys.exit(cli.main(sys.argv[1:]))
         self.call("init")
         self.audit()
 
-    def interrupt_first_publication(self):
+    def interrupt_replace(self, target, *args, after=False):
         script = """
 import os, sys
 from pathlib import Path
 from card_vault import cli
 
-database = Path(sys.argv[1])
+target = Path(sys.argv[1])
+after = sys.argv[2] == "after"
 replace = os.replace
 
 def interrupt(src, dest):
-    if dest == database:
+    if dest == target:
+        if after:
+            replace(src, dest)
         os._exit(73)
     return replace(src, dest)
 
 os.replace = interrupt
-sys.exit(cli.main(sys.argv[2:]))
+sys.exit(cli.main(sys.argv[3:]))
 """
-        result = subprocess.run([sys.executable, "-B", "-c", script, str(self.database),
-                                 "--repo-dir", str(self.repo), "--agent", "test", "--reason", "故障注入", "init"],
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(target), "after" if after else "before",
+                                 "--repo-dir", str(self.repo), "--agent", "test", "--reason", "故障注入", *map(str, args)],
                                 cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
-        self.assertFalse(self.database.exists())
         pending = list(self.database.parent.glob("backups/*/pending"))
         self.assertEqual(len(pending), 1, pending)
         self.assertTrue(pending[0].is_file())
+        return pending[0]
+
+    def interrupt_first_publication(self):
+        pending = self.interrupt_replace(self.database, "init")
+        self.assertFalse(self.database.exists())
         self.assertTrue((self.repo / CONFIG_NAME).is_file())
         self.assertTrue((self.repo / "deck_lists.py").is_file())
         self.assertTrue((self.repo / "vault/套牌").is_dir())
-        return pending[0]
+        return pending
 
     def test_interrupted_first_publication_can_retry(self):
         pending = self.interrupt_first_publication()
@@ -1221,6 +1229,172 @@ sys.exit(cli.main(sys.argv[2:]))
         self.assertEqual(edited.read_bytes(), content)
         self.assertFalse(self.database.exists())
         self.assertTrue(pending.exists())
+
+    def test_init_preserves_other_database_committed_pending(self):
+        docs = self.repo/"vault"
+        first = self.database.with_name("a.sqlite3")
+        second = self.database.with_name("b.sqlite3")
+        self.call("init", "--db", first, "--docs-dir", docs)
+        script = """
+import os, sys
+from pathlib import Path
+from card_vault import cli
+
+unlink = Path.unlink
+def interrupt(path, *args, **kwargs):
+    if path.name == "pending":
+        os._exit(73)
+    return unlink(path, *args, **kwargs)
+
+Path.unlink = interrupt
+sys.exit(cli.main(sys.argv[1:]))
+"""
+        crashed = subprocess.run([sys.executable, "-B", "-c", script, "--repo-dir", str(self.repo),
+                                  "binder", "add", "Forest", "--qty", "3"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+        pending, = first.parent.glob("backups/*/pending")
+        self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 3)
+        self.audit()
+        projections_before = tree(docs)
+        pending_before = tree(pending.parent)
+        error = self.call("init", "--db", second, "--docs-dir", docs, ok=False)
+        self.assertEqual(tree(docs), projections_before)
+        self.assertEqual(tree(pending.parent), pending_before)
+        self.assertIn("孤立 pending", str(error["errors"]))
+        self.assertFalse(second.exists())
+        self.audit()
+
+    def test_init_rejects_legacy_pending_without_ownership(self):
+        pending = self.interrupt_first_publication()
+        manifest = pending.parent/"manifest.json"
+        record = json.loads(manifest.read_text())
+        legacy = ("schema", "database_key", "vault_id", "tx_id", "init_dirs_before")
+        manifest.write_text(json.dumps(dict({k: record[k] for k in legacy}, files=[
+            {k: entry[k] for k in ("key", "copy", "after")} for entry in record["files"]
+        ])))
+        before = tree(self.repo)
+        error = self.call("init", ok=False)
+        self.assertIn("无法确认", str(error["errors"]))
+        self.assertEqual(tree(self.repo), before)
+
+    def test_init_rejects_pending_for_other_database_or_docs(self):
+        for mismatch in ("database", "docs"):
+            with self.subTest(mismatch=mismatch):
+                self.repo = self.base/mismatch
+                self.repo.mkdir()
+                pending = self.interrupt_first_publication()
+                before = tree(self.repo/"vault")
+                pending_before = tree(pending.parent)
+                database = self.database.with_name("other.sqlite3") if mismatch == "database" else self.database
+                docs = self.repo/("other-docs" if mismatch == "docs" else "vault")
+                error = self.call("init", "--db", database, "--docs-dir", docs, ok=False)
+                self.assertEqual(tree(self.repo/"vault"), before)
+                self.assertEqual(tree(pending.parent), pending_before)
+                self.assertIn("孤立 pending", str(error["errors"]))
+                self.assertFalse(database.exists())
+
+    def test_init_retries_after_interrupted_projection_replace(self):
+        docs = self.repo/"vault"
+        target = docs/"套牌总览.md"
+        pending = self.interrupt_replace(target, "init")
+        self.assertFalse(target.exists())
+        temporary, = docs.iterdir()
+        self.assertGreater(temporary.stat().st_size, 0)
+        unrelated = self.repo/"手记.txt"
+        unrelated.write_bytes(b"keep this")
+        self.call("init")
+        self.audit()
+        self.assertFalse(temporary.exists())
+        self.assertFalse(pending.exists())
+        self.assertEqual(unrelated.read_bytes(), b"keep this")
+
+    def test_init_keeps_pending_until_projection_directory_can_retry(self):
+        docs = self.repo/"vault"
+        pending = self.interrupt_replace(docs/"套牌总览.md", "init")
+        temporary, = docs.iterdir()
+        unrelated = docs/"手记.txt"
+        unrelated.write_bytes(b"keep this")
+        self.call("init", ok=False)
+        self.assertTrue(pending.exists())
+        self.assertFalse(temporary.exists())
+        self.assertEqual(unrelated.read_bytes(), b"keep this")
+        unrelated.rename(self.repo/unrelated.name)
+        self.call("init")
+        self.audit()
+
+    def assert_save_during_recovery_is_preserved(self, target, pending, command, operation, newer=None):
+        edited = target.read_bytes() + b"\n# external save during recovery\n"
+        save_path = self.base/"editor-save"
+        save_path.write_bytes(edited)
+        replace = os.replace
+        atomic = projections.atomic
+
+        def move(src, dest):
+            if src == target:
+                replace(save_path, target)
+                replace(src, dest)
+                if newer is not None:
+                    target.write_bytes(newer)
+                return
+            return replace(src, dest)
+
+        def legacy_rollback(path, data):
+            if path == target and save_path.exists():
+                replace(save_path, target)
+            return atomic(path, data)
+
+        # The editor saves just before the original rollback call or the fixed
+        # recovery's atomic move. Its replacement is complete before recovery resumes.
+        with patch.object(os, "replace", move), patch.object(projections, "atomic", legacy_rollback):
+            error = self.call(*command, ok=False)
+        self.assertFalse(save_path.exists())
+        message, = error["errors"]
+        self.assertIn(f"EXTERNAL_DRIFT {operation} {target}", message)
+        if newer is None:
+            self.assertEqual(target.read_bytes(), edited)
+        else:
+            saved, = (pending.parent/"recovery").iterdir()
+            self.assertEqual(saved.read_bytes(), edited)
+            self.assertIn(str(saved), message)
+            self.assertEqual(target.read_bytes(), newer)
+        self.assertTrue(pending.exists())
+
+    def test_init_preserves_edit_saved_during_rollback(self):
+        pending = self.interrupt_first_publication()
+        self.assert_save_during_recovery_is_preserved(self.repo/"vault/我的牌册.md", pending, ("init",), "未完成建册")
+        self.assertFalse(self.database.exists())
+
+    def test_write_recovery_preserves_edit_saved_during_rollback(self):
+        self.call("init")
+        target = self.repo/"vault/我的牌册.md"
+        pending = self.interrupt_replace(target, "binder", "add", "Forest", after=True)
+        self.assert_save_during_recovery_is_preserved(target, pending, ("backup", "create"), "未完成事务")
+
+    def test_write_recovers_interrupted_projection_across_filesystems(self):
+        self.call("init")
+        target = self.repo/"vault/我的牌册.md"
+        original = target.read_bytes()
+        pending = self.interrupt_replace(target, "binder", "add", "Forest", after=True)
+        self.assertNotEqual(target.read_bytes(), original)
+        recovery = pending.parent/"recovery"
+        real_replace = os.replace
+
+        def cross_device_replace(src, dest):
+            if src == target and dest.parent == recovery:
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+            return real_replace(src, dest)
+
+        # Leave the recovered projection in place so the next write cannot regenerate it.
+        with patch.object(os, "replace", cross_device_replace):
+            self.call("binder", "add", "Island", "--no-sync")
+        self.assertEqual(target.read_bytes(), original)
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.call("card", "lookup", "Island")["data"]["binder_items"][0]["qty"], 1)
+
+    def test_init_preserves_both_saves_when_rollback_path_is_reoccupied(self):
+        pending = self.interrupt_first_publication()
+        self.assert_save_during_recovery_is_preserved(self.repo/"vault/我的牌册.md", pending, ("init",), "未完成建册",
+                                                     newer=b"# another save after the move\n")
 
     def test_manifest_v2_and_safe_stale_deletion(self):
         self.call("init")
