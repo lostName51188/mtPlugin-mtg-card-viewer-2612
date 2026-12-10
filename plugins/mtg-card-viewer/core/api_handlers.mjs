@@ -98,12 +98,15 @@ export function createApi({ store, vault, scryfall, session, translator, project
     const batch = [...new Set(names)].filter(name => !inFlight.has(name) && !cooldownUntil.has(name));
     if (batch.length) {
       for (const name of batch) inFlight.add(name);
-      Promise.resolve().then(() => scryfall.prefetchCollection(batch)).catch(() => {}).finally(() => {
-        for (const name of batch) {
-          inFlight.delete(name);
-          if (!scryfall.fresh(cached(name))) cooldownUntil.set(name, Date.now() + 300000);
-        }
-      });
+      Promise.resolve().then(() => scryfall.prefetchCollection(batch))
+        // 英文元数据到齐后紧接着批量补中文，避免每张牌各去补一次（单张 3–4 次请求）。
+        .then(() => scryfall.prefetchChinese(batch.map(name => cached(name)).filter(Boolean)))
+        .catch(() => {}).finally(() => {
+          for (const name of batch) {
+            inFlight.delete(name);
+            if (!scryfall.fresh(cached(name))) cooldownUntil.set(name, Date.now() + 300000);
+          }
+        });
     }
     return names.some(name => inFlight.has(name));
   }
@@ -142,7 +145,8 @@ export function createApi({ store, vault, scryfall, session, translator, project
         cmc: card?.cmc ?? parseManaValue(c.mana_cost, c.note_section_label === '地牌'),
         type_line: face?.type_line || c.primary_category, image_url_en: face?.image_url_en || null,
         image_url_zh: face?.image_url_zh || null, separate_images: Boolean(card?.separate_images),
-        has_zh_print: Boolean(card?.has_zh_print) };
+        // has_zh_print 只表示「有官方中文印次」；中文能不能切要看 zh_text_kind。
+        has_zh_print: Boolean(card?.has_zh_print), zh_text_kind: card?.zh_text_kind || 'none' };
     });
     const prefetching = prefetch(stale);
     return { ...data, cards, stats: deckStats(cards), missing_meta_count: cards.filter(c => !c.card_id).length,

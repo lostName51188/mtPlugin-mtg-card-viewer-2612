@@ -44,7 +44,7 @@ const REQUIRED_PLUGIN_FILES = [
   '.codebuddy-plugin/plugin.json', 'mcp.json', 'ai.workbuddy/assets/icon.svg',
   'LICENSE', 'README.md', 'package.json',
   'skills/mtg-card-viewer/SKILL.md', 'skills/mtg-project-vault/SKILL.md',
-  ...['api_handlers', 'tactics_guide', 'cache_store', 'card_matcher', 'scryfall_client', 'translator', 'vault_client', 'version'].map(n => `core/${n}.mjs`),
+  ...['api_handlers', 'tactics_guide', 'cache_store', 'card_matcher', 'mtgch_client', 'scryfall_client', 'translator', 'vault_client', 'version'].map(n => `core/${n}.mjs`),
   'core/stopwords.json',
   ...['app.js', 'index.html', 'styles.css', 'decks.html', 'decks.css', 'decks.js'].map(n => `core/public/${n}`),
   ...['http_server', 'mcp_server', 'mcp_transport', 'session_mentions'].map(n => `server/${n}.mjs`),

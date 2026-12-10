@@ -30,6 +30,27 @@ function readJson(path) {
 
 export const cacheDirectory = () => process.env.WORKBUDDY_MTG_CACHE_DIR || join(homedir(), '.local/share/workbuddy-mtg-card-viewer-cache');
 
+// mtgch 的上游数据把换行存成了字面量「\n」（反斜杠 + n），不是真正的换行。
+// 不处理的话：规则框会显示出一个 \n 字样；双面牌的「另一面角标」也删不掉（那段逻辑按真换行匹配）。
+// 这里统一在读写缓存时还原成真换行，历史缓存因此自动修好，不用重新拉数据。
+const TEXT_FIELDS = ['printed_text', 'oracle_text', 'printed_type_line', 'flavor_text'];
+const unescapeNewlines = value => typeof value === 'string' && value.includes('\\')
+  ? value.replace(/\\r\\n|\\n|\\r/g, '\n')
+  : value;
+
+export function normalizeRecordText(record) {
+  const faces = record?.card?.faces;
+  if (Array.isArray(faces)) {
+    for (const face of faces) {
+      for (const key of TEXT_FIELDS) {
+        const fixed = unescapeNewlines(face[key]);
+        if (fixed !== face[key]) face[key] = fixed;
+      }
+    }
+  }
+  return record;
+}
+
 export class CacheStore {
   constructor(dir = cacheDirectory(),
     imageLimit = 500 * 1024 * 1024) {
@@ -111,12 +132,13 @@ export class CacheStore {
   }
 
   readCard(name) {
-    const record = readJson(join(this.dir, 'cards', digest(name) + '.json'));
+    const record = normalizeRecordText(readJson(join(this.dir, 'cards', digest(name) + '.json')));
     this.register(record);
     return record;
   }
 
   writeCard(record) {
+    normalizeRecordText(record);
     atomicWrite(join(this.dir, 'cards', digest(record.card.en_name) + '.json'), JSON.stringify(record));
     const previous = this.imageUrlById.get(record.card.id);
     if (previous) {

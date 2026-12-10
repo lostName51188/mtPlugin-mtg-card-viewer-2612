@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CacheStore, DAY, printingKey } from '../../plugins/mtg-card-viewer/core/cache_store.mjs';
 import { ScryfallClient } from '../../plugins/mtg-card-viewer/core/scryfall_client.mjs';
+import { MtgchClient } from '../../plugins/mtg-card-viewer/core/mtgch_client.mjs';
 import { createApi } from '../../plugins/mtg-card-viewer/core/api_handlers.mjs';
 
 const id = '00000000-1234-5678-abcd-000000000001';
@@ -12,7 +13,8 @@ const uris = label => ({normal:'https://cards.scryfall.io/normal/' + label + '.j
 const base = {id,oracle_id:'abcdef12-1234-5678-abcd-001122334455',name:'Sol Ring',layout:'normal',
   color_identity:[],image_uris:uris('sol'),oracle_text:'Add {C}{C}.',legalities:{commander:'legal'}};
 const translated = {printed_name:'阳光戒',printed_text:'加{C}{C}。',printed_type_line:'神器',image_uris:uris('zh'),set:'tst',set_name:'Test Set'};
-function setup(t, respond, limit) {
+const oid = n => 'abcdef12-1234-5678-abcd-00000000000' + n;
+function setup(t, respond, limit, options = {}) {
   const dir = mkdtempSync(join(tmpdir(),'mtg-scry-'));
   t.after(() => rmSync(dir,{recursive:true,force:true}));
   const store = new CacheStore(dir,limit), calls = [];
@@ -25,7 +27,7 @@ function setup(t, respond, limit) {
     if (result instanceof Response) return result;
     return result ? Response.json(result) : new Response(null,{status:404});
   };
-  return {dir,store,calls,client:new ScryfallClient(store,{fetchImpl})};
+  return {dir,store,calls,client:new ScryfallClient(store,{fetchImpl,...options})};
 }
 
 test('named 精确失败后 fuzzy；按最近发行查简中，中文别名与图片持久化', async t => {
@@ -55,10 +57,17 @@ test('named 精确失败后 fuzzy；按最近发行查简中，中文别名与�
   assert.deepEqual(await cold.getCardDetails('Sol Ring'),card);
   assert.equal(calls.length,4);
 });
-test('collection 75 个一批，DFC 正面名二轮，中文点选才查询；无简中时转繁中', async t => {
+test('collection 75 个一批，DFC 正面名二轮，中文点选才查询；无简中时转规范中文', async t => {
   const en = {...base,name:'Front // Back',layout:'transform',color_identity:['R','W'],image_uris:undefined,
     card_faces:['Front','Back'].map(name=>({name,image_uris:uris(name),oracle_text:name}))};
-  const batches = [], langs = [];
+  const batches = [], langs = [], mtgchCalls = [];
+  const mtgch = new MtgchClient({minInterval:0,fetchImpl:async input => {
+    mtgchCalls.push(new URL(input));
+    // 规范中文只给文本，不给中文卡图——BLB 之后的新牌没有官方中文印次。
+    return Response.json({items:[{oracle_id:en.oracle_id,name:'正 // 背',scryfall_id:id,set:'tst',set_name:'Test Set',
+      zhs_oracle:{name:'正',oracle_text:'正',type_line:'生物'},
+      other_faces:[{face_name:'背面',zhs_oracle:{name:'背面',oracle_text:'背',type_line:'生物'}}]}]});
+  }});
   const {client,store} = setup(t,(url,options) => {
     if (url.pathname === '/cards/collection') {
       const names = JSON.parse(options.body).identifiers.map(i=>i.name);
@@ -66,23 +75,77 @@ test('collection 75 个一批，DFC 正面名二轮，中文点选才查询；�
       return {data:names.includes('Front') ? [en] : []};
     }
     if (url.pathname === '/cards/search') {
-      const lang = url.searchParams.get('q').split(':').at(-1); langs.push(lang);
-      return lang === 'zhs' ? null : {data:[{...translated,printed_name:undefined,card_faces:[
-        {printed_name:'正面',image_uris:uris('正')},{printed_name:'背面',image_uris:uris('背')}]}]};
+      langs.push(url.searchParams.get('q').split(':').at(-1));
+      return null;
     }
     assert.fail(url.href);
-  });
+  }, undefined, {mtgch});
   await client.prefetchCollection([en.name,...Array.from({length:75},(_,i)=>'Name '+i)]);
   assert.deepEqual(batches.map(b=>b.length),[75,1,1]); assert.deepEqual(batches[1],['Front']);
   assert.deepEqual(langs,[]);
+  assert.deepEqual(mtgchCalls,[]);
   assert.equal(store.readCard(en.name).zhChecked,false);
   const card = await client.getCardDetails('Front');
-  assert.deepEqual(langs,['zhs','zht']); assert.equal(card.separate_images,true);
+  // 官方只查简体中文：繁中不是我们展示的中文，不查它。
+  assert.deepEqual(langs,['zhs']);
+  assert.equal(mtgchCalls.length,1);
+  assert.equal(card.zh_text_kind,'normalized');
+  assert.equal(card.has_zh_print,false);
+  assert.equal(card.separate_images,true);
   assert.equal(card.color_identity,'WR'); assert.equal(card.faces[1].printed_name,'背面');
   assert.match(card.faces[1].image_url_en,/face=1&lang=en/);
-  assert.equal(store.imageSource(id,1,'zh'),uris('背').normal);
+  assert.equal(card.faces[1].image_url_zh,null);
+  assert.equal(store.imageSource(id,1,'zh'),null);
   await client.getCardDetails(en.name);
-  assert.deepEqual(langs,['zhs','zht']);
+  assert.deepEqual(langs,['zhs']); assert.equal(mtgchCalls.length,1);
+});
+test('批量预热：官方中文齐全时完全不请求 mtgch', async t => {
+  const names = ['Sol Ring','Mana Crypt','Mox Diamond'];
+  const mtgchCalls = [];
+  const mtgch = new MtgchClient({minInterval:0,fetchImpl:async input => {
+    mtgchCalls.push(new URL(input));
+    return Response.json({items:[]});
+  }});
+  const {client,store} = setup(t,url => {
+    if (url.pathname === '/cards/collection') {
+      return {data:names.map((name,n) => ({...base,id:'00000000-1234-5678-abcd-00000000000'+n,oracle_id:oid(n),name}))};
+    }
+    if (url.pathname === '/cards/search') {
+      const ids = (url.searchParams.get('q') || '').match(/[\da-f-]{36}/g) || [];
+      return {data:ids.map(o => ({...translated,oracle_id:o,released_at:'2020-01-01'}))};
+    }
+    return null;
+  }, undefined, {mtgch});
+  await client.prefetchCollection(names);
+  const records = names.map(name => store.readCard(name));
+  assert.equal(await client.prefetchChinese(records),3);
+  // 老牌都有官方简中印次，mtgch 一次都不该被问到。
+  assert.deepEqual(mtgchCalls,[]);
+  const saved = store.readCard(names[0]);
+  assert.equal(saved.card.zh_text_kind,'official');
+  assert.equal(saved.zhSchema,2);
+});
+test('旧来源规则的缓存按新规则重查一次，之后不再联网', async t => {
+  const calls = [];
+  const mtgch = new MtgchClient({minInterval:0,fetchImpl:async input => {
+    calls.push(new URL(input));
+    return Response.json({items:[]});
+  }});
+  const {client,store,dir} = setup(t,url => {
+    if (url.searchParams.has('exact')) return base;
+    if (url.pathname === '/cards/search') return {data:[translated]};
+    return null;
+  }, undefined, {mtgch});
+  // 旧版本缓存：中文曾按「mtgch 优先」补过，没有来源版本号。
+  store.writeCard({savedAt:Date.now(),zhChecked:true,zhSource:'mtgch',card:{...base,en_name:'Sol Ring',zh_name:'旧中文',
+    faces:[{name:'Sol Ring',printed_name:'旧中文',printed_text:'旧规则',printed_type_line:'神器',oracle_text:'Add {C}{C}.'}]},
+    images:{en:[uris('sol').normal],zh:[]}});
+  const card = await client.getCardDetails('Sol Ring');
+  assert.equal(card.zh_text_kind,'official');
+  assert.equal(card.faces[0].printed_name,'阳光戒');
+  assert.equal(store.readCard('Sol Ring').zhSchema,2);
+  const cold = new ScryfallClient(new CacheStore(dir),{fetchImpl:async() => { throw Error('offline'); }});
+  assert.equal((await cold.getCardDetails('Sol Ring')).zh_text_kind,'official');
 });
 test('split 两面规则共用一个图源，无中文时仅展示英文，30 天后断网保留旧缓存', async t => {
   const split = {...base,name:'Fire // Ice',layout:'split',card_faces:[

@@ -231,16 +231,18 @@ function rules() {
   const box = $('rule-text');
   box.replaceChildren();
   const indices = card.separate_images ? [face] : card.faces.map((_, i) => i);
-  const hasChineseText = f => card.has_zh_print && /[\u3400-\u9fff]/.test(f.printed_text || '');
+  // 中文能不能切，看这个面有没有中文文本本身。不能用「有无官方中文印次」（has_zh_print）：
+  // BLB 及以后的新牌没有官方中文印次，但仍有规范中文，否则会被误判成无中文而锁死英文。
+  const hasChineseText = f => /[\u3400-\u9fff]/.test(f.printed_text || '');
   const chineseAvailable = card.faces.some(hasChineseText);
   const displayMode = chineseAvailable ? mode : 'en';
   const chinese = displayMode === 'zh';
-  const printedLabel = '中文印刷文字' + (card.zh_print_set_name ? '（' + card.zh_print_set_name + '）' : '');
+  const zhLabel = card.zh_text_kind === 'normalized' ? '中文（规范）' : '中文（官方）';
   const mixed = chinese && !card.separate_images && !card.faces.every(hasChineseText);
   for (const i of indices) {
     const f = card.faces[i];
     const printed = chinese && hasChineseText(f);
-    const label = printed ? printedLabel : '英文 Oracle';
+    const label = printed ? zhLabel : '英文 Oracle';
     if (!mixed && i === indices[0]) box.append(el('h3', label));
     if (indices.length > 1) box.append(el('strong', chinese ? f.printed_name || f.name : f.name));
     if (mixed) box.append(el('small', label));

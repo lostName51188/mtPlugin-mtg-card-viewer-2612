@@ -554,7 +554,7 @@ test('混合双面牌逐面回退英文，可翻面、切英文或切回中文',
     }
     assert.equal(ui.modes[0].disabled, false);
     assert.equal(ui.modes[0].attributes['aria-pressed'], 'true');
-    check(separate ? [frontRules] : [frontRules, back], separate ? ['中文印刷文字'] : ['中文印刷文字', '英文 Oracle']);
+    check(separate ? [frontRules] : [frontRules, back], separate ? ['中文（官方）'] : ['中文（官方）', '英文 Oracle']);
     if (separate) {
       ui.flip();
       check([back], ['英文 Oracle']);
