@@ -7,7 +7,7 @@ const el = (tag, text = '', cls = '') => {
   return node;
 };
 const badge = (text, cls = '') => el('span', text, 'badge ' + cls);
-const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', untracked:'牌友' };
+const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', unowned:'未持有', untracked:'牌友' };
 const host = window.__MTG_HOST__ || {};
 const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
 const meta = name => document.querySelector('meta[name="' + name + '"]').content;
@@ -118,7 +118,8 @@ function cardButton(c) {
   const visual = modeView === 'visual';
   const b = el('button', '', visual ? 'tile' : 'list-card');
   b.onclick = () => openCard(c.en_name, false, c);
-  const tags = [states[c.physical_status], c.is_game_changer ? 'GC' : '', c.collector_number].filter(Boolean);
+  const planned = c.physical_status === 'unowned';
+  const tags = [planned ? '' : states[c.physical_status], c.is_game_changer ? 'GC' : '', c.collector_number, c.note].filter(Boolean);
   const printings = c.printings || [];
   const picture = visual ? el('span', '', 'picture') : b;
   const preferred = c.printing_image_url || c.image_url_en;
@@ -144,6 +145,7 @@ function cardButton(c) {
   if (!visual) b.append(el('span', c.mana_cost));
   b.append(el('span', c.zh_name ? c.en_name : '', 'en'));
   if (visual) tags.unshift(c.qty + '×', c.mana_cost);
+  if (planned) b.append(badge(states.unowned, 'unowned'));
   const meta = el('span', tags.filter(Boolean).join(' · '), 'meta');
   if (printings.length) meta.append(el('span', printingLabel(printings[0]) +
     (printings.length > 1 ? ' +' + (printings.length - 1) : ''), 'printing-badge'));
@@ -199,7 +201,10 @@ function drawOverview() {
     const b = el('button', '主将 · ' + (c.zh_name || c.en_name)); b.onclick = () => openCard(c.en_name, false, c); return b;
   }));
   const metrics = [['总张数',s.total_cards],['地牌（含 MDFC）',s.land_count],['GC',s.gc_count]];
-  if (d.is_owner_deck) metrics.push(['代牌',s.proxy_count],['在途',s.in_transit_count]);
+  if (d.is_owner_deck) {
+    metrics.push(['代牌',s.proxy_count],['在途',s.in_transit_count]);
+    if (s.unowned_count > 0) metrics.push(['未持有',s.unowned_count]);
+  }
   $('numbers').replaceChildren(...metrics.map(([key,value]) => {
     const group = el('div'); group.append(el('dt',key),el('dd',value)); return group;
   }));
@@ -531,11 +536,11 @@ function assets() {
   const join = values => values.filter(Boolean).join(' · ');
   const deck = r => {
     const node = el('p', join([r.deck_id, r.deck_title || r.deck_short_name, r.deck_author,
-      r.role === 'commander' ? '指挥官' : '主牌', r.qty + ' 张', r.collector_number]), 'asset');
+      r.role === 'commander' ? '指挥官' : '主牌', r.qty + ' 张', r.collector_number, r.note]), 'asset');
     node.append(badge(states[r.physical_status] || r.physical_status, r.physical_status));
     return node;
   };
-  group('我的套牌', vault.own_deck_cards, r => showPrintings(deck(r), r.printings, r.qty));
+  group('我的套牌', vault.own_deck_cards, r => r.physical_status === 'unowned' ? deck(r) : showPrintings(deck(r), r.printings, r.qty));
   group('卡本现货', vault.binder_items, r => {
     const node = el('p', join([r.qty + (r.qty_at_least ? '+' : '') + ' 张', r.bucket, r.collector_number, r.source, r.notes]), 'asset');
     node.append(badge(r.qty_verified ? '已核' : '待核', r.qty_verified ? 'owned' : 'unverified'));

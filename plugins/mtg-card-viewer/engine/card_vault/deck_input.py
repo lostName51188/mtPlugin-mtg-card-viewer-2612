@@ -90,6 +90,13 @@ def snapshot_cards(payload):
     return data
 
 
+def unique_slot_notes(pairs):
+    notes = dict(pairs)
+    if len(notes) != len(pairs):
+        raise ValueError("slot-notes-json 包含重复牌名")
+    return notes
+
+
 def prepare_import(a, paths):
     positional = iter(a.inputs)
     a.deck_id = a.deck_id or next(positional, None)
@@ -107,6 +114,11 @@ def prepare_import(a, paths):
     a.sources = json.loads(a.source_json.read_text(encoding="utf-8")) if a.source_json else {}
     if not isinstance(a.sources, dict):
         raise ValueError("source-json 需要牌名与来源的对象")
+    a.raw_slot_notes = (json.loads(a.slot_notes_json.read_text(encoding="utf-8"), object_pairs_hook=unique_slot_notes)
+                        if a.slot_notes_json else {})
+    if not isinstance(a.raw_slot_notes, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in a.raw_slot_notes.items()):
+        raise ValueError("slot-notes-json 需要牌名与备注的字符串对象")
     names = list(dict.fromkeys(name for name, _, _ in a.list_entries))
     with db.lock(paths, write=False), tempfile.TemporaryDirectory() as tmp, closing(db.read_connection(paths, tmp)) as conn:
         db.validate_database(conn, paths)

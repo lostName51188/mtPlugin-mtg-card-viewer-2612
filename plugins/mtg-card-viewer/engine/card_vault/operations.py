@@ -200,6 +200,12 @@ def release(conn, d, s, q, dest, reason, warnings, explicit=None):
     name, status = s["en_name"], s["physical_status"]
     if not d["is_owner_deck"]:
         return
+    if status == "unowned":
+        if explicit:
+            raise VaultError("UNOWNED_DECK_PRINTING", "未持有槽位不能分配印刷版本")
+        if dest not in (None, "remove"):
+            raise ValueError(f"{status} 不能流向 {dest}")
+        return
     if status == "genuine" and dest == "remove" and not reason.strip():
         raise ValueError("移除正版槽位需要 --reason")
     ref = (d["deck_id"], s["role"])
@@ -211,6 +217,10 @@ def release(conn, d, s, q, dest, reason, warnings, explicit=None):
             printings.take_allocation(conn, ref, name, q, s["qty"], warnings, explicit)
         else:
             printings.trim_to_cap(conn, ref, name, s["qty"] - q, warnings)
+    elif q == s["qty"] and not explicit:
+        for allocation in printings.allocations(conn, ref, name):
+            printings.assign(conn, target, name, allocation, allocation["qty"])
+        printings.clear(conn, ref, name)
     else:
         moved = printings.take_allocation(conn, ref, name, q, s["qty"], warnings, explicit)
         if moved:
@@ -251,6 +261,10 @@ def acquire(conn, d, name, q, source, warnings, note="", explicit=None):
         if explicit:
             raise VaultError("FRIEND_DECK_PRINTING", "牌友套牌不能分配版本")
         return "untracked", None
+    if source == "unowned":
+        if explicit:
+            raise VaultError("UNOWNED_DECK_PRINTING", "未持有槽位不能分配印刷版本")
+        return "unowned", None
     moved, amount = explicit, q
     if source in ("binder", "idle_proxy"):
         ref, table = ("binder", "binder_items") if source == "binder" else ("proxy", "idle_proxies")
@@ -348,7 +362,7 @@ def swap(conn, args):
                          (q, d["deck_id"], name, s["role"]))
     for spec in incoming:
         requested = spec.get("en_name") or spec.get("card") or spec["name"]
-        if spec.get("source", args.source) in ("new", "proxy_new", "in_transit") and spec.get("category"):
+        if spec.get("source", args.source) in ("new", "proxy_new", "in_transit", "unowned") and spec.get("category"):
             requested = register(conn, requested, spec.get("zh_name", ""), spec.get("mana_cost", ""), spec["category"])
         c = card(conn, requested)
         name, q = c["en_name"], positive(spec.get("qty", 1))
@@ -375,24 +389,33 @@ def swap(conn, args):
     update(conn, "decks", dict(updated_at=now()), "deck_id=?", (d["deck_id"],))
 
 
-def set_slot(conn, did, name, status, source, warnings, reason="", note="", collector_number=None, explicit=None):
+def set_slot(conn, did, name, status, source, warnings, reason="", *, transit_note="", slot_note=None,
+             collector_number=None, explicit=None, consume_binder=False, return_proxy=False):
     d = deck(conn, did)
     did = d["deck_id"]
     if not d["is_owner_deck"]:
         raise ValueError("牌友套牌不管理实体状态")
     s = slot(conn, did, name)
-    if s["physical_status"] == status and collector_number is None and not explicit:
-        raise ValueError("槽位已是目标状态")
+    if status == "unowned" and explicit:
+        raise VaultError("UNOWNED_DECK_PRINTING", "未持有槽位不能分配印刷版本")
+    if source not in {"genuine": ("binder", "new"), "proxy": ("idle_proxy", "proxy_new"),
+                      "in_transit": ("in_transit",), "unowned": ("unowned",)}[status]:
+        raise ValueError("来源与槽位状态不符")
+    if s["physical_status"] == status:
+        if consume_binder or return_proxy:
+            raise ValueError("同状态槽位不能使用 --consume-binder 或 --return-proxy")
+        if collector_number is None and slot_note is None and not explicit:
+            raise ValueError("槽位已是目标状态")
     pending = None
     if s["physical_status"] != status:
-        if source not in {"genuine": ("binder", "new"), "proxy": ("idle_proxy", "proxy_new"), "in_transit": ("in_transit",)}[status]:
-            raise ValueError("来源与槽位状态不符")
         release(conn, d, s, s["qty"], None, reason, warnings)
-        _, pending = acquire(conn, d, name, s["qty"], source, warnings, note, explicit)
+        _, pending = acquire(conn, d, name, s["qty"], source, warnings, transit_note, explicit)
     elif explicit:
         printings.clear(conn, (did, s["role"]), name)
         pending = (explicit, s["qty"])
     changes = {"physical_status": status}
+    if slot_note is not None:
+        changes["note"] = slot_note.strip()
     if collector_number is not None and not explicit:
         changes["collector_number"] = collector_number.strip()
     update(conn, "deck_cards", changes, "deck_id=? AND en_name=?", (did, name))
@@ -408,7 +431,7 @@ def transit(conn, args, command):
             did = deck(conn, args.deck_id)["deck_id"]
             if slot(conn, did, name)["qty"] != positive(args.qty):
                 raise ValueError("在途数量须覆盖整个槽位")
-            set_slot(conn, did, name, "in_transit", "in_transit", args._warnings, note=args.notes, explicit=explicit)
+            set_slot(conn, did, name, "in_transit", "in_transit", args._warnings, transit_note=args.notes, explicit=explicit)
         else:
             order(conn, name, args.qty, note=args.notes)
             if explicit:
@@ -447,7 +470,7 @@ def transit(conn, args, command):
         printings.trim_to_cap(conn, "transit", name, printings.capacity(conn, "transit", name), args._warnings)
 
 
-IMPORT_SOURCES = ("new", "binder", "proxy_new", "idle_proxy", "in_transit")
+IMPORT_SOURCES = ("new", "binder", "proxy_new", "idle_proxy", "in_transit", "unowned")
 
 
 def generate_deck_id(conn):
@@ -567,6 +590,8 @@ def deck_meta(conn, args):
             raise ValueError("将本人套牌转为牌友且移除正版槽位需要提供 --reason")
         for s in slots:
             dest = "idle_proxy" if args.release_to == "binder" and s["physical_status"] == "proxy" else args.release_to
+            if s["physical_status"] == "unowned":
+                dest = "remove"
             release(conn, d, s, s["qty"], dest, args.reason, args._warnings)
         update(conn, "deck_cards", dict(physical_status="untracked"), "deck_id=?", (did,))
         fields.update(is_owner_deck=0, binder_section_order=None)
@@ -620,6 +645,9 @@ def deck_import(conn, args):
     if len(set(commanders)) != len(commanders) or not 1 <= len(commanders) <= 2 or not set(commanders) <= names:
         raise ValueError("主将必须在牌表内且为一至两张不同的牌")
     args.commanders = len(commanders)
+    slot_notes = {resolve(conn, key): note for key, note in args.raw_slot_notes.items()}
+    if len(slot_notes) != len(args.raw_slot_notes) or not slot_notes.keys() <= names:
+        raise ValueError("slot-notes-json 包含重复牌名或牌表外的牌名")
     sources = resolve_sources(conn, args.sources, names, args.default_source, owner)
     position = next_position(conn)
     put(conn, "decks", dict(deck_id=did, title=title, short_name=short, note_filename=note,
@@ -638,7 +666,7 @@ def deck_import(conn, args):
         cat = "主将" if role == "commander" else category_for(conn, c)
         status, pending = acquire(conn, d, name, q, sources[name], args._warnings)
         put(conn, "deck_cards", dict(deck_id=did, en_name=name, qty=q, role=role, note_section_label=cat,
-            binder_section_label=cat, physical_status=status))
+            binder_section_label=cat, physical_status=status, note=slot_notes.get(name, "")))
         credit(conn, did, name, role, pending)
     result = {"deck_id": did}
     if auto and args.dry_run:
@@ -682,11 +710,12 @@ def mutate(conn, args, command):
         return deck_meta(conn, args)
     if command == "deck set-slot":
         src = args.source or {"genuine": "binder", "proxy": "idle_proxy",
-                              "in_transit": "in_transit"}[args.status]
+                              "in_transit": "in_transit", "unowned": "unowned"}[args.status]
         if args.consume_binder and src != "binder":
             raise ValueError("--consume-binder 与来源冲突")
         return set_slot(conn, args.deck_id, resolve(conn, args.card), args.status, src, args._warnings, args.reason,
-                        collector_number=args.collector_number, explicit=printing_spec(vars(args)))
+                        collector_number=args.collector_number, explicit=printing_spec(vars(args)),
+                        slot_note=args.slot_note, consume_binder=args.consume_binder, return_proxy=args.return_proxy)
     if command.startswith("transit "):
         return transit(conn, args, command.split()[1])
     if command == "catalog sync-colors":
@@ -749,7 +778,19 @@ def mutate(conn, args, command):
     if command.startswith("printing "):
         ref = args.location
         if ref.startswith("deck:"):
-            ref = (deck(conn, ref[5:])["deck_id"], args.role)
+            d = deck(conn, ref[5:])
+            ref = (d["deck_id"], args.role)
+            if command == "printing set":
+                if not d["is_owner_deck"]:
+                    raise VaultError("FRIEND_DECK_PRINTING", "牌友套牌不能分配版本")
+                s = one(conn, "SELECT physical_status FROM deck_cards WHERE deck_id=? AND en_name=? AND role=?",
+                        (d["deck_id"], name, args.role))
+                if not s:
+                    raise ValueError(f"{d['deck_id']} 没有 {args.role} 槽位 {name}")
+                if s["physical_status"] == "untracked":
+                    raise VaultError("FRIEND_DECK_PRINTING", "未追踪槽位不能分配版本")
+                if s["physical_status"] == "unowned":
+                    raise VaultError("UNOWNED_DECK_PRINTING", "未持有槽位不能分配印刷版本")
         qty = positive(args.qty)
         if command == "printing remove":
             return printings.deduct(conn, ref, name, vars(args), qty)

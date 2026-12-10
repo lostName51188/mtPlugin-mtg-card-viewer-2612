@@ -401,6 +401,35 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(self.lookup("Alpha")["unbound_transit_printings"], [])
         self.assertEqual(self.call("audit", "--check-projections")["errors"], [])
 
+    def test_planned_slot_printing_and_source_boundaries(self):
+        version = ("--set", "cmm", "--collector-number", "1")
+        slot = ("deck", "set-slot", "01", "Forest", "--status")
+        self.call("printing", "set", "Forest", "--location", "deck:01", *version)
+        self.call("printing", "set", "Forest", "--location", "deck:01", "--set", "abc", "--collector-number", "2")
+        for flag in ("--consume-binder", "--return-proxy"):
+            self.assertIn("同状态", self.call(*slot, "genuine", "--note", "test", flag, ok=False))
+        self.assertIn("UNOWNED_DECK_PRINTING", self.call(*slot, "unowned", *version, ok=False))
+        self.call(*slot, "unowned", "--note", "规划")
+        row = self.lookup("Forest")
+        owned = next(s for s in row["deck_cards"] if s["deck_id"] == "01")
+        self.assertEqual((owned["physical_status"], owned["printings"]), ("unowned", []))
+        self.assertEqual(row["binder_items"][0]["qty"], owned["qty"])
+        self.assertEqual({(r["set_code"], r["qty"]) for r in row["binder_items"][0]["printings"]},
+                         {("abc", 1), ("cmm", 1)})
+        self.assertIn("UNOWNED_DECK_PRINTING", self.call(*slot, "unowned", *version, ok=False))
+        self.assertIn("来源与槽位状态不符", self.call(*slot, "unowned", "--source", "binder", "--note", "x", ok=False))
+        assign = ("printing", "set", "Forest", *version)
+        self.assertIn("UNOWNED_DECK_PRINTING", self.call(*assign, "--location", "deck:01", ok=False))
+        self.assertIn("没有 commander 槽位", self.call(*assign, "--location", "deck:01", "--role", "commander", ok=False))
+        self.assertIn("FRIEND_DECK_PRINTING", self.call(*assign, "--location", "deck:14", "--role", "commander", ok=False))
+        self.assertEqual(self.call("audit", "--check-projections")["errors"], [])
+        from card_vault import printings
+        with closing(connect(self.db)) as conn:
+            self.assertEqual(printings.capacity(conn, ("01", "main"), "Forest"), 0)
+            printings.assign(conn, ("01", "main"), "Forest", dict(set_code="cmm", collector_number="1"), 1)
+            self.assertIn("UNOWNED_DECK_PRINTING", {e["code"] for e in validate_all(conn)})
+        self.assertIn("UNOWNED_DECK_PRINTING", self.call("binder", "add", "Forest", ok=False))
+
     def test_printing_validation_and_friend_limit(self):
         flags = ["--location", "binder", "--set", "cmm", "--collector-number", "123"]
         for extra in (["--set", "x"], ["--lang", "toolong"], ["--finish", "other"],

@@ -54,6 +54,9 @@ def validate_all(conn):
     check("FRIEND_DECK_PRINTING", """SELECT p.deck_id,p.en_name,p.role FROM deck_card_printings p
         JOIN decks USING(deck_id) JOIN deck_cards c USING(deck_id,role,en_name)
         WHERE NOT is_owner_deck OR physical_status='untracked'""")
+    check("UNOWNED_DECK_PRINTING", """SELECT p.deck_id,p.en_name,p.role FROM deck_card_printings p
+        JOIN decks USING(deck_id) JOIN deck_cards c USING(deck_id,role,en_name)
+        WHERE is_owner_deck=1 AND physical_status='unowned'""")
     for table in ("deck_card_printings", "item_printings", "card_printings"):
         if table != "card_printings":
             check("INVALID_PRINTING_QTY", f"SELECT en_name,qty FROM {table} WHERE typeof(qty)!='integer' OR qty<1")

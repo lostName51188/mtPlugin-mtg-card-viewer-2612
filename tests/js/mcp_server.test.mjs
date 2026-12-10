@@ -106,7 +106,7 @@ test('真实 stdio 初始化、链接、建册与库存变化，原面板及项�
   assert.equal(stock.vault_initialized,true); assert.equal(stock.found,true); assert.equal(stock.owned,false);
   const listFile = join(tmp, 'forest.txt');
   writeFileSync(listFile,'99 Forest\n1 Sol Ring\n');
-  engine(['deck','import','01',listFile,'--owner']);
+  engine(['deck','import','01',listFile,'--owner','--default-source','unowned']);
   const {decks} = await client.call('mtg_list_decks');
   for (const [query, expected] of [['',400],['?id=a-b',400],['?id=missing',404]]) {
     const res = await fetch(before.base_url+'/api/deck'+query, {headers:{'X-Viewer-Token':token}});
@@ -146,6 +146,8 @@ test('真实 stdio 初始化、链接、建册与库存变化，原面板及项�
   assert.equal((await api('deck?id='+copy.deck_id)).deck.author,'参考副本');
   assert.equal((await api('card?name=Sol+Ring')).vault.friend_deck_cards[0].deck_id,copy.deck_id);
   const inventory = await client.call('mtg_vault_search',{query:'Sol Ring',within_colors:'C'});
+  assert.ok(!inventory.results.some(r => r.physical_status === 'unowned'));
+  assert.ok(inventory.results.some(r => r.location === 'deck_cards' && r.deck_id === copy.deck_id));
   assert.match(inventory.results.find(r => r.location === 'precon_maybe_items').label,/可能存在.*测试预组/);
   for (const health of [uninitializedHealth, await api('health')]) {
     assert.deepEqual(Object.keys(health).sort(),['ok','project_id','vault_initialized','vault_mode','catalog_count','vault_dict_count','translator_configured','translator_provider'].sort());
@@ -260,11 +262,14 @@ test('v4 撞号库在 MCP 状态查询中保留错误且不改变库内容', asy
   execFileSync(cmd,[...prefix,'init','--agent','WorkBuddy','--reason','离线测试','--json']);
   const dbPath = join(repo,'.mtg-vault/vault.sqlite3');
   const original = readFileSync(dbPath);
-  for (const sql of ['CREATE TABLE extra(x)', 'DROP TABLE item_printings', 'ALTER TABLE cards ADD COLUMN extra',
+  const oldSlotDDL = execFileSync(cmd, ['-c',
+    `import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT sql FROM sqlite_master WHERE name='deck_cards'").fetchone()[0])`,
+    dbPath], {encoding:'utf8'}).replace("'unowned', ", '');
+  for (const sql of ['DROP TABLE deck_cards; ' + oldSlotDDL, 'CREATE TABLE extra(x)', 'DROP TABLE item_printings', 'ALTER TABLE cards ADD COLUMN extra',
     'ALTER TABLE card_printings DROP COLUMN rarity', "DELETE FROM meta WHERE key='schema_family'",
     "UPDATE meta SET value='other' WHERE key='schema_family'"]) {
     writeFileSync(dbPath, original);
-    execFileSync(cmd, ['-c', 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit(); c.close()', dbPath, sql]);
+    execFileSync(cmd, ['-c', 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit(); c.close()', dbPath, sql]);
     const before = readFileSync(dbPath);
     assert.equal((await client.call('mtg_vault_status')).vault_error_code, 'SCHEMA_COLLISION', sql);
     assert.deepEqual(readFileSync(dbPath), before);

@@ -168,6 +168,10 @@ class ProjectTest(unittest.TestCase):
         data = self.call("card", "lookup", "Sol Ring")["data"]
         owned = next(r for r in data["deck_cards"] if r["deck_id"] == did)
         self.assertEqual([(r["qty"], r["finish"], r["rarity"]) for r in owned["printings"]], [(1, "etched", "rare")])
+        self.call("deck", "set-slot", did, "Sol Ring", "--status", "unowned")
+        row = self.call("card", "lookup", "Sol Ring")["data"]
+        self.assertEqual(next(s for s in row["deck_cards"] if s["deck_id"] == did)["physical_status"], "unowned")
+        self.assertEqual(row["binder_items"][0]["printings"][0]["finish"], "etched")
         self.audit()
 
     def test_binder_merge_rechecks_printings_without_adding_copies(self):
@@ -914,6 +918,125 @@ sys.exit(cli.main(sys.argv[1:]))
         wal = Path(str(self.database)+"-wal")
         self.assertFalse(wal.exists() and wal.stat().st_size)
         self.audit()
+
+    def test_planned_deck_import_notes_and_inventory(self):
+        self.call("init")
+        notes = self.base/"slot-notes.json"
+        args = ("--owner", "--default-source", "unowned", "--slot-notes-json", notes)
+        for invalid in ([], {"Forest": 1}, {"Front": "a", "Front // Back": "b"}, {"Absent": "x"}):
+            notes.write_text(json.dumps(invalid))
+            self.import_deck(*args, ok=False)
+        notes.write_text('{"Forest":"a","Forest":"b"}')
+        self.assertIn("重复", str(self.import_deck(*args, ok=False)["errors"]))
+        self.assertEqual(self.call("deck", "list")["data"], [])
+        notes.write_text('{"Forest":"a","Forest":"b"}')
+        self.assertIn("重复牌名", str(self.import_deck(*args, ok=False)["errors"]))
+        notes.write_text(json.dumps({"Front": "共享", "Forest": "待划拨"}))
+        did = self.import_deck(*args)["data"]["deck_id"]
+        cards = self.call("deck", "show", did)["data"]["cards"]
+        self.assertEqual({r["physical_status"] for r in cards}, {"unowned"})
+        self.assertEqual(sum(r["qty"] for r in cards), 100)
+        self.assertEqual({r["en_name"]: r["note"] for r in cards if r["note"]},
+                         {"Front // Back": "共享", "Forest": "待划拨"})
+        binder = self.repo/"vault"/"我的牌册.md"
+        self.assertIn("、规划：", binder.read_text())
+        self.assertIn("｜100 张未持有", binder.read_text())
+        with closing(db.connect(self.database)) as conn:
+            broken = binder.read_text().replace("、规划：", "、规划：[[坏链接]]")
+            errors, _ = projections.audit_links(conn, SimpleNamespace(docs=binder.parent), {binder: broken.encode()})
+            self.assertEqual(errors, [{"code": "LEGACY_LINK", "field": "我的牌册.md.deck_heading"}])
+        self.audit()
+        self.assertFalse(self.call("card", "lookup", "Forest")["data"]["owned"])
+        self.assertEqual(self.call("inventory", "search", "")["data"], [])
+        all_rows = self.call("inventory", "search", "", "--include-unowned")["data"]
+        self.assertEqual({r["en_name"] for r in all_rows}, {r["en_name"] for r in cards})
+        with closing(db.connect(self.database)) as conn:
+            availability = cli.queries.availability(conn, "Sol Ring", "other")
+            self.assertEqual((availability["status"], availability["in_other_decks"]), ("need_to_buy", []))
+        self.call("deck", "set-slot", did, "Forest", "--status", "genuine", "--source", "new")
+        self.assertIn("、在用：", binder.read_text())
+        self.assertIn("｜3 张未持有", binder.read_text())
+        self.call("deck", "set-slot", did, "Forest", "--status", "unowned")
+        self.call("deck", "set-slot", did, "Front", "--status", "unowned", "--note", "  待购  ")
+        version = ("--set", "cmm", "--collector-number", "7")
+        self.call("transit", "add", "Front", "--deck-id", did, "--notes", "订单备注", *version)
+        lookup = self.call("card", "lookup", "Front")["data"]
+        self.assertEqual(lookup["deck_cards"][0]["note"], "待购")
+        self.assertEqual(lookup["in_transit_items"][0]["note"], "订单备注")
+        self.assertEqual(lookup["deck_cards"][0]["printings"][0]["set_code"], "cmm")
+        self.call("transit", "cancel", "Front", "--source", "unowned")
+        released = self.call("card", "lookup", "Front")["data"]["deck_cards"][0]
+        self.assertEqual((released["note"], released["physical_status"], released["printings"]), ("待购", "unowned", []))
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM card_printings").fetchone()[0], 0)
+        self.audit()
+        swap = ("deck", "swap", did, "--out", "Sol Ring", "--in-spec",
+                json.dumps([{"name": "Planned Artifact", "source": "unowned", "category": "神器"}]))
+        self.assertIn("不能流向", str(self.call(*swap, "--out-dest", "binder", ok=False)["errors"]))
+        self.assertEqual(self.call(*swap, *version, ok=False)["data"]["error_code"], "UNOWNED_DECK_PRINTING")
+        bad_spec = json.dumps([dict(name="Planned Artifact", source="unowned", category="神器",
+                                    set_code="cmm", collector_number="7")])
+        self.assertEqual(self.call(*swap[:-1], bad_spec, ok=False)["data"]["error_code"], "UNOWNED_DECK_PRINTING")
+        self.call(*swap)
+        self.call("deck", "meta", did, "--friend", "测试牌友", "--release-to", "binder")
+        forest = self.call("card", "lookup", "Forest")["data"]
+        self.assertEqual(forest["binder_items"][0]["qty"], 97)
+        self.assertEqual(forest["deck_cards"][0]["note"], "待划拨")
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual([tuple(r) for r in conn.execute("SELECT en_name, qty FROM binder_items")], [("Forest", 97)])
+            self.assertEqual(conn.execute("SELECT count(*) FROM idle_proxies").fetchone()[0], 0)
+            self.assertEqual([r[0] for r in conn.execute("SELECT status FROM in_transit_items")], ["cancelled"])
+        self.audit()
+
+    def test_explicit_migration_preserves_slot_identity_and_columns(self):
+        for version in ("1", "2", "3"):
+            with self.subTest(version=version):
+                self.repo = self.base / ("vault-" + version)
+                self.repo.mkdir()
+                self.call("init")
+                did = self.import_deck("--owner")["data"]["deck_id"]
+                seed_v3_vault(self.database)
+                with closing(db.connect(self.database)) as conn:
+                    db.set_meta(conn, "schema_version", version)
+                    if version in ("1", "2"):
+                        conn.execute(f"ALTER TABLE decks RENAME COLUMN note_filename TO {db.LEGACY_NOTE_COL}")
+                    if version == "1":
+                        conn.execute("ALTER TABLE deck_cards DROP COLUMN collector_number")
+                    else:
+                        conn.execute("UPDATE deck_cards SET collector_number='007'")
+                    conn.execute("UPDATE deck_cards SET rowid=rowid+27, note=en_name || ' 备注'")
+                    columns = ", ".join(r[1] for r in conn.execute("PRAGMA table_info(deck_cards)"))
+                    query = f"SELECT rowid,{columns} FROM deck_cards ORDER BY rowid"
+                    before = list(conn.execute(query))
+                self.call("schema", "migrate", "--dry-run")
+                with closing(db.connect(self.database)) as conn:
+                    self.assertEqual((db.assert_schema_lineage(conn), list(conn.execute(query))), (version, before))
+                self.call("schema", "migrate", "--apply")
+                with closing(db.connect(self.database)) as conn:
+                    self.assertEqual((db.assert_schema_lineage(conn), list(conn.execute(query))), ("4", before))
+                self.call("deck", "set-slot", did, "Sol Ring", "--status", "unowned")
+                self.audit()
+
+    def test_v4_missing_unowned_constraint_refuses_read_diagnosis_and_restore(self):
+        self.call("init")
+        folder = self.base/"snapshot"
+        folder.mkdir()
+        saved = folder/"vault.sqlite3"
+        shutil.copyfile(self.database, saved)
+        with closing(db.connect(self.database)) as conn:
+            conn.execute("DROP TABLE deck_cards")
+            conn.execute(f"CREATE TABLE deck_cards {db.DECK_CARDS_V3_DEFINITION}")
+            with self.assertRaisesRegex(db.VaultError, "SCHEMA_COLLISION"):
+                db.assert_schema_lineage(conn)
+        report = self.call("doctor", ok=False)["data"]["report"]
+        self.assertIn("FAIL schema_lineage", report)
+        self.assertIn("SCHEMA_COLLISION", report)
+        # Use the healthy copy as the target, with the malformed database as its backup.
+        with closing(db.connect(saved)) as main:
+            before = list(main.iterdump())
+            with self.assertRaisesRegex(db.VaultError, "SCHEMA_COLLISION"):
+                cli.restore(main, self.database.parent)
+            self.assertEqual(list(main.iterdump()), before)
 
     def test_schema_v2_to_v4_migration_readonly_and_rollback(self):
         self.call("init")

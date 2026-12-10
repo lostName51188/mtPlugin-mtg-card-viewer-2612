@@ -48,7 +48,8 @@ def allocations(conn, ref, name):
 
 def capacity(conn, ref, name):
     if isinstance(ref, tuple):
-        sql = "SELECT qty FROM deck_cards WHERE en_name=? AND deck_id=? AND role=?"
+        sql = ("SELECT qty FROM deck_cards WHERE en_name=? AND deck_id=? AND role=? "
+               "AND physical_status NOT IN ('untracked','unowned')")
         params = (name, *ref)
     else:
         sql = {"binder": "SELECT qty FROM binder_items WHERE en_name=?",

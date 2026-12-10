@@ -70,6 +70,7 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
       }
       return send(200, 'text/html; charset=utf-8', html);
     }
+    if (req.method === 'GET' && path === '/favicon.ico') return send(204, 'image/x-icon');
     if (req.method === 'GET' && assets.has(path)) return send(200, assets.get(path), readFileSync(asset(path)));
     if (!path.startsWith('/api/')) return json(404, { error: '未知路径' });
     const allowed = origins.has(req.headers.origin);

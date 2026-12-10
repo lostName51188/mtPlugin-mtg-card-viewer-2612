@@ -97,7 +97,7 @@ def deck(conn, ref):
 
 def attach_slot_printings(conn, cards):
     for row in cards:
-        row["printings"] = ([] if row["physical_status"] == "untracked" else
+        row["printings"] = ([] if row["physical_status"] in ("untracked", "unowned") else
                             printings.allocations(conn, (row["deck_id"], row["role"]), row["en_name"]))
     return cards
 
@@ -135,7 +135,7 @@ def availability(conn, name, did):
     stock = one(conn, "SELECT qty,qty_at_least FROM binder_items WHERE en_name=?", (name,))
     others = rows(conn, "SELECT dc.deck_id,d.title,dc.qty,dc.physical_status FROM deck_cards dc "
                   "JOIN decks d USING(deck_id) WHERE en_name=? AND deck_id!=? AND is_owner_deck=1 "
-                  "ORDER BY deck_id,role", (name, did))
+                  "AND dc.physical_status!='unowned' ORDER BY deck_id,role", (name, did))
     proxy = one(conn, "SELECT qty FROM idle_proxies WHERE en_name=?", (name,)).get("qty", 0)
     transit = conn.execute("SELECT coalesce(sum(qty),0) FROM in_transit_items WHERE en_name=? "
                            "AND status='ordered'", (name,)).fetchone()[0]
@@ -160,7 +160,7 @@ INVENTORY_TABLES = {"binder": "binder_items", "precon": "precon_maybe_items", "p
 
 
 def inventory(conn, term, *, bucket=None, gc=False, unverified=False, source=None, scope="all",
-              color=None, within_colors=None):
+              color=None, within_colors=None, include_unowned=False):
     filters = []
     color_params = {}
     for flag, raw in (("--color", color), ("--within-colors", within_colors)):
@@ -188,6 +188,8 @@ def inventory(conn, term, *, bucket=None, gc=False, unverified=False, source=Non
                 term_expr += " OR instr(casefold(i.collector_number),:term)"
         clauses = [term_expr + ")", *filters]
         params = {"term": term.casefold(), **color_params}
+        if location == "deck" and not include_unowned:
+            clauses.append("i.physical_status!='unowned'")
         if gc:
             clauses.append("c.is_game_changer=1")
         if unverified:

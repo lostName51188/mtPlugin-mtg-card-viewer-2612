@@ -14,7 +14,24 @@ from .config import VaultError, guard_location
 STATE_TABLE = "sync_state"
 LEGACY_NOTE_COL = "obsi" + "dian_note_name"
 
-V3_SCHEMA = """
+DECK_CARDS_V3_DEFINITION = """(
+    deck_id TEXT NOT NULL,
+    en_name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('commander', 'main')),
+    qty INTEGER NOT NULL CHECK(qty >= 1),
+    binder_section_label TEXT NOT NULL DEFAULT '',
+    note_section_label TEXT NOT NULL DEFAULT '',
+    physical_status TEXT NOT NULL DEFAULT 'genuine'
+        CHECK(physical_status IN ('genuine', 'proxy', 'in_transit', 'untracked')),
+    collector_number TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (deck_id, en_name, role),
+    FOREIGN KEY (deck_id) REFERENCES decks(deck_id) ON DELETE CASCADE,
+    FOREIGN KEY (en_name) REFERENCES cards(en_name)
+)"""
+DECK_CARDS_V4_DEFINITION = DECK_CARDS_V3_DEFINITION.replace("'untracked'", "'unowned', 'untracked'")
+
+V3_SCHEMA = f"""
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -54,21 +71,7 @@ CREATE TABLE decks (
         CHECK(deck_layout_mode IN ('standard', 'garnet_saga')),
     updated_at TEXT NOT NULL
 );
-CREATE TABLE deck_cards (
-    deck_id TEXT NOT NULL,
-    en_name TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('commander', 'main')),
-    qty INTEGER NOT NULL CHECK(qty >= 1),
-    binder_section_label TEXT NOT NULL DEFAULT '',
-    note_section_label TEXT NOT NULL DEFAULT '',
-    physical_status TEXT NOT NULL DEFAULT 'genuine'
-        CHECK(physical_status IN ('genuine', 'proxy', 'in_transit', 'untracked')),
-    collector_number TEXT NOT NULL DEFAULT '',
-    note TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (deck_id, en_name, role),
-    FOREIGN KEY (deck_id) REFERENCES decks(deck_id) ON DELETE CASCADE,
-    FOREIGN KEY (en_name) REFERENCES cards(en_name)
-);
+CREATE TABLE deck_cards {DECK_CARDS_V3_DEFINITION};
 CREATE TABLE binder_items (
     en_name TEXT PRIMARY KEY,
     bucket TEXT NOT NULL CHECK(bucket IN ('地牌','白色','蓝色','黑色','红色','绿色','多色','神器与无色')),
@@ -197,7 +200,7 @@ CREATE INDEX IF NOT EXISTS idx_deck_card_printings_printing
 CREATE INDEX IF NOT EXISTS idx_item_printings_printing
     ON item_printings(en_name, set_code, collector_number);
 """
-SCHEMA = V3_SCHEMA + V4_ADDITIONS_DDL
+SCHEMA = V3_SCHEMA.replace(DECK_CARDS_V3_DEFINITION, DECK_CARDS_V4_DEFINITION) + V4_ADDITIONS_DDL
 
 TABLE_KEYS = {
     "cards": ("en_name",), "decks": ("deck_id",), "deck_cards": ("deck_id", "en_name", "role"),
@@ -328,6 +331,11 @@ def raw_schema_info(conn, *, schema="main"):
                 schema_family=fields.get("schema_family"), tables=sorted(tables), objects=objects)
 
 
+def _supports_unowned(conn, schema="main"):
+    ddl = conn.execute(f"SELECT sql FROM {schema}.sqlite_master WHERE type='table' AND name='deck_cards'").fetchone()
+    return ddl is not None and "'unowned'" in ddl[0]
+
+
 def assert_schema_lineage(conn, *, schema="main"):
     info = raw_schema_info(conn, schema=schema)
     version = info["schema_version"]
@@ -354,6 +362,8 @@ def assert_schema_lineage(conn, *, schema="main"):
         if extra or missing:
             raise VaultError("SCHEMA_COLLISION", "数据库列与声明的版本不符", table=table,
                              extra_columns=sorted(extra), missing_columns=sorted(missing))
+    if version == "4" and not _supports_unowned(conn, schema):
+        raise VaultError("SCHEMA_COLLISION", "槽位表缺少未持有状态", table="deck_cards")
     return version
 
 
@@ -392,6 +402,13 @@ def upgrade_in_memory(conn, *, defer_indexes=False):
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
     if not meta(conn, "initialized_at") and meta(conn, "bootstrapped_at"):
         set_meta(conn, "initialized_at", meta(conn, "bootstrapped_at"))
+    if not _supports_unowned(conn):
+        conn.execute(f"CREATE TABLE deck_cards_v4 {DECK_CARDS_V4_DEFINITION}")
+        columns = ("rowid, deck_id, en_name, role, qty, binder_section_label, note_section_label, "
+                   "physical_status, collector_number, note")
+        conn.execute(f"INSERT INTO deck_cards_v4 ({columns}) SELECT {columns} FROM deck_cards ORDER BY rowid")
+        conn.execute("DROP TABLE deck_cards")
+        conn.execute("ALTER TABLE deck_cards_v4 RENAME TO deck_cards")
     for ddl in ddl_statements(V4_ADDITIONS_DDL):
         if not (defer_indexes and ddl.startswith("CREATE INDEX")):
             conn.execute(ddl)

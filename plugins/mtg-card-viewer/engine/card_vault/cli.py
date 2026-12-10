@@ -120,9 +120,10 @@ def parser():
     arg("deck swap", "--in-spec")
     arg("deck swap", "--source", default="binder")
     arg("deck swap", "--out-dest", choices=["binder", "idle_proxy", "remove"])
-    arg("deck set-slot", "--status", required=True, choices=["genuine", "proxy", "in_transit"])
-    arg("deck set-slot", "--source", choices=["new", "binder", "proxy_new", "idle_proxy", "in_transit"])
-    arg("transit cancel", "--source", choices=["new", "binder", "proxy_new", "idle_proxy"])
+    arg("deck set-slot", "--status", required=True, choices=["genuine", "proxy", "in_transit", "unowned"])
+    arg("deck set-slot", "--source", choices=ops.IMPORT_SOURCES)
+    arg("deck set-slot", "--note", dest="slot_note")
+    arg("transit cancel", "--source", choices=["new", "binder", "proxy_new", "idle_proxy", "unowned"])
     for flag in ("--consume-binder", "--return-proxy"):
         arg("deck set-slot", flag, action="store_true")
     arg("deck import", "inputs", nargs="*")
@@ -135,6 +136,7 @@ def parser():
         authors.add_argument("--friend")
     arg("deck import", "--commander", action="append", default=[])
     arg("deck import|deck meta|deck copy", "--default-source", choices=ops.IMPORT_SOURCES)
+    arg("deck import", "--slot-notes-json", type=Path)
     arg("deck import|deck meta|deck copy", "--source-json", type=Path)
     arg("deck import", "--metadata-json", type=Path)
     arg("deck import", "--fetch-scryfall", action="store_true")
@@ -154,6 +156,7 @@ def parser():
     arg("inventory search", "--bucket", choices=BUCKETS)
     arg("inventory search", "--color")
     arg("inventory search", "--within-colors")
+    arg("inventory search", "--include-unowned", action="store_true")
     arg("inventory search", "--gc", action="store_true")
     arg("inventory search", "--unverified", action="store_true")
     arg("inventory search|precon promote", "--source", default="")
@@ -214,7 +217,7 @@ def inspect(conn, a, p):
     if cmd == "deck diff":
         return queries.deck_diff(conn, a.deck_id, a.file, a.other, p)
     if cmd == "inventory search":
-        return queries.inventory(conn, a.term, scope=a.scope, gc=a.gc, unverified=a.unverified,
+        return queries.inventory(conn, a.term, scope=a.scope, include_unowned=a.include_unowned, gc=a.gc, unverified=a.unverified,
                                  source=a.source, bucket=a.bucket, color=a.color, within_colors=a.within_colors)
     if cmd == "history":
         return queries.history(conn, a.tx_id, a.deck, a.card, a.limit)
@@ -393,7 +396,7 @@ def run(a):
             elif not p.db.exists():
                 conn = db.connect(":memory:")
             else:
-                conn = read_connection(p, tmp, writable_copy=a.dry_run and cmd not in READ,
+                conn = read_connection(p, tmp, writable_copy=a.dry_run and cmd not in READ and not checking,
                                        allow_memory_upgrade=not mutation, disk_info=a.disk_info)
                 if mutation:
                     db.ensure_schema(conn)
@@ -504,7 +507,7 @@ def transaction(conn, prior, p, a, write, publication=None):
         if a._warnings:
             result.setdefault("warnings", []).extend(a._warnings)
         errors = validate_all(conn)
-        if errors and errors[0]["code"] in ("PRINTING_OVERFLOW", "FRIEND_DECK_PRINTING"):
+        if errors and errors[0]["code"] in ("PRINTING_OVERFLOW", "FRIEND_DECK_PRINTING", "UNOWNED_DECK_PRINTING"):
             raise VaultError(errors[0]["code"], "版本分配不符合库存或套牌归属", issues=errors)
         if errors:
             raise ValueError(json.dumps(errors, ensure_ascii=False))

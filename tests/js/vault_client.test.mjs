@@ -23,7 +23,7 @@ function setup(t) {
     "if (!Object.hasOwn(data,key)) process.exit(2);",
     "console.log(JSON.stringify({ok:true,data:data[key]}));",
   ].join('\n'),{mode:0o700});
-  const inventory = 'inventory search  --scope all';
+  const inventory = 'inventory search  --scope all --include-unowned';
   const row = (en_name,location,extra) => ({en_name,location,zh_name:'测试牌*',color_identity:'U',...extra});
   const data = {
     'deck list': [{deck_id:'01',title:'本人牌组',short_name:'我的',author:'我',is_owner_deck:1},
@@ -34,6 +34,7 @@ function setup(t) {
   for (const name of ['Owned','Proxy','Maybe']) data[inventory].push(row(name,'precon_maybe_items',{}));
   for (const name of ['Owned','Proxy']) data[inventory].push(row(name,'idle_proxies',{qty:1}));
   data[inventory].push(row('Owned','binder_items',{qty:1}),row('None','in_transit_items',{status:'arrived'}),
+    row('Plan','deck_cards',{deck_id:'01',physical_status:'unowned'}),
     row('Genuine','deck_cards',{deck_id:'01',physical_status:'genuine'}),
     row('DeckProxy','deck_cards',{deck_id:'01',physical_status:'proxy'}),
     row('DeckTransit','deck_cards',{deck_id:'01',physical_status:'in_transit'}),row('Ordered','in_transit_items',{status:'ordered'}));
@@ -76,7 +77,7 @@ test('五级互斥提示、10 秒缓存与手动刷新 L1', async t => {
   await client.refresh();
   const hints = () => Object.fromEntries(client.dictionary.map(row=>[row.en_name,row.in_vault_hint]));
   assert.deepEqual(hints(),{Owned:'owned',Proxy:'proxy_or_transit',Maybe:'precon_maybe',Friend:'friend_deck_only',
-    None:'none',Genuine:'owned',DeckProxy:'proxy_or_transit',DeckTransit:'proxy_or_transit',Ordered:'proxy_or_transit'});
+    None:'none',Plan:'none',Genuine:'owned',DeckProxy:'proxy_or_transit',DeckTransit:'proxy_or_transit',Ordered:'proxy_or_transit'});
   assert.equal(client.dictionary[0].zh_name,'测试牌');
   await client.lookupCard('Friend');
   data[inventory].push({en_name:'Friend',location:'binder_items',qty:1});

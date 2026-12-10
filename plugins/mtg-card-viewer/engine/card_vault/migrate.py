@@ -80,7 +80,7 @@ def convert(conn):
             name, value = row["en_name"], row["collector_number"]
             ref = "binder" if table == "binder_items" else (row["deck_id"], row["role"])
             match = BACKFILL.fullmatch(value)
-            if (not match or len(match[2]) > 32 or row.get("physical_status") == "untracked"
+            if (not match or len(match[2]) > 32 or row.get("physical_status") in ("untracked", "unowned")
                     or printings.allocations(conn, ref, name)):
                 skipped.append(dict(location=ref, en_name=name, collector_number=value))
                 continue

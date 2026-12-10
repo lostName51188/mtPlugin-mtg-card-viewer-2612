@@ -21,6 +21,7 @@ function hint(row, decks) {
     case 'precon_maybe_items': return 'precon_maybe';
     case 'in_transit_items': return row.status === 'ordered' ? 'proxy_or_transit' : 'none';
     case 'deck_cards': {
+      if (row.physical_status === 'unowned') return 'none';
       const owner = decks.get(row.deck_id)?.is_owner_deck;
       if (owner === 0) return 'friend_deck_only';
       if (owner !== 1) return 'none';
@@ -176,8 +177,8 @@ export class VaultClient {
   async loadDictionary() {
     try {
       const [deckRows, inventory, gcRows] = await Promise.all([
-        this.command(['deck', 'list']), this.command(['inventory', 'search', '', '--scope', 'all']),
-        this.command(['inventory', 'search', '', '--scope', 'all', '--gc']),
+        this.command(['deck', 'list']), this.command(['inventory', 'search', '', '--scope', 'all', '--include-unowned']),
+        this.command(['inventory', 'search', '', '--scope', 'all', '--include-unowned', '--gc']),
       ]);
       const decks = new Map(deckRows.map(deck => [deck.deck_id, deck]));
       const gc = new Set(gcRows.map(row => row.en_name));

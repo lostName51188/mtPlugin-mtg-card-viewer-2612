@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.3.0] - 2026-12-10
 
+- Owner decks can now include planned, unowned slots with notes. The deck viewer counts and filters them. Inventory searches exclude them by default. Use `inventory search --include-unowned` to include plans.
 - Schema v4 records the set, collector number, language, finish and quantity of individual copies in deck slots, binder stock, idle proxies and unbound orders.
 - Use `doctor` for read-only diagnostics. Preview older vault migrations with `schema migrate --dry-run` and apply with `schema migrate --apply`. The status tool reports the on-disk version.
 - The deck wall, list previews and single-card views display the recorded printing. Asset details show each allocation and how many copies still have an unspecified version. Missing printing images fall back to the default card art.
