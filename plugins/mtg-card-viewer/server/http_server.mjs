@@ -3,7 +3,7 @@ import { Server } from 'node:http';
 import { readFileSync, statSync } from 'node:fs';
 
 const assets = new Map([['/styles.css', 'text/css'], ['/app.js', 'application/javascript'],
-  ['/decks.css', 'text/css'], ['/decks.js', 'application/javascript']]);
+  ['/viewer_singleton.js', 'application/javascript'], ['/decks.css', 'text/css'], ['/decks.js', 'application/javascript']]);
 const asset = path => new URL('../core/public' + path, import.meta.url);
 const conflict = '该链接属于另一项目，请在当前对话重新打开';
 

@@ -32,7 +32,15 @@ test('项目端口冲突回退、HTML 注入、跨项目及跨站校验和刷新
   const deckPage = await (await fetch(url+'/decks?project='+projectId)).text();
   assert.ok(deckPage.includes('name="viewer-token" content="'+token+'"'));
   for (const asset of ['decks.js','decks.css']) assert.ok(deckPage.includes('/'+asset+'?v='));
-  for (const path of ['/decks','/decks.js','/decks.css']) {
+  for (const document of [page, deckPage]) {
+    const src = document.match(/src="(\/viewer_singleton\.js\?v=[\d.]+&amp;project=[^"]+)"/)[1];
+    const response = await fetch(url + src.replace('&amp;', '&'));
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /application\/javascript/);
+    assert.match(await response.text(), /window\.MTGViewerSingleton/);
+    assert.ok(document.indexOf(src) < document.search(/src="\/(?:app|decks)\.js/));
+  }
+  for (const path of ['/decks','/decks.js','/decks.css','/viewer_singleton.js']) {
     const res = await fetch(url+path+'?project=other');
     assert.equal(res.status,409);
     assert.ok(res.headers.get('content-type').includes(path === '/decks' ? 'text/html' : 'application/json'));

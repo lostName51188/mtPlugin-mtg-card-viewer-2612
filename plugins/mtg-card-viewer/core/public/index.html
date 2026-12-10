@@ -6,10 +6,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MTG 查牌</title>
   <meta name="viewer-token" content="">
+  <meta name="viewer-browser-url" content="">
   <meta name="viewer-project" content="">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <section id="singleton-dormant" class="singleton-dormant" role="alert" hidden>
+    <p id="singleton-dormant-text">单卡查牌页面已在新标签页打开，本页已停用。</p>
+    <button id="singleton-reclaim" type="button">在此接管为唯一页面</button>
+  </section>
   <header>
     <p id="conflict" role="alert" hidden>该链接属于另一项目，请在当前对话重新打开</p>
     <div class="bar">
@@ -70,6 +75,7 @@
     </article>
   </main>
   <dialog id="lightbox" aria-label="卡图大图"><button id="close" aria-label="关闭大图">关闭</button><img id="large" alt="放大卡图"></dialog>
+  <script src="/viewer_singleton.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

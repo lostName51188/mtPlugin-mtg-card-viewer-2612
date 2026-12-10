@@ -79,7 +79,7 @@ async function viewer(card, vault = {}, {
   mentions = [], getMentions = searchParams => ({
     cards: mentions, conversationId: searchParams.get('conversationId') || '', etag: 'v1',
   }),
-  host, events = () => ({ ok: false, status: 503 }), timers = {}, search = '', conversationId = '', skipSelect = false, extract = assert.fail, responseStatus = 200,
+  host, singleton, browserUrl = '', events = () => ({ ok: false, status: 503 }), timers = {}, search = '', conversationId = '', skipSelect = false, extract = assert.fail, responseStatus = 200,
 } = {}) {
   const scrolls = [];
   function element(tag) {
@@ -111,7 +111,8 @@ async function viewer(card, vault = {}, {
   const listeners = new Map();
   const context = {
     document: { getElementById: byId, createElement: element, documentElement: element('html'),
-      querySelector: key => ({content:host ? '' : (key.includes('viewer-token') ? 'test-token' : 'project-a')}),
+      querySelector: key => key.startsWith('meta') ? { content: key.includes('viewer-browser-url') ? browserUrl :
+        host ? '' : (key.includes('viewer-token') ? 'test-token' : 'project-a') } : byId(key),
       querySelectorAll: () => modes, addEventListener(type, fn) { listeners.set(type, fn); } },
     AbortController, TextDecoder, Blob, URL,
     window: {__MTG_HOST__:host, addEventListener(type, fn) { listeners.set(type, fn); }, matchMedia:()=>({matches:false,addEventListener(){}})}, location: { search, origin:'http://viewer', href:'http://viewer/' }, URLSearchParams,
@@ -131,6 +132,10 @@ async function viewer(card, vault = {}, {
       return { ok: true, json: () => data };
     },
   };
+  if (singleton) {
+    runInNewContext(asset('viewer_singleton.js'), context);
+    context.window.MTGViewerSingleton.createController = singleton;
+  }
   runInNewContext(app, context);
   if (!skipSelect) {
     await context.selectCard(card?.faces[0].name || 'Vault card');
@@ -407,7 +412,8 @@ test('选牌、搜索、刷新、排序、筛选、恢复可见及读取失败�
   await ui.dispatch('visibilitychange');
   assert.equal(conversation.open, false);
   offline = true;
-  await ui.dispatch('visibilitychange');
+  ui.dispatch('visibilitychange');
+  await nextRender();
   assert.match(ui.byId('list-status').textContent, /读取对话失败/);
   assert.equal(conversation.open, false);
 });
@@ -745,10 +751,53 @@ test('资产套牌默认收起，合法链接保留项目，中文规则标记 m
       const link = group.children[1].children.find(n => n.tag === 'a');
       assert.equal(link.href, custom?.startsWith('/custom') ? custom : '/decks?deck=' + id + '&project=a%26b');
       assert.equal(link.className, 'deck-link');
-      assert.equal(link.onclick, undefined);
+      assert.equal(link.target, '_blank');
+      assert.equal(typeof link.onclick, 'function');
     }
     assert.ok([friend, transit].every(group => !group.children[2].children.some(n => n.tag === 'a')));
     assert.equal(ui.byId('rule-text').children[0].textContent, '中文规则（mtgch.com · 测试系列）');
   }
   assert.match(css, /\.asset a\.deck-link\s*\{[^}]*color:var\(--cv-accent\)/);
+});
+
+test('单卡资产复用同源套牌页，保留修饰键和原生回退，休眠中止 SSE', async () => {
+  const opened = [];
+  let callbacks, allowed = true, dormant = false;
+  const singleton = options => {
+    callbacks = options;
+    return { isTopLevel: () => true, isDormant: () => dormant, windowTarget: k => 'test:' + k,
+      openPeer(...args) { opened.push(structuredClone(args)); return allowed; } };
+  };
+  const vault = { found: true, own_deck_cards: [{ deck_id: '01', qty: 1, physical_status: 'genuine' }],
+    friend_deck_cards: [], binder_items: [], idle_proxies: [], in_transit_items: [], precon_maybe_items: [] };
+  const ui = await viewer(balaGed, vault, { singleton, events: () => new Promise(() => {}) });
+  const link = ui.byId('assets').children[0].children[1].children.find(n => n.tag === 'a');
+  assert.equal(callbacks.kind, 'card');
+  assert.equal(callbacks.scope, 'project-a');
+  assert.equal(link.target, 'test:decks');
+  const event = { button: 0, preventDefault() { this.defaultPrevented = true; } };
+  for (const key of ['metaKey', 'shiftKey', 'ctrlKey', 'altKey', 'defaultPrevented']) link.onclick({ ...event, [key]: true });
+  link.onclick({ ...event, button: 1 });
+  assert.deepEqual(opened, []);
+  allowed = false; link.onclick(event); assert.ok(!event.defaultPrevented);
+  allowed = true; link.onclick(event); assert.ok(event.defaultPrevented);
+  assert.deepEqual(opened[0], ['decks', link.href, { action: 'focus_deck', deckId: '01' }]);
+  const stream = ui.requests.find(r => r.pathname === '/api/events').init.signal;
+  assert.ok(!stream.aborted);
+  dormant = true; callbacks.onSuspend(); callbacks.onDormantChange(true);
+  assert.ok(stream.aborted);
+  assert.equal(ui.byId('singleton-dormant').hidden, false);
+  assert.ok(ui.byId('main').hidden && ui.byId('header').hidden);
+  const requests = ui.requests.length;
+  ui.dispatch('visibilitychange');
+  assert.equal(ui.keydown('/').defaultPrevented, false);
+  await nextRender();
+  assert.equal(ui.requests.length, requests);
+
+  const external = await viewer(balaGed, vault, { singleton, browserUrl: 'http://127.0.0.1:48001/decks?project=p' });
+  const native = external.byId('assets').children[0].children[1].children.find(n => n.tag === 'a');
+  assert.equal(native.href, 'http://127.0.0.1:48001/decks?project=p&deck=01');
+  assert.equal(native.target, '_blank');
+  assert.equal(native.rel, 'noopener noreferrer');
+  assert.equal(native.onclick, undefined);
 });

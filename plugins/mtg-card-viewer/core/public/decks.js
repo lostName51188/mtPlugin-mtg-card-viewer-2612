@@ -10,7 +10,7 @@ const badge = (text, cls = '') => el('span', text, 'badge ' + cls);
 const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', unowned:'未持有', untracked:'牌友' };
 const host = window.__MTG_HOST__ || {};
 const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
-const meta = name => document.querySelector('meta[name="' + name + '"]').content;
+const meta = name => document.querySelector('meta[name="' + name + '"]')?.content || '';
 const project = params('project') || meta('viewer-project');
 async function request(path, query, body, signal) {
   const token = meta('viewer-token');
@@ -816,8 +816,43 @@ function renderDetail() {
 }
 
 
+function resolveCardLink(cardName) {
+  const raw = String(cardName || '');
+  const name = raw.trim();
+  if (!name || name.length > 200 || /[\r\n\t\0]/.test(raw)) return null;
+  const loopback = window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
+  if (loopback) return { href: loopback.cardUrl(name), external: true };
+  return { href: '/?' + new URLSearchParams({ card: name, ...(project && { project }) }), external: false };
+}
+function syncSingleLink(cardName) {
+  const link = $('open-single');
+  if (!link) return;
+  const target = resolveCardLink(cardName);
+  link.onclick = null;
+  link.hidden = !target;
+  if (!target) { link.removeAttribute('href'); return; }
+  link.href = target.href;
+  if (target.external) {
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.title = '在浏览器单卡页打开';
+    return;
+  }
+  link.target = singleton?.isTopLevel() ? singleton.windowTarget('card') : '_blank';
+  link.removeAttribute('rel');
+  link.title = '在单卡页打开';
+  link.onclick = e => {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    if (singleton?.openPeer('card', target.href, { action: 'focus_card', card: String(cardName).trim() })) {
+      e.preventDefault();
+      modal.close();
+    }
+  };
+}
+
 let navigation = [], selectedSlot;
 async function openCard(name, refresh = false, slot) {
+  syncSingleLink(name);
   if (!refresh) selectedSlot = slot || data?.cards.find(c => c.en_name === name);
   const seq = ++modalSeq;
   if (!modal.open) {
@@ -852,6 +887,7 @@ async function openCard(name, refresh = false, slot) {
 }
 modal.onclose = () => {
   if (modal.open) return;
+  syncSingleLink('');
   ++modalSeq; resetRulings(); void displayArt(null); pumpImages();
 };
 modal.onclick = e => { if (e.target === modal) modal.close(); };
@@ -944,6 +980,7 @@ for (const b of document.querySelectorAll('[data-filter]')) b.onclick = () => {
 };
 $('clear').onclick = () => { resetFilters(); drawCurve(); drawCards(); };
 document.addEventListener('keydown', e => {
+  if (singleton?.isDormant()) return;
   if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || $('lightbox').open ||
       e.target.closest('input,select,textarea')) return;
   if (modal.open) {
@@ -993,7 +1030,7 @@ function syncWideLink(deckId) {
   if (!base) return;
   let url;
   try { url = new URL(base); } catch { return; }
-  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.pathname !== '/decks'
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.pathname !== '/decks' || url.username || url.password
       || !/^\d+$/.test(url.port) || Number(url.port) < 1 || Number(url.port) > 65535) return;
   url.searchParams.delete('deck');
   if (deckId && /^[A-Za-z0-9_]{1,32}$/.test(deckId)) url.searchParams.set('deck', deckId);
@@ -1025,11 +1062,29 @@ function start() {
   void subscribe();
   void loadDecks();
 }
-window.addEventListener('pagehide', () => {
+function onSuspend() {
   hiddenPage = true; ++deckSeq; ++listSeq; ++modalSeq;
   clearTimeout(timer); clearTimeout(reconnect); eventController?.abort(); clearImages();
   if (modal.open) modal.close();
+  if ($('lightbox').open) $('lightbox').close();
   void displayArt(null);
+}
+const singleton = window.MTGViewerSingleton?.createController({
+  kind: 'decks', scope: project || 'default', onSuspend, onResume: start,
+  onCommand(cmd) { if (cmd?.action === 'focus_deck' && cmd.deckId) void switchToDeck(cmd.deckId); },
+  onDormantChange(dormant) {
+    const notice = $('singleton-dormant');
+    if (notice) notice.hidden = !dormant;
+    for (const selector of ['header.toolbar', 'main']) {
+      const section = document.querySelector(selector);
+      if (section) section.hidden = dormant;
+    }
+  },
 });
-window.addEventListener('pageshow', () => { if (hiddenPage) start(); });
+const reclaim = $('singleton-reclaim');
+if (reclaim) reclaim.onclick = () => singleton?.reclaim();
+if (!singleton) {
+  window.addEventListener('pagehide', onSuspend);
+  window.addEventListener('pageshow', () => { if (hiddenPage) start(); });
+}
 start();

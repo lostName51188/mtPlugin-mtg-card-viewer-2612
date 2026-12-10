@@ -121,13 +121,13 @@ function element(tag) {
 }
 
 const reply = data => ({ok:true,json:async()=>structuredClone(data)});
-async function startPanel(detail, { imageResponse, urlClass = URL, deckList = () => [deck], deckDetail = () => detail, host, search = '?deck=01&project=p', metaValue = 'p' } = {}) {
+async function startPanel(detail, { imageResponse, urlClass = URL, deckList = () => [deck], deckDetail = () => detail, host, singleton, search = '?deck=01&project=p', metaValue = 'p' } = {}) {
   const nodes = new Map(), observed = new Set(), timers = [], calls = [], signals = [], pending = [];
   const get = id => {
     if (!nodes.has(id)) nodes.set(id,element('div'));
     return nodes.get(id);
   };
-  let seen;
+  let seen, eventSignal;
   const filters = [...html.matchAll(/<button data-filter="([^"]+)">([^<]+)<\/button>/g)]
     .map(([,filter,textContent]) => ({...element('button'),dataset:{filter},textContent}));
   const modes = ['en','zh'].map(mode => ({...element('button'),dataset:{mode}}));
@@ -144,7 +144,7 @@ async function startPanel(detail, { imageResponse, urlClass = URL, deckList = ()
     setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},clearTimeout(){},
     fetch:async (path,opts)=>{
       const u = new URL(path,'http://localhost'); calls.push(u);
-      if (u.pathname === '/api/events') return new Promise(()=>{});
+      if (u.pathname === '/api/events') { eventSignal = opts.signal; return new Promise(()=>{}); }
       if (u.pathname === '/api/decks') return reply({decks:deckList(),vault_initialized:true});
       if (u.pathname === '/api/deck') return reply(deckDetail(u.searchParams.get('id')));
       if (u.pathname === '/api/rulings') return reply({translated:true,rulings:[
@@ -158,9 +158,13 @@ async function startPanel(detail, { imageResponse, urlClass = URL, deckList = ()
       assert.fail(path);
     }};
   get('group').value = 'category';
+  if (singleton) {
+    runInNewContext(asset('viewer_singleton.js'), context);
+    window.MTGViewerSingleton.createController = singleton;
+  }
   runInNewContext(script,context);
   await wait();
-  return {context,get,observed,timers,calls,signals,pending,seen,modes,filters};
+  return {context,get,observed,timers,calls,signals,pending,seen,modes,filters,eventSignal};
 }
 
 test('未持有按张数统计、筛选和分组，两种卡表视图均显示槽位备注', async () => {
@@ -528,4 +532,57 @@ test('资产弹窗导航保留修饰键，区分当前、已加载、刷新后�
     assert.equal(context.buildDeckHref('2'), '/decks?deck=2&project=p');
   }
   assert.match(asset('decks.css'), /\.asset a\.deck-link\s*\{[^}]*color:var\(--dv-accent\)/);
+});
+
+test('弹窗直达单卡页，保留修饰键、拦截回退和外链；休眠关闭弹窗并停止图片与 SSE', async () => {
+  const opened = [];
+  let callbacks, allowed = false;
+  const singleton = options => {
+    callbacks = options;
+    return { isTopLevel: () => true, windowTarget: k => 'test:' + k,
+      openPeer(...args) { opened.push(structuredClone(args)); return allowed; } };
+  };
+  const cards = [slot('A & B', '神器', 3, { image_url_en: '/api/image?id=A' })];
+  const detail = { deck, cards, stats: deckStats(cards), tactics: [] };
+  const { context, get, observed, seen, signals, eventSignal } = await startPanel(detail, { singleton });
+  assert.equal(callbacks.kind, 'decks');
+  assert.equal(callbacks.scope, 'p');
+  seen([...observed].map(target => ({ target, isIntersecting: true })));
+  assert.equal(signals.length, 1);
+  void context.openCard('A & B');
+  const modal = get('card-modal'), link = get('open-single');
+  assert.equal(link.href, '/?card=A+%26+B&project=p');
+  assert.equal(link.target, 'test:card');
+  const event = { button: 0, preventDefault() { this.defaultPrevented = true; } };
+  link.onclick({ ...event, ctrlKey: true });
+  assert.equal(opened.length, 0);
+  link.onclick(event);
+  assert.ok(modal.open && !event.defaultPrevented);
+  allowed = true;
+  link.onclick(event);
+  assert.deepEqual(opened.at(-1), ['card', link.href, { action: 'focus_card', card: 'A & B' }]);
+  assert.ok(event.defaultPrevented && !modal.open && link.hidden);
+  void context.openCard('A & B');
+  get('lightbox').showModal();
+  assert.ok(!eventSignal.aborted);
+  const before = signals.length;
+  callbacks.onSuspend(); callbacks.onDormantChange(true);
+  seen([...observed].map(target => ({ target, isIntersecting: true })));
+  await wait();
+  assert.equal(signals.length, before);
+  assert.ok(eventSignal.aborted && signals.every(s => s.aborted));
+  assert.ok(!modal.open && !get('lightbox').open && !get('singleton-dormant').hidden);
+  assert.ok(get('header.toolbar').hidden && get('main').hidden);
+
+  const ext = await startPanel(detail, { singleton, metaValue: 'http://127.0.0.1:49001/decks?project=other' });
+  void ext.context.openCard('A & B');
+  const native = ext.get('open-single');
+  assert.equal(native.href, 'http://127.0.0.1:49001/?project=other&card=A+%26+B');
+  assert.equal(native.target, '_blank');
+  assert.equal(native.rel, 'noopener noreferrer');
+  assert.equal(native.onclick, null);
+  for (const invalid of ['', 'a\tb', 'x'.repeat(201)]) {
+    ext.context.syncSingleLink(invalid);
+    assert.ok(native.hidden);
+  }
 });

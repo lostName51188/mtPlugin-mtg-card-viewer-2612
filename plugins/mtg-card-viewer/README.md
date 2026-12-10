@@ -12,7 +12,9 @@
 
 本地连接器需要 Node.js 20+，项目牌册引擎需要 Python 3.10+。连接器无需密钥即可启动。完整安装、订阅与可选翻译配置请参见项目仓库文档：<https://github.com/magetechstudio-GH/mtPlugin-mtg-card-viewer-2612/blob/main/docs/INSTALL.md>。
 
-v1.4.0 的「我的套牌」默认收起。点击套牌名或在途订单的目标编号可打开该套牌。简中规则和部分卡图由大学院废墟提供，社区自制卡图属于非官方粉丝内容，遵循 Wizards of the Coast Fan Content Policy。[mtgch.com](https://mtgch.com/) · [Fan Content Policy](https://company.wizards.com/en/legal/fancontentpolicy)
+v1.4.1 中，同一浏览器来源、同一项目下，单卡页与套牌页可以并存，每类最多一个活跃页面。新开的同类页面接管后，旧页停止轮询和事件订阅。若旧页仍显示，可点「在此接管为唯一页面」恢复。套牌弹窗的「在单卡页打开 ↗」可直接查看该牌。
+
+「我的套牌」默认收起。点击套牌名或在途订单的目标编号可打开该套牌。简中规则和部分卡图由大学院废墟提供，社区自制卡图属于非官方粉丝内容，遵循 Wizards of the Coast Fan Content Policy。[mtgch.com](https://mtgch.com/) · [Fan Content Policy](https://company.wizards.com/en/legal/fancontentpolicy)
 
 ## 许可证与第三方权利声明
 

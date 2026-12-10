@@ -89,3 +89,9 @@ summary { font-weight:650 }
 
 .printing-detail { display: block; margin-top: .2em; font-size: .9em; }
 .asset a.deck-link { display:inline; background:none; border:0; border-radius:0; padding:0; font:inherit; font-weight:600; color:var(--cv-accent); text-decoration:underline; text-underline-offset:.16em }
+
+.singleton-dormant {
+  max-width:32rem; margin:12vh auto; padding:1.25rem; text-align:center;
+  background:var(--cv-panel); border:1px solid var(--cv-line); border-radius:12px; color:var(--cv-ink);
+}
+.singleton-dormant button { color:var(--cv-accent) }

@@ -11,7 +11,7 @@ const hints = { owned:'已持有', proxy_or_transit:'代牌/在途', precon_mayb
 const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', unowned:'未持有', untracked:'未追踪' };
 const host = window.__MTG_HOST__ || {};
 const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
-const meta = name => document.querySelector('meta[name="' + name + '"]').content;
+const meta = name => document.querySelector('meta[name="' + name + '"]')?.content || '';
 const project = params('project') || meta('viewer-project');
 async function request(path, query, body, signal) {
   const token = meta('viewer-token');
@@ -154,25 +154,42 @@ function showPrintings(node, rows = [], qty) {
   return node;
 }
 
-function buildDeckHref(deckId) {
+function resolveDeckLink(deckId) {
   const id = String(deckId ?? '');
-  if (!/^[A-Za-z0-9_]{1,32}$/.test(id)) return '';
+  if (!/^[A-Za-z0-9_]{1,32}$/.test(id)) return { href: '', external: false };
   if (typeof host.deckHref === 'function') {
     try {
       const raw = host.deckHref(id);
       if (typeof raw === 'string' && /^\/(?![/\\])/.test(raw) && !/[\t\r\n]/.test(raw)
-          && new URL(raw, location.href).origin === location.origin) return raw;
+          && new URL(raw, location.href).origin === location.origin) return { href: raw, external: false };
     } catch { /* Use the project route if the host cannot provide a link. */ }
   }
-  return '/decks?' + new URLSearchParams({ deck: id, ...(project && { project }) });
+  const loopback = window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
+  if (loopback) return { href: loopback.decksUrl(id), external: true };
+  return { href: '/decks?' + new URLSearchParams({ deck: id, ...(project && { project }) }), external: false };
+}
+
+function buildDeckHref(deckId) {
+  return resolveDeckLink(deckId).href;
 }
 
 function deckLink(id, label) {
-  const href = buildDeckHref(id);
+  const { href, external } = resolveDeckLink(id);
   if (!href) return el('span', label);
   const link = el('a', label, 'deck-link');
   link.href = href;
-  link.title = '切换到牌表页面';
+  if (external) {
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.title = '在浏览器套牌页打开';
+  } else {
+    link.target = singleton?.isTopLevel() ? singleton.windowTarget('decks') : '_blank';
+    link.title = '在套牌页打开';
+    link.onclick = e => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      if (singleton?.openPeer('decks', href, { action: 'focus_deck', deckId: id })) e.preventDefault();
+    };
+  }
   return link;
 }
 
@@ -366,9 +383,11 @@ rulingsBox.ontoggle = () => {
   if (rulingsBox.open) return loadRulings();
 };
 
-let artRequest, artObject;
+let artRequest, artObject, artController;
 async function displayArt(src) {
   if (artRequest === src) return;
+  artController?.abort();
+  const controller = artController = new AbortController();
   artRequest = src;
   $('art').removeAttribute('src');
   if (artObject) URL.revokeObjectURL(artObject);
@@ -377,12 +396,12 @@ async function displayArt(src) {
   try {
     const url = new URL(src, location.href);
     if (url.origin !== location.origin || url.pathname !== '/api/image') return;
-    const response = await request(url.pathname, Object.fromEntries(url.searchParams));
+    const response = await request(url.pathname, Object.fromEntries(url.searchParams), null, controller.signal);
     if (!response.ok) throw Error();
     const blob = response.blob ? await response.blob() : new Blob([await response.arrayBuffer()]);
-    if (artRequest === src) $('art').src = artObject = URL.createObjectURL(blob);
+    if (!controller.signal.aborted) $('art').src = artObject = URL.createObjectURL(blob);
   } catch {
-    if (artRequest === src) {
+    if (!controller.signal.aborted) {
       artRequest = null;
       if (artLang === 'printing' && card?.faces[face]?.image_url_en && src !== card.faces[face].image_url_en) {
         artLang = 'en';
@@ -537,6 +556,7 @@ input.onkeydown = e => {
   if (e.key === 'Enter' && input.value.trim()) { e.preventDefault(); choose(options[Math.max(0,active)]?.en_name || input.value.trim()); }
 };
 document.addEventListener('keydown', e => {
+  if (singleton?.isDormant()) return;
   if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.target.closest('input,select,textarea') || $('lightbox').open) return;
   if (e.key === '/') { e.preventDefault(); input.focus(); }
   if (e.key.toLowerCase() === 'f' && !$('detail').inert && !$('detail').hidden && !$('flip').hidden) $('flip').click();
@@ -571,18 +591,45 @@ $('extract').onclick = async () => {
     await poll(true);
   } catch (error) { $('paste-result').textContent = error.message; }
 };
-window.addEventListener('pagehide', () => {
+function onSuspend() {
   suspended = true;
   pollSeq++;
+  detailSeq++;
   clearTimeout(timer);
+  clearTimeout(debounce);
   clearTimeout(reconnectTimer);
   streamController?.abort();
   streamController = null;
+  if ($('lightbox').open) $('lightbox').close();
+  void displayArt(null);
+}
+function onResume() {
+  suspended = false;
+  if (selected && $('detail').inert) void selectCard(selected, pinned);
+  else if (card || vault) renderDetail();
+  void poll();
+}
+const singleton = window.MTGViewerSingleton?.createController({
+  kind: 'card', scope: project || 'default', onSuspend, onResume: onResume,
+  onCommand(cmd) { if (cmd?.action === 'focus_card' && cmd.card) void selectCard(cmd.card, true); },
+  onDormantChange(dormant) {
+    const notice = $('singleton-dormant');
+    if (notice) notice.hidden = !dormant;
+    for (const selector of ['header', 'main']) {
+      const section = document.querySelector(selector);
+      if (section) section.hidden = dormant;
+    }
+  },
 });
-window.addEventListener('pageshow', () => {
-  if (suspended) { suspended = false; void poll(); }
+const reclaim = $('singleton-reclaim');
+if (reclaim) reclaim.onclick = () => singleton?.reclaim();
+if (!singleton) {
+  window.addEventListener('pagehide', onSuspend);
+  window.addEventListener('pageshow', () => { if (suspended) onResume(); });
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !suspended && !singleton?.isDormant()) void poll();
 });
-document.addEventListener('visibilitychange', poll);
 const themeQuery = window.matchMedia('(prefers-color-scheme: dark)');
 let manualTheme;
 try { manualTheme = localStorage.getItem('viewer-theme'); } catch {}

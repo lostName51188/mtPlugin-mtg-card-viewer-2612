@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-10
+
+- Keep one active card viewer and one active deck viewer per project and origin. A new tab takes over its page type and suspends the previous viewer.
+- Open decks from card assets and open a card directly from the deck preview. Reuse the corresponding browser tab when available.
+
 ## [1.4.0] - 2026-12-10
 
 - Link deck assets and bound orders to their deck, preserve the current project and collapse owner decks by default.

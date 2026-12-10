@@ -9,9 +9,14 @@
   <meta name="viewer-browser-url" content="">
   <title>套牌卡表 · MTG</title>
   <link rel="stylesheet" href="/decks.css">
+  <script src="/viewer_singleton.js" defer></script>
   <script src="/decks.js" defer></script>
 </head>
 <body>
+  <section id="singleton-dormant" class="singleton-dormant" role="alert" hidden>
+    <p id="singleton-dormant-text">套牌卡表页面已在新标签页打开，本页已停用。</p>
+    <button id="singleton-reclaim" type="button">在此接管为唯一页面</button>
+  </section>
 <header class="toolbar"><div class="toolbar-inner">
   <label class="deck-picker">套牌 <select id="deck-select"></select></label>
   <div class="segments" aria-label="视图"><button id="visual">卡图</button><button id="text">文本</button></div>
@@ -47,7 +52,9 @@
 </main>
 <dialog id="card-modal" aria-labelledby="title">
   <nav class="modal-nav"><button id="previous" aria-label="上一张">←</button><span id="position"></span><button id="next" aria-label="下一张">→</button>
-    <button id="refresh">刷新单卡</button><button id="dismiss" aria-label="关闭单卡">关闭 ×</button></nav>
+    <button id="refresh">刷新单卡</button>
+    <a id="open-single" class="modal-link" hidden>在单卡页打开 ↗</a>
+    <button id="dismiss" aria-label="关闭单卡">关闭 ×</button></nav>
   <p id="status" role="status"></p>
   <article id="detail" hidden>
     <aside class="art-pane"><button id="zoom" aria-label="放大卡图"><img id="art" alt=""></button>
