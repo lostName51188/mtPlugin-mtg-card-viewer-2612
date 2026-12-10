@@ -132,3 +132,5 @@ dialog::backdrop { background:#071613bb }
 
 .printing-detail { display: block; margin-top: .2em; font-size: .9em; }
 .printing-badge { display: inline-block; margin-inline-start: .4em; padding: 0 .35em; border: 1px solid currentColor; border-radius: .3em; }
+#assets details { margin-top: 9px }
+.asset a.deck-link { display:inline; font:inherit; font-weight:600; color:var(--dv-accent); text-decoration:underline; text-underline-offset:.16em }

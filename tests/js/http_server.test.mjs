@@ -122,7 +122,7 @@ test('版本图使用既有本地鉴权、编号解码与实际回退语言头',
   const args = [];
   const scryfall = {async getPrintingImage(...params) {
     args.push(params);
-    return { bytes:Buffer.from([3,4]), resolvedLang:'en', fallback:params[2] === 'zhs' };
+    return { bytes:Buffer.from([255,216,255]), resolvedLang:'en', fallback:params[2] === 'zhs' };
   }};
   const http = await startHttp({projectId:'aaaa',api:createApi({scryfall})});
   t.after(() => http.server.close());
@@ -135,7 +135,7 @@ test('版本图使用既有本地鉴权、编号解码与实际回退语言头',
     assert.equal(res.status,200);
     assert.equal(res.headers.get('content-type'),'image/jpeg');
     assert.equal(res.headers.get('X-Printing-Lang-Fallback'),lang ? 'en' : null);
-    assert.deepEqual([...new Uint8Array(await res.arrayBuffer())],[3,4]);
+    assert.deepEqual([...new Uint8Array(await res.arrayBuffer())],[255,216,255]);
     const [set,cn,language,face,options] = args.at(-1);
     assert.deepEqual([set,cn,language,face,options.expectedName],['cmm','123★',lang,1,'Front']);
     assert.ok(options.signal instanceof AbortSignal);

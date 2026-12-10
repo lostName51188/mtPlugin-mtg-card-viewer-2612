@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { withTacticsFile, buildTacticsGuide, safeUrl } from './tactics_guide.mjs';
-import { printingFields } from './scryfall_client.mjs';
+import { detectImageMime, printingFields } from './scryfall_client.mjs';
 import { validId } from './cache_store.mjs';
 import { CardMatcher } from './card_matcher.mjs';
 import { isInitialized, validDeckId } from './vault_client.mjs';
@@ -225,7 +225,7 @@ export function createApi({ store, vault, scryfall, session, translator, project
 
   get('/api/image', async ({ id, set, cn, face = '0', lang, name }, signal) => {
     if (!['0','1'].includes(face)) return fail(404, '未知卡图');
-    const headers = { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400' };
+    const headers = { 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' };
     let bytes;
     if (id !== undefined) {
       lang ??= 'en';
@@ -236,7 +236,9 @@ export function createApi({ store, vault, scryfall, session, translator, project
       bytes = result?.bytes;
       if (result?.fallback) headers['X-Printing-Lang-Fallback'] = result.resolvedLang;
     }
-    return bytes ? new Response(bytes, { headers }) : fail(404, '未知卡图');
+    const mime = detectImageMime(bytes);
+    if (!mime) return fail(404, '未知卡图');
+    return new Response(bytes, { headers: { ...headers, 'Content-Type': mime } });
   });
   get('/api/health', () => ({ ok: true, ...vaultStatus(), catalog_count: scryfall.catalog.names.length,
     vault_dict_count: vault.dictionary.length, translator_configured: translator.configured,

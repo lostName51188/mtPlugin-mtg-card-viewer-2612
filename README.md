@@ -2,10 +2,12 @@
 
 面向 **WorkBuddy**（Agent Plugins 1.0.0）的万智牌（Magic: The Gathering）查牌、官方裁定译文与项目内指挥官牌册管理插件。
 
+v1.4.0 的「我的套牌」默认收起。点击套牌名或在途订单的目标编号可打开该套牌。简中规则和部分卡图由大学院废墟提供，社区自制卡图属于非官方粉丝内容，遵循 Wizards of the Coast Fan Content Policy。[mtgch.com](https://mtgch.com/) · [Fan Content Policy](https://company.wizards.com/en/legal/fancontentpolicy)
+
 ## 核心能力
 
 - **单标签页实时查牌面板**：对话中提及的所有单卡牌名默认自动附带查牌链接，点击复用同一个右侧预览面板；后续讨论切换主卡时面板通过 SSE 原地切牌，「本对话提及」默认收起按需展开。
-- **卡面规则与官方裁定**：逐面优先展示官方简体中文印刷文字，缺中文的牌面直接展示英文 Oracle；官方 Scryfall 裁定支持按需配置 Gemini / OpenAI 兼容服务进行 AI 简体中文翻译（带缓存与原译切换，无密钥也可正常使用）。
+- **卡面规则与官方裁定**：依次查询 Scryfall 简中印刷、mtgch.com 中文规则与 Scryfall 繁中印刷，缺中文的牌面展示英文 Oracle；官方 Scryfall 裁定支持按需配置 Gemini / OpenAI 兼容服务进行 AI 简体中文翻译（带缓存与原译切换，无密钥也可正常使用）。
 - **项目内本地牌册引擎（SQLite + 标准 Markdown）**：在用户确认的项目目录内维护本人卡本、本人套牌、牌友套牌（不计入个人资产）、闲置代牌、在途订单与预组可能清单，自动生成 `vault/我的牌册.md`、`vault/套牌总览.md` 与 `vault/套牌/*.md`。
 - **强工作区确认与安全边界**：首次使用必须向用户展示并确认完整工作区路径；拒绝初始化在系统根目录、用户主目录本身或 WorkBuddy 配置目录内。
 

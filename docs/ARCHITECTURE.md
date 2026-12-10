@@ -7,7 +7,7 @@
 1. **MCP 服务与本地面板（`server/` + `core/`，Node.js 20+）**：
    - `server/mcp_server.mjs` 通过 stdio 向 WorkBuddy 暴露 8 个只读/聚焦工具（`mtg_vault_status`、`mtg_lookup_card`、`mtg_get_rulings`、`mtg_open_viewer`、`mtg_vault_search`、`mtg_record_mentions`、`mtg_list_decks`、`mtg_open_deck_viewer`），启动时从 `.codebuddy-plugin/plugin.json` 动态读取版本号。
    - `server/http_server.mjs` 仅在 `127.0.0.1` 监听本地端口，提供查牌面板静态资源、REST API 及 `GET /api/events` SSE 推送，使对话中的所有查牌链接复用同一个右侧预览标签页并在切牌时原地聚焦。
-   - `core/scryfall_client.mjs` 与 `core/cache_store.mjs` 负责 Scryfall 卡面/官方裁定拉取与本地持久化缓存；`core/translator.mjs` 仅负责可选的官方裁定 AI 简体中文翻译（卡面文字直接显示官方印刷中文或英文 Oracle）。
+   - `core/scryfall_client.mjs` 与 `core/cache_store.mjs` 负责 Scryfall 卡面/官方裁定拉取与本地持久化缓存；`core/translator.mjs` 仅负责可选的官方裁定 AI 简体中文翻译（卡面中文依序查询 Scryfall 简中、mtgch.com 与 Scryfall 繁中）。
 2. **WorkBuddy 技能层（`skills/`）**：
    - `skills/mtg-card-viewer/SKILL.md`：规范工作区确认、默认正文牌名加链、单标签页原地聚焦与查牌体验。
    - `skills/mtg-project-vault/SKILL.md`：规范本地建册、本人/牌友套牌录入、卡本重叠确认、换牌与库存查询（改名避开外部同名牌册技能冲突）。
@@ -35,6 +35,9 @@
 | Schema v4 规划导入修订 | 纯规划导入保留现役牌名、版本分配与投影。备注逐行校验，词典区分本人规划与牌友持有。 |
 | Schema v4 导入别名修订 | 来源可引用快照中的唯一中文名。双面牌按大小写无关的英文名匹配，主将回执使用补齐后的标识色。 |
 | Schema v4 英文名优先级修订 | 精确英文名优先于共享正面名和快照译名。 |
+| v1.4.0 | 两个面板均可从资产行打开对应套牌。中文查询独立限流，临时故障十分钟后重试。图片按实际格式校验，元数据升级会清除旧图。 |
+| v1.4.0 中文缓存修订 | 单卡与指定印刷从 mtgch 的图片尺寸对象选图。响应结构错误时保留十分钟退避；停用 mtgch 时，Scryfall 仍按期重试。读到签名无效的缓存图时，从原图源补取并覆盖。 |
+| v1.4.0 中文图与并发刷新修订 | 中文图可来自字符串、数组或尺寸对象，按优先级取首个可信图源。指定印刷按布局共用图片或保留缺图的牌面。mtgch 结果项或副面结构无效时退避十分钟。同牌并发查询按发起顺序保护已写入的结果，临时故障保留有效期内已确认的 v2 缓存。 |
 | 宿主接入 | 嵌入面板可使用宿主查询服务，并将当前套牌交给浏览器打开。 |
 | Rev 2 修订 | MCP 将一位数字补齐到两位，将字母转为小写，再按规范 ID 去重、生成链接并聚焦套牌。 |
 
@@ -92,4 +95,4 @@
 
 批量入册先逐条核对版本张数。版本合计超过该条申报张数时，整批以 `PRINTING_OVERFLOW` 拒绝。校验通过后，卡本按 `max` 或 `keep-verified` 合并时，版本分配受库存实际增量限制。总数未增加时，已登记的同系列、编号、语言和工艺保留原数量，新版本仅可使用尚未分配的张数。
 
-版本图与普通卡图共用本地鉴权的 `GET /api/image`。版本查询以 `set`、`cn`、`lang`、`face` 与英文牌名定位，先查指定语言，再于 404 时查同一印刷的默认语言。发生回退时，响应头 `X-Printing-Lang-Fallback` 给出实际语言。版本元数据按系列、编号及请求语言独立缓存 30 天。Scryfall 返回 404 且找不到版本时缓存 24 小时。牌名不符只影响本次取图。版本图与普通图共用 500 MB 图片缓存。
+版本图与普通卡图共用本地鉴权的 `GET /api/image`。版本查询以 `set`、`cn`、`lang`、`face` 与英文牌名定位，先查指定语言。简中返回 404 时按系列和编号核对 mtgch.com 中文图，其余情况可回退到同一印刷的默认语言。发生回退时，响应头 `X-Printing-Lang-Fallback` 给出实际语言。版本元数据按系列、编号及请求语言独立缓存 30 天。Scryfall 返回 404 且找不到版本时缓存 24 小时。读取共享版本元数据后，才核对本次请求的英文牌名；不符时返回空。版本图与普通图共用 500 MB 图片缓存。

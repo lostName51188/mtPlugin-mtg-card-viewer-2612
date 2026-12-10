@@ -154,6 +154,28 @@ function showPrintings(node, rows = [], qty) {
   return node;
 }
 
+function buildDeckHref(deckId) {
+  const id = String(deckId ?? '');
+  if (!/^[A-Za-z0-9_]{1,32}$/.test(id)) return '';
+  if (typeof host.deckHref === 'function') {
+    try {
+      const raw = host.deckHref(id);
+      if (typeof raw === 'string' && /^\/(?![/\\])/.test(raw) && !/[\t\r\n]/.test(raw)
+          && new URL(raw, location.href).origin === location.origin) return raw;
+    } catch { /* Use the project route if the host cannot provide a link. */ }
+  }
+  return '/decks?' + new URLSearchParams({ deck: id, ...(project && { project }) });
+}
+
+function deckLink(id, label) {
+  const href = buildDeckHref(id);
+  if (!href) return el('span', label);
+  const link = el('a', label, 'deck-link');
+  link.href = href;
+  link.title = '切换到牌表页面';
+  return link;
+}
+
 function assets() {
   const box = $('assets');
   box.replaceChildren();
@@ -174,13 +196,16 @@ function assets() {
   }
   const join = values => values.filter(Boolean).join(' · ');
   const deck = r => {
-    const node = el('p', join([r.deck_id, r.deck_title || r.deck_short_name, r.deck_author,
+    const node = el('p', '', 'asset');
+    const label = join([String(r.deck_id ?? ''), r.deck_title || r.deck_short_name]);
+    if (label) node.append(deckLink(r.deck_id, label));
+    node.append(el('span', (label ? ' · ' : '') + join([r.deck_author,
       r.role === 'commander' ? '指挥官' : '主牌', r.qty + ' 张',
-      r.physical_status === 'unowned' ? '' : r.collector_number, r.note]), 'asset');
+      r.physical_status === 'unowned' ? '' : r.collector_number, r.note])));
     node.append(badge(states[r.physical_status] || r.physical_status, r.physical_status));
     return node;
   };
-  group('我的套牌', vault.own_deck_cards, r => r.physical_status === 'unowned' ? deck(r) : showPrintings(deck(r), r.printings, r.qty));
+  group('我的套牌', vault.own_deck_cards, r => r.physical_status === 'unowned' ? deck(r) : showPrintings(deck(r), r.printings, r.qty), true);
   group('卡本现货', vault.binder_items, r => {
     const node = el('p', join([r.qty + (r.qty_at_least ? '+' : '') + ' 张', r.bucket, r.collector_number, r.source, r.notes]), 'asset');
     node.append(badge(r.qty_verified ? '已核' : '待核', r.qty_verified ? 'owned' : 'unverified'));
@@ -188,7 +213,12 @@ function assets() {
   });
   group('朋友套牌（仅参考，不计入持有）', vault.friend_deck_cards, deck, true);
   group('闲置代牌', vault.idle_proxies, r => showPrintings(el('p', join([r.qty + ' 张', r.status_label, r.notes]), 'asset'), r.printings, r.qty));
-  group('在途（ordered）', vault.in_transit_items, r => el('p', join([r.qty + ' 张', r.status_label, r.target_deck_id, r.note]), 'asset'));
+  group('在途（ordered）', vault.in_transit_items, r => {
+    const node = el('p', join([r.qty + ' 张', r.status_label]), 'asset');
+    if (r.target_deck_id != null) node.append(el('span', ' · '), deckLink(r.target_deck_id, String(r.target_deck_id)));
+    if (r.note) node.append(el('span', ' · ' + r.note));
+    return node;
+  });
   const unboundQty = vault.in_transit_items.filter(r => r.target_deck_id == null).reduce((n,r) => n + r.qty, 0);
   if (unboundQty || vault.unbound_transit_printings?.length) {
     box.append(showPrintings(el('p', '未绑定套牌的在途版本', 'asset'), vault.unbound_transit_printings, unboundQty));
@@ -235,7 +265,10 @@ function rules() {
   const chineseAvailable = card.faces.some(hasChineseText);
   const displayMode = chineseAvailable ? mode : 'en';
   const chinese = displayMode === 'zh';
-  const printedLabel = '中文印刷文字' + (card.zh_print_set_name ? '（' + card.zh_print_set_name + '）' : '');
+  const sourceNote = card.zh_source === 'mtgch'
+    ? ['mtgch.com', card.zh_print_set_name].filter(Boolean).join(' · ')
+    : card.zh_print_set_name;
+  const printedLabel = (card.zh_source === 'mtgch' ? '中文规则' : '中文印刷文字') + (sourceNote ? '（' + sourceNote + '）' : '');
   const mixed = chinese && !card.separate_images && !card.faces.every(hasChineseText);
   for (const i of indices) {
     const f = card.faces[i];

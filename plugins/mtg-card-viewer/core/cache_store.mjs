@@ -117,8 +117,9 @@ export class CacheStore {
   }
 
   writeCard(record) {
-    atomicWrite(join(this.dir, 'cards', digest(record.card.en_name) + '.json'), JSON.stringify(record));
-    const previous = this.imageUrlById.get(record.card.id);
+    if (!validId(record.card.id)) throw new Error('无效的牌张 ID');
+    const cardPath = join(this.dir, 'cards', digest(record.card.en_name) + '.json');
+    const previous = this.imageUrlById.get(record.card.id) ?? readJson(cardPath)?.images;
     if (previous) {
       for (const lang of ['en', 'zh']) {
         for (const [face, source] of (previous[lang] || []).entries()) {
@@ -128,6 +129,7 @@ export class CacheStore {
         }
       }
     }
+    atomicWrite(cardPath, JSON.stringify(record));
     this.register(record);
   }
 
@@ -149,7 +151,8 @@ export class CacheStore {
   writePrinting(key, record) {
     const previous = this.readPrinting(key);
     for (const face of [0, 1]) {
-      if (previous?.images?.[face] !== record.images?.[face]) {
+      if (previous?.images?.[face] !== record.images?.[face] || previous?.resolved_lang !== record.resolved_lang
+          || (previous?.zhPrintingVersion || 1) !== (record.zhPrintingVersion || 1)) {
         rmSync(join(this.dir, 'images', 'print_' + key + '_' + face + '.jpg'), { force: true });
       }
     }

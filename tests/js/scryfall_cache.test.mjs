@@ -4,28 +4,33 @@ import { mkdtempSync, rmSync, utimesSync, readFileSync, readdirSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CacheStore, DAY, printingKey } from '../../plugins/mtg-card-viewer/core/cache_store.mjs';
-import { ScryfallClient } from '../../plugins/mtg-card-viewer/core/scryfall_client.mjs';
+import { USER_AGENT } from '../../plugins/mtg-card-viewer/core/version.mjs';
+import { MAX_IMAGE_BYTES, detectImageMime, ScryfallClient } from '../../plugins/mtg-card-viewer/core/scryfall_client.mjs';
 import { createApi } from '../../plugins/mtg-card-viewer/core/api_handlers.mjs';
 
+const jpeg = Buffer.from([255, 216, 255]);
+const webp = Buffer.from('RIFF0000WEBP');
+const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const id = '00000000-1234-5678-abcd-000000000001';
 const uris = label => ({normal:'https://cards.scryfall.io/normal/' + label + '.jpg'});
 const base = {id,oracle_id:'abcdef12-1234-5678-abcd-001122334455',name:'Sol Ring',layout:'normal',
   color_identity:[],image_uris:uris('sol'),oracle_text:'Add {C}{C}.',legalities:{commander:'legal'}};
 const translated = {printed_name:'阳光戒',printed_text:'加{C}{C}。',printed_type_line:'神器',image_uris:uris('zh'),set:'tst',set_name:'Test Set'};
-function setup(t, respond, limit) {
+function setup(t, respond, limit, options = {}) {
   const dir = mkdtempSync(join(tmpdir(),'mtg-scry-'));
   t.after(() => rmSync(dir,{recursive:true,force:true}));
   const store = new CacheStore(dir,limit), calls = [];
   const fetchImpl = async (input, options) => {
     const url = new URL(input);
     calls.push({url, options, time:performance.now()});
-    assert.equal(options.headers['User-Agent'],'mtPlugin-mtg-card-viewer/1.3.0'); assert.equal(options.headers.Accept,'application/json');
+    assert.equal(options.headers['User-Agent'],USER_AGENT);
+    if (url.hostname !== 'images.mtgch.com') assert.equal(options.headers.Accept,'application/json');
     assert.ok(options.signal instanceof AbortSignal);
-    const result = respond(url,options);
+    const result = await respond(url,options);
     if (result instanceof Response) return result;
     return result ? Response.json(result) : new Response(null,{status:404});
   };
-  return {dir,store,calls,client:new ScryfallClient(store,{fetchImpl})};
+  return {dir,store,calls,client:new ScryfallClient(store,{fetchImpl,mtgchMinIntervalMs:0,...options})};
 }
 
 test('named 精确失败后 fuzzy；按最近发行查简中，中文别名与图片持久化', async t => {
@@ -70,6 +75,7 @@ test('collection 75 个一批，DFC 正面名二轮，中文点选才查询；�
       return lang === 'zhs' ? null : {data:[{...translated,printed_name:undefined,card_faces:[
         {printed_name:'正面',image_uris:uris('正')},{printed_name:'背面',image_uris:uris('背')}]}]};
     }
+    if (url.hostname === 'mtgch.com') return null;
     assert.fail(url.href);
   });
   await client.prefetchCollection([en.name,...Array.from({length:75},(_,i)=>'Name '+i)]);
@@ -200,7 +206,7 @@ function routes(deps) {
 }
 test('图片路由先校验本地元数据白名单，已知 ID 返回二进制和私有缓存头', async t => {
   const {client,store,calls} = setup(t,url => url.pathname==='/cards/named'?base:
-    url.hostname==='cards.scryfall.io'?new Response(new Uint8Array([1,2,3])):null);
+    url.hostname==='cards.scryfall.io'?new Response(jpeg):null);
   const call = routes({store,scryfall:client});
   for (const q of [{id},{id:'invalid'},{id,face:'-1'},{id,lang:'jp'}]) assert.equal((await call('image',q)).status,404);
   assert.equal(calls.length,0);
@@ -208,7 +214,7 @@ test('图片路由先校验本地元数据白名单，已知 ID 返回二进制�
   assert.equal((await call('image',{id,face:'1'})).status,404);
   const r = await call('image',{id});
   assert.equal(r.status,200); assert.equal(r.headers.get('content-type'),'image/jpeg');
-  assert.equal(r.headers.get('Cache-Control'),'private, max-age=86400'); assert.deepEqual([...new Uint8Array(await r.arrayBuffer())],[1,2,3]);
+  assert.equal(r.headers.get('Cache-Control'),'private, max-age=86400'); assert.deepEqual([...new Uint8Array(await r.arrayBuffer())],[...jpeg]);
 });
 test('列表立即返回、同一 etag 返回未变化；搜索去重并优先本地，单卡采用牌册颜色', async t => {
   const {client,store} = setup(t,assert.fail);
@@ -286,14 +292,15 @@ test('版本图合并不同面的元数据读取，保留 Unicode 编号并缓�
     if (u.pathname.endsWith('/zhs')) return null;
     if (u.origin === 'https://api.scryfall.com') return {...base,name:'Front // Back',lang:'en',
       card_faces:['Front','Back'].map(name => ({image_uris:uris(name)}))};
-    return new Response(u.pathname);
+    if (u.hostname === 'mtgch.com') return null;
+    return new Response(Buffer.concat([jpeg, Buffer.from(u.pathname)]));
   });
   const load = (c,face) => c.getPrintingImage(' CMM ',' 123★ ',' ZHS ',face,{expectedName:'front'});
   const [a,b] = await Promise.all([load(client,0),load(client,1)]);
   assert.deepEqual(calls.filter(c=>c.url.hostname==='api.scryfall.com').map(c=>c.url.pathname),
     ['/cards/cmm/123%E2%98%85/zhs','/cards/cmm/123%E2%98%85']);
-  assert.deepEqual(a,{bytes:Buffer.from('/normal/Front.jpg'),resolvedLang:'en',fallback:true});
-  assert.equal(b.bytes.toString(),'/normal/Back.jpg');
+  assert.deepEqual(a,{bytes:Buffer.concat([jpeg, Buffer.from('/normal/Front.jpg')]),resolvedLang:'en',fallback:true});
+  assert.equal(b.bytes.subarray(3).toString(),'/normal/Back.jpg');
   assert.equal(store.imageUrlById.size,0);
   const key = printingKey('cmm','123★','zhs');
   const saved = JSON.parse(readFileSync(join(dir,'printings',key+'.json'),'utf8'));
@@ -308,14 +315,14 @@ test('版本图合并不同面的元数据读取，保留 Unicode 编号并缓�
 
 test('版本校验、命中、牌名不符与 404 负缓存（24 小时）', async t => {
   const {store,client,dir,calls} = setup(t,u => u.pathname.endsWith('/000') ? null :
-    u.hostname === 'cards.scryfall.io' ? new Response('JPEG') : {...base,lang:'ja'});
-  for (const args of [['x','1',''],['ab','1/2',''],['ab','a\\b',''],['ab','a b',''],
+    u.hostname === 'cards.scryfall.io' ? new Response(jpeg) : {...base,lang:'ja'});
+  for (const args of [['x','1',''],['ab','.',''],['ab','..',''],['ab','1/2',''],['ab','a\\b',''],['ab','a b',''],
     ['ab','a|b',''],['ab','a\x7fb',''],['ab','x'.repeat(33),''],['ab','1','abcd'],['ab','1','',2]]) {
     assert.equal(await client.getPrintingImage(...args),null);
   }
   assert.equal(calls.length,0);
   const load = name => client.getPrintingImage('ab','A1','ja',0,{expectedName:name});
-  const expected = {bytes:Buffer.from('JPEG'),resolvedLang:'ja',fallback:false};
+  const expected = {bytes:jpeg,resolvedLang:'ja',fallback:false};
   assert.deepEqual(await load('Sol Ring'),expected);
   assert.equal(await load('Other'),null);
   assert.deepEqual(await load('Sol Ring'),expected);
@@ -342,3 +349,579 @@ test('版本图拒绝其他图源及 userinfo，成功元数据 30 天后刷新'
   assert.equal(calls.length,3);
   assert.ok(calls.every(c => c.url.hostname === 'api.scryfall.com'));
 });
+
+const sourceImage = 'https://images.mtgch.com/zhs/front.webp';
+const mtgchUris = normal => ({ small: normal + '?size=small', normal, large: normal + '?size=large' });
+const mtgchItem = {
+  oracle_id: base.oracle_id, name: base.name, set: 'TST', set_translated_name: '测试系列', collector_number: '7',
+  zhs_oracle: { name: '阳光戒', type_line: '神器', oracle_text: ' CARDNAME\\n异能\r\n' },
+  zhs_card: { name: '阳光指环', type_line: '旧类别', printed_text: '旧文本' }, former_names: ['绰号'],
+  zhs_image: { image_uris: mtgchUris(sourceImage), source: 'community' },
+};
+
+const untrusted = 'https://example.test/card.webp';
+for (const [shape, image_uris] of [
+  ['字符串', sourceImage],
+  ['数组', [untrusted, sourceImage, sourceImage + '?later']],
+  ['尺寸对象数组', [{ normal: untrusted }, { small: sourceImage }]],
+  ['尺寸回退', { normal: untrusted, large: sourceImage, small: sourceImage + '?small' }],
+]) {
+  test('单卡与指定印刷按顺序选择可信中文图：' + shape, async t => {
+    const item = { ...mtgchItem, zhs_image: { image_uris } };
+    const { client, store, calls } = setup(t, url => {
+      if (url.pathname === '/cards/named') return base;
+      if (url.pathname === '/api/v2/result') return { items: [item] };
+      if (url.pathname === '/api/v2/card') return item;
+      if (url.href === sourceImage) return new Response(webp);
+      return null;
+    });
+    await client.getCardDetails(base.name);
+    assert.equal(store.imageSource(id, 0, 'zh'), sourceImage);
+    assert.deepEqual(await client.getCardImage(id, 0, 'zh'), webp);
+    assert.deepEqual(await client.getPrintingImage('tst', '7', 'zhs'), { bytes: webp, resolvedLang: 'zhs', fallback: false });
+    assert.equal(calls.filter(c => c.url.href === sourceImage).length, 2);
+    assert.ok(calls.every(c => c.url.href !== untrusted));
+  });
+}
+
+for (const layout of ['normal', 'modal_dfc', 'transform', 'split', 'adventure', 'room', 'flip']) {
+  test(layout + ' 按 oracle 与英文面名取中文，保留布局及图源', async t => {
+    const separate = ['modal_dfc', 'transform'].includes(layout);
+    const en = { ...base, layout };
+    const item = structuredClone(mtgchItem);
+    if (layout !== 'normal') {
+      en.name = 'Front // Back';
+      en.card_faces = ['Front', 'Back'].map(name => ({ name, image_uris: separate ? uris(name) : null }));
+      Object.assign(item, { name: en.name, face_index: 1, face_name: 'Front', other_faces: [{
+        face_index: 0, face_name: 'Back', zhs_card: { face_name: '背面', printed_text: 'CARDNAME\\n次面' },
+        zhs_image: { image_uris: mtgchUris('https://images.mtgch.com/zhs/back.webp') },
+      }] });
+      item.zhs_oracle.face_name = '正面';
+    }
+    const { client, store, calls } = setup(t, url => {
+      if (url.pathname === '/cards/named') return en;
+      if (url.pathname === '/cards/search') return null;
+      if (url.hostname === 'images.mtgch.com') return new Response(webp);
+      return { items: [item] };
+    });
+    const card = await client.getCardDetails(en.name);
+    assert.deepEqual(calls.map(c => c.url.pathname), ['/cards/named', '/cards/search', '/api/v2/result']);
+    assert.equal(calls[2].url.origin, 'https://mtgch.com');
+    assert.deepEqual(Object.fromEntries(calls[2].url.searchParams), {
+      q: 'oracle_id:' + base.oracle_id, unique: 'oracle_id', prefer: 'chinese,newest', page_size: '1',
+    });
+    assert.equal(card.zh_source, 'mtgch');
+    assert.equal(card.zh_print_set, 'tst');
+    assert.equal(card.zh_print_set_name, '测试系列');
+    assert.equal(card.zh_image_source, 'community');
+    assert.equal(card.faces[0].printed_text, (layout === 'normal' ? '阳光戒' : '正面') + '\n异能');
+    assert.equal(card.faces[0].printed_type_line, '神器');
+    assert.equal(store.aliases['绰号'], undefined);
+    assert.equal(store.aliases['阳光指环'], en.name);
+    assert.equal(store.imageSource(id, 0, 'zh'), sourceImage);
+    if (layout !== 'normal') {
+      assert.equal(card.separate_images, separate);
+      assert.equal(card.faces[1].printed_text, '背面\n次面');
+      assert.equal(store.imageSource(id, 1, 'zh'), separate ? item.other_faces[0].zhs_image.image_uris.normal : sourceImage);
+      assert.equal(store.aliases['背面'], en.name);
+    }
+    for (const [face, detail] of card.faces.entries()) {
+      assert.equal(detail.image_url_zh, '/api/image?id=' + id + '&face=' + face + '&lang=zh');
+      assert.deepEqual(await client.getCardImage(id, face, 'zh'), webp);
+      assert.equal(calls.at(-1).url.href, store.imageSource(id, face, 'zh'));
+    }
+    assert.equal(store.readCard(en.name).zhCheckedVersion, 2);
+  });
+}
+
+test('按 face_index 回退仅限等长，面数不符时只保留匹配名', async t => {
+  const en = { ...base, name: 'Front // Back', card_faces: [{ name: 'Front' }, { name: 'Back' }] };
+  const front = { ...mtgchItem, face_name: 'Front', face_index: 0, zhs_oracle: { face_name: '首面', oracle_text: '中文' } };
+  const back = { ...mtgchItem, face_name: '', face_index: 1, zhs_oracle: { face_name: '次面', oracle_text: '次面中文' } };
+  let item = { ...back, other_faces: [front] };
+  const { client, store } = setup(t, url => url.pathname === '/cards/named' ? en : url.hostname === 'mtgch.com' ? { items: [item] } : null);
+  const read = () => client.getCardDetails(en.name, { refresh: true });
+  assert.deepEqual((await read()).faces.map(f => f.printed_name), ['首面', '次面']);
+  for (const other_faces of [[], [back, { ...back, face_index: 2 }]]) {
+    item = { ...front, other_faces };
+    const card = await read();
+    assert.equal(card.faces[0].printed_name, '首面');
+    assert.equal(card.faces[1].printed_name, '');
+    assert.equal(store.imageSource(id, 1, 'zh'), sourceImage);
+  }
+  const backOnly = 'https://images.mtgch.com/zhs/room-back-only.webp';
+  item = {
+    ...mtgchItem, layout: 'room', face_name: 'First', face_index: 0, zhs_image: null,
+    zhs_oracle: { face_name: '首面', oracle_text: '首面中文' },
+    other_faces: [{ ...mtgchItem, face_name: 'Second', face_index: 1, zhs_image: { image_uris: { normal: backOnly } },
+      zhs_oracle: { face_name: '次面', oracle_text: '次面中文' } }],
+  };
+  const roomCard = await read();
+  assert.equal(roomCard.separate_images, false);
+  assert.ok(roomCard.faces[0].image_url_zh && roomCard.faces[1].image_url_zh);
+  assert.deepEqual([store.imageSource(id, 0, 'zh'), store.imageSource(id, 1, 'zh')], [backOnly, backOnly]);
+});
+
+test('无关 oracle、无中文结果与无效查询 ID 回退繁中', async t => {
+  for (const [oracle, item] of [[base.oracle_id, { ...mtgchItem, oracle_id: id }],
+    [base.oracle_id, { oracle_id: base.oracle_id }], ['invalid', mtgchItem]]) {
+    const { client, calls } = setup(t, url => url.pathname === '/cards/named' ? { ...base, oracle_id: oracle }
+      : url.hostname === 'mtgch.com' ? { items: [item] }
+      : url.searchParams.get('q').endsWith('zht') ? { data: [translated] } : { data: [] });
+    const card = await client.getCardDetails(base.name);
+    assert.equal(card.zh_source, 'scryfall');
+    assert.equal(calls.filter(c => c.url.hostname === 'mtgch.com').length, Number(oracle !== 'invalid'));
+  }
+});
+
+test('旧单卡缓存升级免重拉英文，冷启动写元数据也清除旧图', async t => {
+  const { client, store, dir, calls } = setup(t, url => url.pathname === '/cards/named' ? base : null);
+  await client.getCardDetails(base.name);
+  const record = store.readCard(base.name);
+  assert.equal(record.zhCheckedVersion, 2);
+  store.writeCard({ ...record, zhCheckedVersion: 1, images: { ...record.images, zh: [uris('old').normal] } });
+  const file = id + '_0_zh.jpg';
+  store.writeImage(file, jpeg);
+  const cold = new CacheStore(dir);
+  cold.writeCard({ ...record, zhCheckedVersion: 1 });
+  assert.equal(cold.readImage(file), null);
+  calls.length = 0;
+  client.fetchImpl = async input => {
+    const url = new URL(input);
+    calls.push(url.pathname);
+    return url.hostname === 'mtgch.com' ? Response.json({ items: [mtgchItem] }) : new Response(null, { status: 404 });
+  };
+  assert.equal((await client.getCardDetails(base.name)).zh_source, 'mtgch');
+  assert.deepEqual(calls, ['/cards/search', '/api/v2/result']);
+});
+
+function assertRetry(record, version, start) {
+  assert.equal(record[version], 1);
+  assert.ok(record.zhRetryAt >= start + 600000 && record.zhRetryAt <= Date.now() + 600000);
+}
+
+for (const late of ['503', 'miss']) {
+  test('较早的普通重试在手动刷新成功后返回 ' + late + ' 时保留新缓存', async t => {
+    let started, release;
+    const waiting = new Promise(resolve => { started = resolve; });
+    const delayed = new Promise(resolve => { release = resolve; });
+    let searches = 0;
+    const { client, store } = setup(t, url => {
+      if (url.pathname === '/cards/collection') return { data: [base] };
+      if (url.pathname === '/cards/named') return base;
+      if (url.searchParams.get('q')?.endsWith('lang:zhs')) {
+        if (++searches > 1) return { data: [translated] };
+        started();
+        return delayed;
+      }
+      return null;
+    });
+    await client.prefetchCollection([base.name]);
+    store.writeCard({ ...store.readCard(base.name), zhCheckedVersion: 1, zhRetryAt: Date.now() - 1 });
+    const retry = client.getCardDetails(base.name);
+    await waiting;
+    const fresh = await client.getCardDetails(base.name, { refresh: true });
+    const saved = store.readCard(base.name);
+    assert.equal(fresh.zh_name, translated.printed_name);
+    assert.equal(saved.zhCheckedVersion, 2);
+    assert.equal(saved.zhRetryAt, undefined);
+    release(late === '503' ? new Response(null, { status: 503 }) : null);
+    assert.deepEqual(await retry, fresh);
+    assert.deepEqual(store.readCard(base.name), saved);
+  });
+}
+
+test('手动刷新遇到临时故障时复用已确认的中文缓存', async t => {
+  let offline = false;
+  const { client, store } = setup(t, url => {
+    if (url.pathname === '/cards/named') return base;
+    if (url.pathname === '/api/v2/result') return new Response(null, { status: 503 });
+    return offline ? null : { data: [translated] };
+  });
+  const fresh = await client.getCardDetails(base.name);
+  const saved = store.readCard(base.name);
+  offline = true;
+  assert.deepEqual(await client.getCardDetails(base.name, { refresh: true }), fresh);
+  assert.deepEqual(store.readCard(base.name), saved);
+});
+
+for (const failure of ['network', 'timeout', '503', '429', 'disabled', 'zhs', 'zht', 'zht-hit']) {
+  test(failure + ' 临时故障保存十分钟退避', async t => {
+    const { client, store, calls } = setup(t, url => {
+      if (url.pathname === '/cards/named') return base;
+      if (url.hostname === 'mtgch.com') {
+        if (failure === 'network') throw Error('offline');
+        if (failure === 'timeout') throw new DOMException('timeout', 'TimeoutError');
+        if (failure === 'zht-hit') return new Response(null, { status: 503 });
+        if (['429', '503'].includes(failure)) return new Response(null, { status: Number(failure) });
+        return null;
+      }
+      if (url.searchParams.get('q').endsWith('zht') && failure === 'zht-hit') return { data: [translated] };
+      return url.searchParams.get('q').endsWith('lang:' + failure) ? new Response(null, { status: 503 }) : null;
+    }, undefined, { mtgchDisabled: failure === 'disabled' });
+    const start = Date.now();
+    const card = await client.getCardDetails(base.name);
+    const record = store.readCard(base.name);
+    assertRetry(record, 'zhCheckedVersion', start);
+    assert.equal(record.zhChecked, failure !== 'zhs');
+    if (failure === 'zhs') assert.ok(card.zh_error);
+    if (failure === 'disabled' || failure === 'zhs') assert.ok(calls.every(c => c.url.hostname !== 'mtgch.com'));
+    const count = calls.length;
+    await client.getCardDetails(base.name);
+    assert.equal(calls.length, count);
+    store.writeCard({ ...record, zhRetryAt: start - 1 });
+    client.mtgchDisabled = false;
+    client.mtgchCooldownUntil = 0;
+    client.fetchImpl = async () => Response.json({ data: [translated] });
+    await client.getCardDetails(base.name);
+    assert.equal(store.readCard(base.name).zhCheckedVersion, 2);
+    assert.equal(store.readCard(base.name).zhRetryAt, undefined);
+  });
+}
+
+test('429 秒数、HTTP-date、默认值与上下限，冷却期间不发请求', async t => {
+  for (const [value, seconds] of [['3',3], [new Date(Date.now() + 30000).toUTCString(),30],
+    ['n/a',15], ['0',1], ['1000',60]]) {
+    const { client, calls } = setup(t, () => new Response(null, { status: 429, headers: { 'Retry-After': value } }));
+    const before = Date.now();
+    assert.equal((await client.mtgchRequest('result', {})).outcome, 'unavailable');
+    const ms = client.mtgchCooldownUntil - before;
+    assert.ok(ms >= seconds * 1000 - 1100 && ms <= seconds * 1000 + 100);
+    assert.equal((await client.mtgchRequest('result', {})).outcome, 'unavailable');
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('mtgch 独立队列限制等待时间，超时的排队请求不会再发送', async t => {
+  let release;
+  const { client, calls } = setup(t, () => new Promise(resolve => { release = resolve; }),
+    undefined, { mtgchMaxQueueWaitMs: 25, mtgchMinIntervalMs: 1 });
+  const first = client.mtgchRequest('result', {});
+  const next = await client.mtgchRequest('card', {});
+  assert.equal(next.outcome, 'unavailable');
+  release({ items: [] });
+  await first;
+  await client.mtgchTurn;
+  assert.equal(calls.length, 1);
+});
+
+test('指定印刷冷缓存由英文升级到简中 WebP，校验 set 与编号', async t => {
+  for (const patch of [{}, { set: 'ERR' }, { collector_number: '8' }]) {
+    const { client, store, calls } = setup(t, url => {
+      if (url.pathname.endsWith('/zhs')) return null;
+      if (url.hostname === 'mtgch.com') return { ...mtgchItem, ...patch };
+      if (url.hostname === 'images.mtgch.com') return new Response(webp);
+      if (url.hostname === 'cards.scryfall.io') return new Response(jpeg);
+      return { ...base, lang: 'en' };
+    });
+    const key = printingKey('tst', '7', 'zhs');
+    const file = 'print_' + key + '_0.jpg';
+    store.writePrinting(key, { savedAt: Date.now(), status: 'ok', resolved_lang: 'en', en_name: base.name, images: [uris('sol').normal] });
+    store.writeImage(file, jpeg);
+    const result = await client.getPrintingImage('tst', '7', 'zhs', 0, { expectedName: base.name });
+    const hit = !Object.keys(patch).length;
+    assert.deepEqual(result, { bytes: hit ? webp : jpeg, resolvedLang: hit ? 'zhs' : 'en', fallback: !hit });
+    assert.equal(store.readPrinting(key).zhPrintingVersion, 2);
+    assert.deepEqual(store.readImage(file), result.bytes);
+    if (hit) assert.equal(calls.at(-1).url.href, sourceImage);
+    const url = calls[1].url;
+    assert.equal(url.pathname, '/api/v2/card');
+    assert.deepEqual(Object.fromEntries(url.searchParams), { set: 'tst', collector_number: '7' });
+    // Even if the source URL stays the same, changing language or version invalidates the bytes.
+    const record = store.readPrinting(key);
+    for (const change of [{ zhPrintingVersion: 1 }, { resolved_lang: 'zht' }]) {
+      store.writeImage(file, jpeg);
+      store.writePrinting(key, { ...store.readPrinting(key), ...change });
+      assert.equal(store.readImage(file), null);
+    }
+    assert.equal(record.resolved_lang, result.resolvedLang);
+  }
+});
+
+test('指定简中版本的临时错误保留英文图并退避，默认印刷故障也可重试', async t => {
+  for (const stage of ['scryfall', 'mtgch', 'default', 'disabled']) {
+    const { client, store, calls } = setup(t, url => {
+      if (url.pathname.endsWith('/zhs')) return stage === 'scryfall' ? new Response(null, { status: 429 }) : null;
+      if (url.hostname === 'mtgch.com') return stage === 'mtgch' ? new Response(null, { status: 503 }) : null;
+      if (url.hostname === 'cards.scryfall.io') return new Response(jpeg);
+      if (stage === 'default') throw Error('offline');
+      return { ...base, lang: 'en' };
+    }, undefined, { mtgchDisabled: stage === 'disabled' });
+    const start = Date.now();
+    const load = () => client.getPrintingImage('tst', '7', 'zhs');
+    const result = await load();
+    if (stage === 'default') assert.equal(result, null);
+    else assert.equal(result.fallback, true);
+    assertRetry(store.readPrinting(printingKey('tst', '7', 'zhs')), 'zhPrintingVersion', start);
+    if (['scryfall', 'disabled'].includes(stage)) assert.ok(calls.every(c => c.url.hostname !== 'mtgch.com'));
+    const count = calls.length;
+    await load();
+    assert.equal(calls.length, count);
+  }
+});
+
+test('卡图入盘与输出双检签名，长度声明或流超过 8 MiB 时取消', async t => {
+  let response;
+  const { client, store } = setup(t, () => response);
+  store.writeCard({ card: { id, en_name: base.name }, images: { en: [sourceImage] } });
+  const file = id + '_0_en.jpg';
+  const load = () => routes({ scryfall: client })('image', { id });
+  const invalid = [Buffer.from('<html>error</html>'), Buffer.from([255,216]), Buffer.alloc(0)];
+  for (const bytes of invalid) {
+    response = new Response(bytes, { headers: { 'Content-Type': 'image/jpeg' } });
+    assert.equal((await load()).status, 404);
+    assert.equal(store.readImage(file), null);
+  }
+  for (const oversizedHeader of [true, false]) {
+    let cancelled = false, pulls = 0;
+    const stream = new ReadableStream({
+      pull(controller) {
+        pulls++;
+        controller.enqueue(pulls === 1 ? Buffer.alloc(MAX_IMAGE_BYTES, 255) : jpeg);
+      },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 });
+    response = new Response(stream, { headers: oversizedHeader ? { 'Content-Length': String(MAX_IMAGE_BYTES + 1) } : {} });
+    assert.equal((await load()).status, 404);
+    assert.equal(pulls, oversizedHeader ? 0 : 2);
+    assert.ok(cancelled);
+    assert.equal(store.readImage(file), null);
+  }
+  const record = store.readCard(base.name);
+  for (const [bytes, mime] of [[jpeg, 'image/jpeg'], [png, 'image/png'], [webp, 'image/webp']]) {
+    store.writeCard({ ...record, images: { en: [sourceImage + '?' + mime] } });
+    response = new Response(bytes, { headers: { 'Content-Type': 'text/plain' } });
+    const result = await load();
+    assert.equal(result.headers.get('Content-Type'), mime);
+    assert.equal(result.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.deepEqual(Buffer.from(await result.arrayBuffer()), bytes);
+    assert.deepEqual(store.readImage(file), bytes);
+  }
+  for (const bytes of [...invalid, Buffer.concat([jpeg, Buffer.alloc(MAX_IMAGE_BYTES)])]) {
+    store.writeImage(file, bytes); // Disk entry created by an older version.
+    response = new Response('<html>still unavailable</html>');
+    assert.equal((await load()).status, 404);
+    assert.equal(detectImageMime(bytes), null);
+  }
+});
+
+test('mtgch 图片最多四个在途，释放槽位后继续读流', async t => {
+  const bodies = [];
+  const { client, store, calls } = setup(t, () => new Response(new ReadableStream({
+    start(controller) { bodies.push(controller); },
+  })));
+  store.writeCard({ card: { id, en_name: base.name }, images: { en: [sourceImage] } });
+  const jobs = Array.from({ length: 6 }, () => client.getCardImage(id, 0, 'en'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(bodies.length, 4);
+  for (const body of bodies.slice()) { body.enqueue(webp); body.close(); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(bodies.length, 6);
+  for (const body of bodies.slice(4)) { body.enqueue(webp); body.close(); }
+  assert.deepEqual(await Promise.all(jobs), Array(6).fill(webp));
+  assert.ok(calls.every(c => c.options.redirect === 'error'));
+});
+
+test('mtgch 印刷 Room 共用正面图，独立双面缺图时保留空值', async t => {
+  for (const layout of ['room', 'transform']) {
+    const { client, store } = setup(t, url => {
+      if (url.hostname === 'images.mtgch.com') return new Response(webp);
+      if (url.hostname !== 'mtgch.com') return null;
+      return { ...mtgchItem, layout, face_index: 0, other_faces: [{ face_index: 1 }] };
+    });
+    const back = await client.getPrintingImage('tst', '7', 'zhs', 1, { expectedName: base.name });
+    assert.deepEqual(back?.bytes, layout === 'room' ? webp : undefined);
+    assert.equal(store.readPrinting(printingKey('tst','7','zhs')).resolved_lang, 'zhs');
+  }
+});
+
+test('指定印刷共图布局返回两个不同的可信图源时，两面都取正面图', async t => {
+  for (const flags of [{ layout: 'room' }, { layout: 'split' }, { layout: 'adventure' }, { layout: 'flip' },
+    { layout: 'transform', separate_images: false }]) {
+    const item = { ...mtgchItem, ...flags, face_index: 0, other_faces: [
+      { face_index: 1, zhs_image: { image_uris: mtgchUris('https://images.mtgch.com/zhs/back.webp') } },
+    ] };
+    const { client, store } = setup(t, url => {
+      if (url.pathname === '/api/v2/card') return item;
+      if (url.href === sourceImage) return new Response(webp);
+      return null;
+    });
+    const back = await client.getPrintingImage('tst', '7', 'zhs', 1);
+    assert.deepEqual(back, { bytes: webp, resolvedLang: 'zhs', fallback: false }, flags.layout);
+    const record = store.readPrinting(printingKey('tst', '7', 'zhs'));
+    assert.deepEqual(record.images, [sourceImage, sourceImage], flags.layout);
+    assert.equal(record.separate_images, false, flags.layout);
+  }
+});
+
+test('指定印刷只有背面中文图时按布局处理正面', async t => {
+  for (const layout of ['transform', 'room']) {
+    const { client, store } = setup(t, url => {
+      if (url.href === sourceImage) return new Response(webp);
+      if (url.pathname === '/api/v2/card') return { ...mtgchItem, layout, zhs_image: null,
+        other_faces: [{ face_index: 1, zhs_image: mtgchItem.zhs_image }] };
+      return null;
+    });
+    const load = face => client.getPrintingImage('tst', '7', 'zhs', face);
+    const expected = { bytes: webp, resolvedLang: 'zhs', fallback: false };
+    assert.deepEqual(await load(1), expected);
+    const separate = layout === 'transform';
+    assert.deepEqual(await load(0), separate ? null : expected);
+    const record = store.readPrinting(printingKey('tst', '7', 'zhs'));
+    assert.deepEqual(record.images, [separate ? null : sourceImage, sourceImage]);
+    assert.equal(record.separate_images, separate);
+  }
+});
+
+test('mtgch 默认间隔、排队预算及环境停用开关', async t => {
+  const { store } = setup(t, assert.fail);
+  const defaults = new ScryfallClient(store);
+  assert.equal(defaults.mtgchMinIntervalMs, 1050);
+  assert.equal(defaults.mtgchMaxQueueWaitMs, 5000);
+  const prior = process.env.MTG_MTGCH_DISABLED;
+  try {
+    process.env.MTG_MTGCH_DISABLED = '1';
+    assert.equal(new ScryfallClient(store).mtgchDisabled, true);
+  } finally {
+    if (prior === undefined) delete process.env.MTG_MTGCH_DISABLED;
+    else process.env.MTG_MTGCH_DISABLED = prior;
+  }
+  const { client, calls } = setup(t, () => ({ items: [] }), undefined, { mtgchMinIntervalMs: 40, mtgchMaxQueueWaitMs: 50 });
+  const results = await Promise.all(Array.from({ length: 3 }, () => client.mtgchRequest('result', {})));
+  assert.deepEqual(results.map(r => r.outcome), ['hit', 'hit', 'unavailable']);
+  assert.ok(calls[1].time - calls[0].time >= 38);
+});
+
+for (const path of ['单卡', '指定印刷']) {
+  test(path + '在 mtgch 停用时仍于退避到期后重试 Scryfall', async t => {
+    const prior = process.env.MTG_MTGCH_DISABLED;
+    process.env.MTG_MTGCH_DISABLED = '1';
+    t.after(() => {
+      if (prior === undefined) delete process.env.MTG_MTGCH_DISABLED;
+      else process.env.MTG_MTGCH_DISABLED = prior;
+    });
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    let recovered = false;
+    const { client, store, calls } = setup(t, url => {
+      if (url.pathname === '/cards/named') return base;
+      if (url.hostname === 'cards.scryfall.io') return new Response(jpeg);
+      if (url.pathname === '/cards/tst/7') return { ...base, lang: 'en' };
+      if (url.pathname === '/cards/tst/7/zhs') return recovered ? { ...base, lang: 'zhs' } : new Response(null, { status: 503 });
+      if (url.searchParams.get('q')?.endsWith('lang:zht')) return recovered ? { data: [translated] } : new Response(null, { status: 503 });
+      return null;
+    });
+    const card = path === '单卡';
+    const load = () => card ? client.getCardDetails(base.name) : client.getPrintingImage('tst', '7', 'zhs');
+    const record = () => card ? store.readCard(base.name) : store.readPrinting(printingKey('tst', '7', 'zhs'));
+    const version = card ? 'zhCheckedVersion' : 'zhPrintingVersion';
+    await load();
+    assertRetry(record(), version, now);
+    const retryAt = record().zhRetryAt;
+    const before = calls.length;
+    recovered = true;
+    now = retryAt - 1;
+    await load();
+    assert.equal(calls.length, before);
+    now = retryAt;
+    const result = await load();
+    if (card) {
+      assert.equal(result.zh_source, 'scryfall');
+      assert.equal(result.faces[0].printed_name, translated.printed_name);
+      assert.deepEqual(calls.slice(before).map(c => c.url.searchParams.get('q').split(':').at(-1)), ['zhs', 'zht']);
+    } else {
+      assert.deepEqual(result, { bytes: jpeg, resolvedLang: 'zhs', fallback: false });
+      assert.equal(calls[before].url.pathname, '/cards/tst/7/zhs');
+    }
+    assert.equal(record()[version], 2);
+    assert.equal(record().zhRetryAt, undefined);
+    assert.ok(calls.every(c => c.url.hostname !== 'mtgch.com'));
+  });
+}
+
+test('错误 expectedName 后正确牌名命中同一份 mtgch 印刷元数据', async t => {
+  const { client, store, calls, dir } = setup(t, url => {
+    if (url.pathname.endsWith('/zhs')) return null;
+    if (url.pathname === '/api/v2/card') return mtgchItem;
+    if (url.hostname === 'images.mtgch.com') return new Response(webp);
+    return { ...base, lang: 'en' };
+  });
+  const load = (c, expectedName) => c.getPrintingImage('tst', '7', 'zhs', 0, { expectedName });
+  assert.equal(await load(client, 'Other'), null);
+  const cached = store.readPrinting(printingKey('tst', '7', 'zhs'));
+  assert.equal(cached.en_name, base.name);
+  assert.equal(cached.resolved_lang, 'zhs');
+  assert.equal(cached.zhPrintingVersion, 2);
+  assert.deepEqual(calls.map(c => c.url.pathname), ['/cards/tst/7/zhs', '/api/v2/card']);
+  const cold = new ScryfallClient(new CacheStore(dir), { fetchImpl: client.fetchImpl });
+  assert.deepEqual(await load(cold, base.name), { bytes: webp, resolvedLang: 'zhs', fallback: false });
+  assert.deepEqual(calls.slice(2).map(c => c.url.href), [sourceImage]);
+});
+
+test('空的 mtgch 结果列表确认未命中', async t => {
+  const { client, store } = setup(t, url => {
+    if (url.pathname === '/cards/named') return base;
+    return url.pathname === '/api/v2/result' ? { items: [] } : null;
+  });
+  assert.equal((await client.getCardDetails(base.name)).has_zh_print, false);
+  const record = store.readCard(base.name);
+  assert.equal(record.zhChecked, true);
+  assert.equal(record.zhCheckedVersion, 2);
+  assert.equal(record.zhRetryAt, undefined);
+});
+
+for (const endpoint of ['result', 'card']) {
+  test(endpoint + ' 接受缺省和空数组 other_faces，拒绝显式 null', async t => {
+    for (const fields of [{}, { other_faces: [] }, { other_faces: null }]) {
+      const item = { ...mtgchItem, ...fields };
+      const { client } = setup(t, () => endpoint === 'result' ? { items: [item] } : item);
+      assert.equal((await client.mtgchRequest(endpoint, {})).outcome, fields.other_faces === null ? 'unavailable' : 'hit');
+    }
+  });
+
+  test(endpoint + ' 的 HTTP 200 响应结构错误时保存十分钟退避', async t => {
+    const badFaces = [null, [null], ['back'], [[]], {}].map(other_faces => ({ ...mtgchItem, other_faces }));
+    const payloads = endpoint === 'result' ? [{ message: 'bad gateway' }, { items: {} },
+      ...[{}, null, { oracle_id: '  ' }, ...badFaces].map(item => ({ items: [item] })),
+      { items: [mtgchItem, {}] }]
+      : [{ message: 'bad gateway' }, { ...mtgchItem, name: ' ' }, { ...mtgchItem, set: 42 },
+        { ...mtgchItem, set: ' ' }, { ...mtgchItem, collector_number: 7 }, { ...mtgchItem, collector_number: ' ' }, ...badFaces];
+    for (const payload of payloads) {
+      const { client, store, calls } = setup(t, url => {
+        if (url.pathname === '/cards/named') return base;
+        if (url.hostname === 'mtgch.com') return payload;
+        return null;
+      });
+      const start = Date.now();
+      if (endpoint === 'result') {
+        assert.equal((await client.getCardDetails(base.name)).has_zh_print, false);
+        assertRetry(store.readCard(base.name), 'zhCheckedVersion', start);
+      } else {
+        assert.equal(await client.getPrintingImage('tst', '7', 'zhs'), null);
+        assertRetry(store.readPrinting(printingKey('tst', '7', 'zhs')), 'zhPrintingVersion', start);
+      }
+      assert.ok(calls.some(c => c.url.pathname === '/api/v2/' + endpoint));
+    }
+  });
+}
+
+for (const kind of ['单卡', '指定印刷']) {
+  test(kind + '图片缓存中的旧 HTML 会被有效图片覆盖', async t => {
+    const card = kind === '单卡';
+    const source = card ? uris('sol').normal : sourceImage;
+    const bytes = card ? jpeg : webp;
+    const { store, client, calls, dir } = setup(t, () => new Response(bytes));
+    const key = printingKey('tst', '7', 'zhs');
+    if (card) store.writeCard({ card: { id, en_name: base.name }, images: { en: [source] } });
+    else store.writePrinting(key, { savedAt: Date.now(), status: 'ok', resolved_lang: 'zhs',
+      en_name: base.name, zhPrintingVersion: 2, images: [source] });
+    const file = card ? id + '_0_en.jpg' : 'print_' + key + '_0.jpg';
+    store.writeImage(file, Buffer.from('<html>bad gateway</html>'));
+    const load = () => card ? client.getCardImage(id, 0, 'en') : client.getPrintingImage('tst', '7', 'zhs');
+    const expected = card ? bytes : { bytes, resolvedLang: 'zhs', fallback: false };
+    assert.deepEqual(await load(), expected);
+    assert.deepEqual(readFileSync(join(dir, 'images', file)), bytes);
+    assert.deepEqual(await load(), expected);
+    assert.deepEqual(calls.map(c => c.url.href), [source]);
+  });
+}

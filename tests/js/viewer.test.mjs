@@ -597,10 +597,10 @@ test('侧边栏显示未持有徽章与槽位备注', async () => {
     friend_deck_cards:[],binder_items:[],idle_proxies:[],in_transit_items:[],precon_maybe_items:[]};
   const ui = await viewer(balaGed,vault);
   const row = ui.byId('assets').children[0].children[1];
-  assert.match(row.textContent,/待购/);
-  assert.doesNotMatch(row.textContent,/CMM 123/);
-  assert.equal(row.children[0].textContent,'未持有');
-  assert.equal(row.children[0].className,'badge unowned');
+  assert.match(row.children.map(n => n.textContent).join(''),/待购/);
+  assert.doesNotMatch(row.children.map(n => n.textContent).join(''),/CMM 123/);
+  assert.equal(row.children.at(-1).textContent,'未持有');
+  assert.equal(row.children.at(-1).className,'badge unowned');
   assert.equal(ui.byId('ownership').children.length,0);
   assert.match(css,/\.badge\.unowned\s*\{[^}]*var\(--cv-muted\)[^}]*dashed/);
 });
@@ -727,4 +727,28 @@ test('单卡资产按位置显示版本、剩余张数与未绑定在途，默�
   ui.flip();
   assert.deepEqual(ui.requests.filter(r=>r.pathname==='/api/image').map(r=>[r.query.set,r.query.cn,r.query.face]),
     [['cmm','123★','0'],['cmm','123★','1']]);
+});
+
+test('资产套牌默认收起，合法链接保留项目，中文规则标记 mtgch 来源', async () => {
+  const vault = { found: true, own_deck_cards: [{ deck_id: '01', deck_title: '本人', qty: 1, physical_status: 'genuine' }],
+    friend_deck_cards: [{ deck_id: 'p_2', deck_title: '朋友', qty: 1 }, { deck_id: 'bad-id', qty: 1 }],
+    binder_items: [], idle_proxies: [], in_transit_items: [{ qty: 1, target_deck_id: '01' }, { qty: 1, target_deck_id: '/' }],
+    precon_maybe_items: [] };
+  for (const custom of [undefined, '//evil.example', '/\\evil', 'https://evil.example', '/\t/evil.example', '/custom?deck=01']) {
+    const host = { search: '?project=a%26b', skipSse: true };
+    if (custom) host.deckHref = () => custom;
+    const ui = await viewer({ ...balaGed, zh_source: 'mtgch', zh_print_set_name: '测试系列' }, vault, { host });
+    const [own, , friend, , transit] = ui.byId('assets').children;
+    assert.equal(own.tag, 'details');
+    assert.ok(!own.open);
+    for (const [group, id] of [[own, '01'], [friend, 'p_2'], [transit, '01']]) {
+      const link = group.children[1].children.find(n => n.tag === 'a');
+      assert.equal(link.href, custom?.startsWith('/custom') ? custom : '/decks?deck=' + id + '&project=a%26b');
+      assert.equal(link.className, 'deck-link');
+      assert.equal(link.onclick, undefined);
+    }
+    assert.ok([friend, transit].every(group => !group.children[2].children.some(n => n.tag === 'a')));
+    assert.equal(ui.byId('rule-text').children[0].textContent, '中文规则（mtgch.com · 测试系列）');
+  }
+  assert.match(css, /\.asset a\.deck-link\s*\{[^}]*color:var\(--cv-accent\)/);
 });

@@ -121,7 +121,7 @@ function element(tag) {
 }
 
 const reply = data => ({ok:true,json:async()=>structuredClone(data)});
-async function startPanel(detail, { imageResponse, urlClass = URL, host, search = '?deck=01&project=p', metaValue = 'p' } = {}) {
+async function startPanel(detail, { imageResponse, urlClass = URL, deckList = () => [deck], deckDetail = () => detail, host, search = '?deck=01&project=p', metaValue = 'p' } = {}) {
   const nodes = new Map(), observed = new Set(), timers = [], calls = [], signals = [], pending = [];
   const get = id => {
     if (!nodes.has(id)) nodes.set(id,element('div'));
@@ -145,8 +145,8 @@ async function startPanel(detail, { imageResponse, urlClass = URL, host, search 
     fetch:async (path,opts)=>{
       const u = new URL(path,'http://localhost'); calls.push(u);
       if (u.pathname === '/api/events') return new Promise(()=>{});
-      if (u.pathname === '/api/decks') return reply({decks:[deck],vault_initialized:true});
-      if (u.pathname === '/api/deck') return reply(detail);
+      if (u.pathname === '/api/decks') return reply({decks:deckList(),vault_initialized:true});
+      if (u.pathname === '/api/deck') return reply(deckDetail(u.searchParams.get('id')));
       if (u.pathname === '/api/rulings') return reply({translated:true,rulings:[
         {published_at:'2026-01-01',comment:'English ruling.',comment_zh:'中文裁定。'}]});
       if (u.pathname === '/api/card') return new Promise(r => pending.push(r));
@@ -221,9 +221,9 @@ test('实际面板脚本：文本/卡图切换、曲线筛选、增量补图、�
   assert.equal(get('external').href,'https://scryfall.com/card/a');
   assert.equal(get('title').textContent,'A'); assert.equal(get('assets').children.length,6);
   const planned = get('assets').children[0].children[1];
-  assert.match(planned.textContent,/待购/);
-  assert.doesNotMatch(planned.textContent,/CMM 123/);
-  assert.equal(planned.children[0].textContent,'未持有');
+  assert.match(planned.children.map(n => n.textContent).join(''),/待购/);
+  assert.doesNotMatch(planned.children.map(n => n.textContent).join(''),/CMM 123/);
+  assert.equal(planned.children.at(-1).textContent,'未持有');
   assert.equal(get('rule-text').children.at(-1).textContent,'测试规则。');
   modes[0].onclick(); assert.equal(get('rule-text').children.at(-1).textContent,'Test rule.');
   get('flip').onclick(); assert.equal(get('rule-text').children.at(-1).textContent,'Back.');
@@ -457,4 +457,75 @@ test('卡墙和列表优先显示版本图，失败回退，补齐英文图时�
   const texts = contents(get('assets'));
   assert.equal(texts.filter(s=>s==='CMM #410★ · 简中 · 闪 ×1').length,2);
   assert.ok(texts.includes('其余 2 张未指定版本') && texts.includes('其余 1 张未指定版本'));
+});
+
+test('资产弹窗导航保留修饰键，区分当前、已加载、刷新后命中及未知套牌', async () => {
+  const mine = { ...deck, deck_id: 1 }, friend = { ...deck, deck_id: 2, title: '朋友', is_owner_deck: 0 };
+  const extra = { ...deck, deck_id: 'new_one' };
+  const list = [mine, friend];
+  const host = { skipSse: true };
+  const cards = [slot('Card', '神器', 1)];
+  const detail = { deck: mine, cards, stats: deckStats(cards), tactics: [] };
+  const { context, get, calls, pending } = await startPanel(detail, {
+    host, search: '?deck=1&project=p', deckList: () => list,
+    deckDetail: wanted => ({ ...detail, deck: list.find(d => String(d.deck_id) === wanted) }),
+  });
+  const history = [];
+  context.history.replaceState = (_, __, path) => history.push(path);
+  const vault = { found: true, own_deck_cards: [{ deck_id: '1', qty: 1 }],
+    friend_deck_cards: [{ deck_id: '2', qty: 1 }, { deck_id: '-invalid', qty: 1 }], binder_items: [], idle_proxies: [],
+    in_transit_items: [{ qty: 1, target_deck_id: 'new_one' }, { qty: 1, target_deck_id: 'missing' }], precon_maybe_items: [] };
+  const open = async () => {
+    const opening = context.openCard('Card');
+    pending.at(-1)(reply({ card: { id, en_name: 'Card', zh_source: 'mtgch', zh_print_set_name: '系列', has_zh_print: true,
+      faces: [{ name: 'Card', printed_text: '异能' }] }, vault }));
+    await opening;
+    assert.equal(get('rule-text').children[0].textContent, '中文规则（mtgch.com · 系列）');
+  };
+  const link = (group, row = 1) => get('assets').children[group].children[row].querySelector('a');
+  const event = (overrides = {}) => ({ button: 0, preventDefault() { this.defaultPrevented = true; }, ...overrides });
+  await open();
+  assert.equal(get('assets').children[0].tag, 'details');
+  assert.ok(!get('assets').children[0].open);
+  assert.equal(link(2).href, '/decks?deck=2&project=p');
+  assert.equal(link(2, 2), undefined);
+  assert.equal(link(4).className, 'deck-link');
+  for (const mod of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }, { button: 1 }, { defaultPrevented: true }]) {
+    const e = event(mod);
+    link(2).onclick(e);
+    assert.equal(Boolean(e.defaultPrevented), Boolean(mod.defaultPrevented));
+    assert.ok(get('card-modal').open);
+  }
+  const count = calls.length;
+  link(0).onclick(event());
+  assert.ok(!get('card-modal').open);
+  assert.equal(calls.length, count);
+  assert.equal(history.length, 0);
+  await open();
+  const click = event();
+  link(2).onclick(click);
+  await wait();
+  assert.ok(click.defaultPrevented);
+  assert.equal(get('deck-title').textContent, '朋友');
+  assert.equal(history.at(-1), '/decks?deck=2&project=p');
+  assert.equal(calls.filter(u => u.pathname === '/api/decks').length, 1);
+  list.push(extra);
+  await open();
+  link(4).onclick(event());
+  await wait();
+  assert.equal(calls.filter(u => u.pathname === '/api/decks').length, 2);
+  assert.equal(history.at(-1), '/decks?deck=new_one&project=p');
+  await open();
+  link(4, 2).onclick(event());
+  await wait();
+  assert.equal(get('deck-status').textContent, '未找到套牌 missing');
+  assert.equal(history.length, 2);
+  assert.equal(get('deck-select').value, 'new_one');
+  assert.ok(!get('card-modal').open);
+  for (const bad of ['-', 'a'.repeat(33)]) assert.equal(context.buildDeckHref(bad), '');
+  for (const raw of ['//evil.example', '/\\evil', 'https://evil.example', '/\t/evil.example']) {
+    host.deckHref = () => raw;
+    assert.equal(context.buildDeckHref('2'), '/decks?deck=2&project=p');
+  }
+  assert.match(asset('decks.css'), /\.asset a\.deck-link\s*\{[^}]*color:var\(--dv-accent\)/);
 });

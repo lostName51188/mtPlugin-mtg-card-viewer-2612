@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-10
+
+- Link deck assets and bound orders to their deck, preserve the current project and collapse owner decks by default.
+- Use mtgch.com Chinese rules and artwork when Scryfall has no Simplified Chinese printing. Retry temporary failures after ten minutes.
+- Validate JPEG, PNG and WebP images before caching and serving them, and invalidate cached images when their printing changes.
+
 ## [1.3.0] - 2026-12-10
 
 - Owner decks can now include planned, unowned slots with notes. The deck viewer counts and filters them. Inventory searches exclude them by default. Use `inventory search --include-unowned` to include plans.

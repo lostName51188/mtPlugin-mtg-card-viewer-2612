@@ -2,7 +2,7 @@
 
 首次使用先设定工作区并向用户展示、确认完整项目路径。未建册时可选择「创建本地牌册」或「暂时只查牌」。
 
-在 WorkBuddy 中输入「查牌 Sol Ring」可查看卡图与规则说明。每个牌面优先显示官方中文印刷文字，缺中文的牌面直接显示英文 Oracle。
+在 WorkBuddy 中输入「查牌 Sol Ring」可查看卡图与规则说明。插件依次查询 Scryfall 简中印刷、mtgch.com 中文规则与 Scryfall 繁中印刷，缺中文的牌面显示英文 Oracle。
 
 点击「展开规则」可查看 Scryfall 官方裁定。配置翻译服务后，英文裁定自动译为简体中文，开头标注「原文无中文，AI 翻译」。可切换查看英文原文，翻译失败时可重试。
 
@@ -11,6 +11,8 @@
 输入「创建本地牌册」可在当前项目建册。「录入本人套牌」「录入牌友套牌」和「查库存」由 `mtg-project-vault` 技能处理，牌册数据完全保存在当前项目目录内。
 
 本地连接器需要 Node.js 20+，项目牌册引擎需要 Python 3.10+。连接器无需密钥即可启动。完整安装、订阅与可选翻译配置请参见项目仓库文档：<https://github.com/magetechstudio-GH/mtPlugin-mtg-card-viewer-2612/blob/main/docs/INSTALL.md>。
+
+v1.4.0 的「我的套牌」默认收起。点击套牌名或在途订单的目标编号可打开该套牌。简中规则和部分卡图由大学院废墟提供，社区自制卡图属于非官方粉丝内容，遵循 Wizards of the Coast Fan Content Policy。[mtgch.com](https://mtgch.com/) · [Fan Content Policy](https://company.wizards.com/en/legal/fancontentpolicy)
 
 ## 许可证与第三方权利声明
 
