@@ -50,9 +50,19 @@ function setup(t) {
 }
 
 test('严格牌名、ambiguous、正面名和资产分组', async t => {
-  const {client} = setup(t);
+  const {client,data,save} = setup(t);
+  const p = {set_code:'cmm', collector_number:'410', lang:'zhs', finish:'foil', qty:1};
+  const row = data['card lookup Front'];
+  row.deck_cards[0].printings = [p];
+  row.binder_items = [{qty:2,printings:[p]}];
+  row.idle_proxies = [{qty:1,printings:[p]}];
+  row.unbound_transit_printings = [p];
+  save();
   for (const name of ['Fear','Time']) assert.equal((await client.lookupCard(name)).found,false);
   const v = await client.lookupCard('Front');
+  for (const rows of [v.own_deck_cards,v.binder_items,v.idle_proxies]) assert.deepEqual(rows[0].printings,[p]);
+  assert.deepEqual(v.unbound_transit_printings,[p]);
+  assert.deepEqual((await client.lookupCard('Time')).unbound_transit_printings,[]);
   assert.equal(v.owned,true); assert.equal(v.color_identity,'UR'); assert.equal(v.is_game_changer,true);
   assert.deepEqual(v.own_deck_cards.map(r=>r.physical_status),['genuine','proxy','in_transit','untracked']);
   assert.equal(v.own_deck_cards[0].deck_title,'本人牌组');

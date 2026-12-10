@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CacheStore, DAY } from '../../plugins/mtg-card-viewer/core/cache_store.mjs';
+import { CacheStore, DAY, printingKey } from '../../plugins/mtg-card-viewer/core/cache_store.mjs';
 import { ScryfallClient } from '../../plugins/mtg-card-viewer/core/scryfall_client.mjs';
 import { createApi } from '../../plugins/mtg-card-viewer/core/api_handlers.mjs';
 
@@ -19,7 +19,7 @@ function setup(t, respond, limit) {
   const fetchImpl = async (input, options) => {
     const url = new URL(input);
     calls.push({url, options, time:performance.now()});
-    assert.equal(options.headers['User-Agent'],'mtPlugin-mtg-card-viewer/1.2.0'); assert.equal(options.headers.Accept,'application/json');
+    assert.equal(options.headers['User-Agent'],'mtPlugin-mtg-card-viewer/1.3.0'); assert.equal(options.headers.Accept,'application/json');
     assert.ok(options.signal instanceof AbortSignal);
     const result = respond(url,options);
     if (result instanceof Response) return result;
@@ -278,4 +278,65 @@ test('LRU 遍历后另一进程已删除图片或数据时视为未命中', asyn
     fs.readdirSync = original;
     syncBuiltinESMExports();
   }
+});
+
+test('版本图合并不同面的元数据读取，保留 Unicode 编号并缓存实际回退语言', async t => {
+  const {dir,store,client,calls} = setup(t,(u,opts) => {
+    assert.equal(opts.redirect,'error');
+    if (u.pathname.endsWith('/zhs')) return null;
+    if (u.origin === 'https://api.scryfall.com') return {...base,name:'Front // Back',lang:'en',
+      card_faces:['Front','Back'].map(name => ({image_uris:uris(name)}))};
+    return new Response(u.pathname);
+  });
+  const load = (c,face) => c.getPrintingImage(' CMM ',' 123★ ',' ZHS ',face,{expectedName:'front'});
+  const [a,b] = await Promise.all([load(client,0),load(client,1)]);
+  assert.deepEqual(calls.filter(c=>c.url.hostname==='api.scryfall.com').map(c=>c.url.pathname),
+    ['/cards/cmm/123%E2%98%85/zhs','/cards/cmm/123%E2%98%85']);
+  assert.deepEqual(a,{bytes:Buffer.from('/normal/Front.jpg'),resolvedLang:'en',fallback:true});
+  assert.equal(b.bytes.toString(),'/normal/Back.jpg');
+  assert.equal(store.imageUrlById.size,0);
+  const key = printingKey('cmm','123★','zhs');
+  const saved = JSON.parse(readFileSync(join(dir,'printings',key+'.json'),'utf8'));
+  assert.equal(saved.separate_images,true); assert.equal(saved.en_name,'Front // Back');
+  assert.deepEqual(saved.images,[uris('Front').normal,uris('Back').normal]);
+  const cold = new ScryfallClient(new CacheStore(dir),{fetchImpl:assert.fail});
+  assert.deepEqual(await load(cold,1),b);
+  store.writePrinting(key,{...saved,images:[uris('replacement').normal,saved.images[1]]});
+  assert.equal(store.readImage('print_'+key+'_0.jpg'),null);
+  assert.deepEqual(store.readImage('print_'+key+'_1.jpg'),b.bytes);
+});
+
+test('版本校验、命中、牌名不符与 404 负缓存（24 小时）', async t => {
+  const {store,client,dir,calls} = setup(t,u => u.pathname.endsWith('/000') ? null :
+    u.hostname === 'cards.scryfall.io' ? new Response('JPEG') : {...base,lang:'ja'});
+  for (const args of [['x','1',''],['ab','1/2',''],['ab','a\\b',''],['ab','a b',''],
+    ['ab','a|b',''],['ab','a\x7fb',''],['ab','x'.repeat(33),''],['ab','1','abcd'],['ab','1','',2]]) {
+    assert.equal(await client.getPrintingImage(...args),null);
+  }
+  assert.equal(calls.length,0);
+  const load = name => client.getPrintingImage('ab','A1','ja',0,{expectedName:name});
+  assert.deepEqual(await load('Sol Ring'),{bytes:Buffer.from('JPEG'),resolvedLang:'ja',fallback:false});
+  assert.equal(await load('Other'),null);
+  assert.equal(calls.length,2);
+  const key = printingKey('ab','A1','ja');
+  assert.equal(store.readImage('print_'+key+'_0.jpg'),null);
+  const cold = new ScryfallClient(new CacheStore(dir),{fetchImpl:assert.fail});
+  assert.equal(await cold.getPrintingImage('ab','A1','ja'),null);
+  const missing = () => client.getPrintingImage('ab','000','');
+  assert.equal(await missing(),null); assert.equal(await missing(),null); assert.equal(calls.length,3);
+  store.writePrinting(printingKey('ab','000',''),{savedAt:Date.now()-DAY,status:'not_found'});
+  assert.equal(await missing(),null); assert.equal(calls.length,4);
+});
+
+test('版本图拒绝其他图源及 userinfo，成功元数据 30 天后刷新', async t => {
+  let source = 'https://example.test/image.jpg';
+  const {store,client,calls} = setup(t,() => ({...base,image_uris:{normal:source}}));
+  const key = printingKey('ab','1','');
+  for (const url of [source,'https://user@cards.scryfall.io/image.jpg','blob:https://cards.scryfall.io/image']) {
+    source = url;
+    assert.equal(await client.getPrintingImage('ab','1',''),null);
+    store.writePrinting(key,{...store.readPrinting(key),savedAt:Date.now()-30*DAY});
+  }
+  assert.equal(calls.length,3);
+  assert.ok(calls.every(c => c.url.hostname === 'api.scryfall.com'));
 });

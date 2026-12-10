@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync,mkdtempSync,writeFileSync,readFileSync,realpathSync,rmSync,symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openClient } from './stdio_client.mjs';
 import { CacheStore } from '../../plugins/mtg-card-viewer/core/cache_store.mjs';
 
@@ -97,6 +97,7 @@ test('真实 stdio 初始化、链接、建册与库存变化，原面板及项�
   }
   engine(['init']);
   const after = await client.call('mtg_vault_status');
+  assert.equal(after.vault_schema_version, '4'); assert.equal(after.migration_required, false);
   assert.equal(after.project_id,before.project_id); assert.equal(after.viewer_url,before.viewer_url);
   assert.equal(after.workspace_dir,repo); assert.equal(after.workspace_confirmation_required,false);
   assert.equal(after.vault_initialized,true); assert.equal(after.vault_mode,'project');
@@ -178,6 +179,19 @@ test('MCP 与面板 API 对 SCHEMA_COLLISION 库透传错误码且不修改磁�
   assert.equal(JSON.parse(initOut).ok, true);
 
   const dbPath = join(repo, '.mtg-vault/vault.sqlite3');
+  const fixtureDir = fileURLToPath(new URL('../engine/', import.meta.url));
+  execFileSync(cmd, ['-B', '-c', [
+    'import sys',
+    'from pathlib import Path',
+    'sys.path.insert(0, sys.argv[2])',
+    'from test_card_vault import seed_v3_vault',
+    'seed_v3_vault(Path(sys.argv[1]))',
+  ].join('; '), dbPath, fixtureDir]);
+  const legacy = await client.call('mtg_vault_status');
+  assert.equal(legacy.vault_schema_version, '3');
+  assert.equal(legacy.migration_required, true);
+  assert.match(legacy.guidance, /schema migrate --dry-run.*schema migrate --apply/);
+
   execFileSync(cmd, ['-c', [
     'import sqlite3, sys',
     'c = sqlite3.connect(sys.argv[1])',
@@ -220,4 +234,39 @@ test('MCP 与面板 API 对 SCHEMA_COLLISION 库透传错误码且不修改磁�
     assert.equal((await res.json()).error_code,'SCHEMA_COLLISION');
   }
   assert.deepEqual(readFileSync(dbPath), bytesBefore);
+
+  execFileSync(cmd, ['-B', '-c', [
+    'import sqlite3, sys',
+    'sys.path.insert(0, sys.argv[2])',
+    'from test_project_mode import LOCAL_DDL',
+    'c = sqlite3.connect(sys.argv[1])',
+    'c.execute("DROP TABLE card_printings")',
+    'c.executescript(LOCAL_DDL)',
+    'c.execute("UPDATE meta SET value=? WHERE key=?", ("3-local", "schema_version"))',
+    'c.commit()',
+    'c.close()',
+  ].join('; '), dbPath, fixtureDir]);
+  const local = await client.call('mtg_vault_status');
+  assert.equal(local.vault_schema_version, '3-local');
+  assert.equal(local.migration_required, true);
+  assert.match(local.guidance, /schema migrate --dry-run.*schema migrate --apply/);
+});
+
+test('v4 撞号库在 MCP 状态查询中保留错误且不改变库内容', async t => {
+  const {tmp, repo, env} = fixture(t);
+  const client = openClient(t, {cwd:tmp,env,roots:[{uri:pathToFileURL(repo).href}]});
+  await client.init();
+  const {write_command_prefix:[cmd,...prefix]} = await client.call('mtg_vault_status');
+  execFileSync(cmd,[...prefix,'init','--agent','WorkBuddy','--reason','离线测试','--json']);
+  const dbPath = join(repo,'.mtg-vault/vault.sqlite3');
+  const original = readFileSync(dbPath);
+  for (const sql of ['CREATE TABLE extra(x)', 'DROP TABLE item_printings', 'ALTER TABLE cards ADD COLUMN extra',
+    'ALTER TABLE card_printings DROP COLUMN rarity', "DELETE FROM meta WHERE key='schema_family'",
+    "UPDATE meta SET value='other' WHERE key='schema_family'"]) {
+    writeFileSync(dbPath, original);
+    execFileSync(cmd, ['-c', 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit(); c.close()', dbPath, sql]);
+    const before = readFileSync(dbPath);
+    assert.equal((await client.call('mtg_vault_status')).vault_error_code, 'SCHEMA_COLLISION', sql);
+    assert.deepEqual(readFileSync(dbPath), before);
+  }
 });

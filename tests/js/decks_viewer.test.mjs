@@ -37,7 +37,8 @@ test('批量补全去重、正面名缓存命中、失败冷却与只读战术�
   const combos = {spellbook_combos:[{id:1,url:'https://commanderspellbook.com/combo/1',uses:[{card:'Front'}],
     produces:['Mana'],private:'drop'},{id:'2',url:'https://other.example',uses:[],produces:[]}]};
   writeFileSync(path,JSON.stringify(combos));
-  const cards = [slot('Front','主将',0),slot('Unknown','生物',0)];
+  const allocation = {set_code:'cmm',collector_number:'123★',lang:'zhs',finish:'foil',qty:1};
+  const cards = [slot('Front','主将',0,{printings:[allocation],is_mdfc:1}),slot('Unknown','生物',0)];
   const vault = {repoDir:root,getDeck:async () => ({deck,cards,vault_initialized:true})};
   let finish, calls = 0;
   const scryfall = {fresh:r=>Boolean(r?.savedAt), async prefetchCollection(names) {
@@ -52,6 +53,13 @@ test('批量补全去重、正面名缓存命中、失败冷却与只读战术�
   assert.strictEqual(a.tactics_guide,b.tactics_guide);
   assert.strictEqual((await get({id:'01'})).tactics_guide,a.tactics_guide);
   assert.equal(calls,1); assert.ok(a.prefetching && b.prefetching);
+  assert.deepEqual(a.cards[0].printings,[allocation]);
+  for (const [field,face] of [['printing_image_url','0'],['printing_image_url_back','1']]) {
+    const u = new URL(a.cards[0][field], 'http://localhost');
+    assert.equal(u.pathname,'/api/image');
+    assert.deepEqual(Object.fromEntries(u.searchParams),{set:'cmm',cn:'123★',lang:'zhs',face,name:'Front'});
+  }
+  assert.deepEqual(a.cards[1].printings,[]);
   assert.equal(a.missing_meta_count,2);
   assert.deepEqual(a.tactics[0],{id:'1',url:combos.spellbook_combos[0].url,uses:['Front'],produces:['Mana']});
   assert.equal(a.tactics[1].url,'');
@@ -365,4 +373,55 @@ test('五个战术页签、同窗预览和补全期间的展开状态', async ()
   await context.selectDeck('01');
   assert.ok(body.querySelectorAll('[data-combo-id]')[0].open);
   assert.equal(context.safeExternalLink('https://user@commanderspellbook.com','commanderspellbook.com'),'');
+});
+
+test('卡墙和列表优先显示版本图，失败回退，补齐英文图时保留成功的版本图', async () => {
+  const printing = {set_code:'cmm',collector_number:'410★',lang:'zhs',finish:'foil',qty:1};
+  const cards = ['A','B'].map(name => slot(name,'神器',1,{printings:[printing,{...printing,lang:'en'}],
+    printing_image_url:'/api/image?set=cmm&cn=410&name='+name}));
+  const detail = {deck,cards,stats:deckStats(cards),tactics:[],prefetching:true,missing_meta_count:2};
+  class Images extends URL {
+    static createObjectURL(blob) { return 'blob:'+blob.id; }
+    static revokeObjectURL() {}
+  }
+  const {context,get,seen,observed,timers,calls,pending} = await startPanel(detail,{
+    urlClass:Images, imageResponse(url) {
+      const p = url.searchParams;
+      if (p.get('name') === 'B') return new Response(null,{status:404});
+      return {ok:true,blob:async()=>({id:p.get('name') || p.get('id')})};
+    },
+  });
+  const [a,b] = observed;
+  seen([a,b].map(target=>({target,isIntersecting:true})));
+  await wait();
+  const original = a.querySelector('img');
+  assert.equal(original.src,'blob:A');
+  assert.equal(b.querySelector('img'),undefined);
+  assert.equal(get('groups').querySelector('.printing-badge').textContent,'CMM #410★ · 简中 · 闪 +1');
+  detail.cards = cards.map(c=>({...c,card_id:id,image_url_en:'/api/image?id=default'+c.en_name}));
+  detail.prefetching = false; detail.missing_meta_count = 0;
+  await timers.shift().fn(); await wait();
+  assert.equal(a.dataset.src,cards[0].printing_image_url);
+  assert.strictEqual(a.querySelector('img'),original);
+  assert.equal(b.querySelector('img').src,'blob:defaultB');
+  assert.equal(calls.some(u=>u.searchParams.get('id')==='defaultA'),false);
+  for (const term of ['CMM','410★','zHs','foil','无匹配']) {
+    get('search').value = term; get('search').oninput();
+    assert.equal(get('shown').textContent,term === '无匹配' ? '0 张' : '2 张');
+  }
+  get('clear').onclick(); get('text').onclick();
+  const [first,second] = get('groups').querySelector('.list').children;
+  first.onfocus(); second.onpointerenter();
+  assert.equal(first.querySelector('.preview').src,'blob:A');
+  assert.equal(second.querySelector('.preview').src,'blob:defaultB');
+
+  const opening = context.openCard('A'); await wait();
+  pending[0](reply({card:{id,en_name:'A',faces:[{name:'A'}]},vault:{found:true,own_deck_cards:[],
+    binder_items:[{qty:3,printings:[printing]}],idle_proxies:[],friend_deck_cards:[],precon_maybe_items:[],
+    in_transit_items:[{qty:2,target_deck_id:null}],unbound_transit_printings:[printing]}}));
+  await opening;
+  const contents = node => [node.textContent,...node.children.flatMap(contents)];
+  const texts = contents(get('assets'));
+  assert.equal(texts.filter(s=>s==='CMM #410★ · 简中 · 闪 ×1').length,2);
+  assert.ok(texts.includes('其余 2 张未指定版本') && texts.includes('其余 1 张未指定版本'));
 });

@@ -11,7 +11,7 @@ const run = promisify(execFile);
 const priority = ['none', 'friend_deck_only', 'precon_maybe', 'proxy_or_transit', 'owned'];
 const empty = () => ({
   vault_initialized: true, found: false, owned: false, is_game_changer: false, color_identity: '', binder_items: [],
-  own_deck_cards: [], friend_deck_cards: [], idle_proxies: [], in_transit_items: [], precon_maybe_items: [],
+  own_deck_cards: [], friend_deck_cards: [], idle_proxies: [], in_transit_items: [], unbound_transit_printings: [], precon_maybe_items: [],
 });
 
 function hint(row, decks) {
@@ -220,6 +220,20 @@ export class VaultClient {
     if (!this.ok) throw Object.assign(new Error(this.error), { code: this.errorCode });
   }
 
+  async status() {
+    if (!this.checkInitialized()) return {};
+    await this.refresh();
+    try {
+      let schema;
+      if (this.ok) schema = await this.command(['status']);
+      else if (this.errorCode === 'UNSUPPORTED_SCHEMA') schema = await this.command(['schema', 'status']);
+      else throw Object.assign(new Error(this.error), { code: this.errorCode });
+      return { vault_schema_version: schema.schema_version, migration_required: schema.migration_required };
+    } catch (error) {
+      return { vault_error: error.message, ...(error.code && { vault_error_code: error.code }) };
+    }
+  }
+
   async listDecks() {
     if (!this.checkInitialized()) return { vault_initialized: false, decks: [] };
     const decks = await this.command(['deck', 'list']);
@@ -253,6 +267,7 @@ export class VaultClient {
         Object.assign(value, { found: true, zh_name: (card.zh_name || '').replace(/\*+$/, ''), mana_cost: card.mana_cost,
           is_game_changer: card.is_game_changer === 1, color_identity: card.color_identity || '',
           binder_items: data.binder_items || [], idle_proxies: data.idle_proxies || [],
+          unbound_transit_printings: data.unbound_transit_printings || [],
           precon_maybe_items: data.precon_maybe_items || [],
           in_transit_items: (data.in_transit_items || []).filter(row => row.status === 'ordered'),
         });

@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { DAY } from './cache_store.mjs';
+import { DAY, printingKey } from './cache_store.mjs';
 
 import { USER_AGENT } from './version.mjs';
 
@@ -7,6 +7,19 @@ const api = 'https://api.scryfall.com';
 const headers = { 'User-Agent': USER_AGENT, Accept: 'application/json' };
 const front = name => name.split(' // ')[0].toLowerCase();
 const image = uris => uris?.normal || uris?.border_crop || null;
+
+// Match Python str.strip()/re \s, including NEL and the four ASCII separators.
+const stripPrintingField = value => value.replace(/^[\p{White_Space}\x1c-\x1f]+|[\p{White_Space}\x1c-\x1f]+$/gu, '');
+
+export function printingFields(setCode, collectorNumber, language) {
+  if ([setCode, collectorNumber, language].some(value => typeof value !== 'string')) return null;
+  const set = stripPrintingField(setCode).toLowerCase();
+  const cn = stripPrintingField(collectorNumber);
+  const lang = stripPrintingField(language).toLowerCase();
+  if (!/^[a-z0-9]{2,10}$/.test(set) || !cn || [...cn].length > 32 || /[\x00-\x1f\x7f\p{White_Space}/\\|]/u.test(cn)
+      || !/^(?:[a-z]{2,3})?$/.test(lang)) return null;
+  return { set, cn, lang };
+}
 
 function imageRoute(id, face, lang) {
   return '/api/image?' + new URLSearchParams({ id, face, lang });
@@ -40,6 +53,7 @@ export class ScryfallClient {
     this.lastStart = -Infinity;
     this.catalog = store.readCatalog() || { names: [], savedAt: 0 };
     this.pending = new Map();
+    this.pendingPrintings = new Map();
     this.pendingRulings = new Map();
   }
 
@@ -181,6 +195,61 @@ export class ScryfallClient {
       this.store.writeCard(record);
       return { ...record.card, zh_error: '中文印刷查询暂不可用' };
     }
+  }
+
+  async loadPrinting(key, set, cn, lang) {
+    const path = '/cards/' + [set, cn].map(encodeURIComponent).join('/');
+    const localized = lang && await this.json(path + '/' + encodeURIComponent(lang));
+    const data = localized || await this.json(path);
+    const record = { savedAt: Date.now(), status: 'not_found' };
+    if (data) {
+      const faces = data.card_faces || [data];
+      Object.assign(record, { status: 'ok', id: data.id, en_name: data.name, set_code: set,
+        collector_number: cn, lang, resolved_lang: data.lang || 'en',
+        images: faces.map(f => image(f.image_uris) || image(data.image_uris)),
+        separate_images: faces.length > 1 && faces.every(f => image(f.image_uris)) });
+    }
+    return this.store.writePrinting(key, record);
+  }
+
+  async getPrintingImage(setCode, collectorNumber, lang, face = 0, { expectedName = '', signal } = {}) {
+    const fields = printingFields(setCode, collectorNumber, lang);
+    if (!fields || ![0, 1].includes(face)) return null;
+    const { set, cn } = fields;
+    lang = fields.lang;
+    signal?.throwIfAborted();
+    const key = printingKey(set, cn, lang);
+    let record = this.store.readPrinting(key);
+    const ttl = record?.status === 'not_found' ? DAY : 30 * DAY;
+    if (!record || Date.now() - record.savedAt >= ttl) {
+      // Metadata is shared across faces and callers. Each image download keeps its own signal.
+      if (!this.pendingPrintings.has(key)) {
+        this.pendingPrintings.set(key, this.loadPrinting(key, set, cn, lang)
+          .finally(() => this.pendingPrintings.delete(key)));
+      }
+      record = await this.pendingPrintings.get(key);
+    }
+    signal?.throwIfAborted();
+    if (record.status !== 'ok') return null;
+    if (expectedName && front(record.en_name) !== front(expectedName)) {
+      this.store.writePrinting(key, { savedAt: Date.now(), status: 'not_found' });
+      return null;
+    }
+    const source = record.images[face];
+    if (!URL.canParse(source)) return null;
+    const url = new URL(source);
+    if (url.protocol !== 'https:' || url.origin !== 'https://cards.scryfall.io' || url.username || url.password) return null;
+    const file = 'print_' + key + '_' + face + '.jpg';
+    let bytes = this.store.readImage(file);
+    if (!bytes) {
+      const response = await this.request(url, { signal });
+      if (!response) return null;
+      bytes = Buffer.from(await response.arrayBuffer());
+      if (source !== this.store.readPrinting(key)?.images?.[face]) return null;
+      this.store.writeImage(file, bytes);
+    }
+    const resolvedLang = record.resolved_lang;
+    return { bytes, resolvedLang, fallback: Boolean(lang && resolvedLang && lang !== resolvedLang) };
   }
 
   async getCardImage(id, face, lang, signal) {

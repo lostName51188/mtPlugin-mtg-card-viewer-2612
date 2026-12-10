@@ -109,16 +109,14 @@ async function call(name, args, ctx) {
   const status = api.vaultStatus();
   switch (name) {
     case 'mtg_vault_status': {
-      if (status.vault_initialized) await vault.refresh();
-      const healthy = !status.vault_initialized || vault.ok;
-      return { ...base, ...status, ...await buildWriteCommandPrefixes(vault.repoDir, vault.python),
+      const schema = await vault.status();
+      let guidance = '项目牌册就绪';
+      if (!status.vault_initialized) guidance = '请先展示 workspace_dir 的完整路径并取得用户明确确认，再在该项目建册、导入或只查牌。';
+      else if (schema.vault_error) guidance = '项目牌册读取失败（' + (schema.vault_error_code || 'VAULT_ERROR') + '）：' + schema.vault_error;
+      else if (schema.migration_required) guidance = '先执行 schema migrate --dry-run 核对迁移预览，再执行 schema migrate --apply。';
+      return { ...base, ...status, ...schema, ...await buildWriteCommandPrefixes(vault.repoDir, vault.python),
         workspace_dir: vault.repoDir, workspace_confirmation_required: !status.vault_initialized,
-        python_available: Boolean(await vault.python),
-        ...(!healthy ? { vault_error: vault.error, ...(vault.errorCode ? { vault_error_code: vault.errorCode } : {}) } : {}),
-        guidance: !status.vault_initialized
-          ? '请先展示 workspace_dir 的完整路径并取得用户明确确认，再在该项目建册、导入或只查牌。'
-          : healthy ? '项目牌册就绪'
-            : '项目牌册读取失败（' + (vault.errorCode || 'VAULT_ERROR') + '）：' + vault.error };
+        python_available: Boolean(await vault.python), guidance };
     }
     case 'mtg_list_decks':
     case 'mtg_open_deck_viewer': {

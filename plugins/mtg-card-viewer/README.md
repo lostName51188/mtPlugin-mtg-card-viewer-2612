@@ -17,3 +17,9 @@
 - 本插件源代码采用 [MIT License](LICENSE) 开源，分发副本须保留版权与许可声明。
 - **Wizards of the Coast Fan Content Policy**：本插件为非官方粉丝内容（unofficial Fan Content），依据 Wizards of the Coast Fan Content Policy 允许创建，未经威世智批准或背书。万智牌（Magic: The Gathering）相关卡牌名称、卡图、法术力符号与规则文本版权归 Wizards of the Coast LLC 所有，不适用 MIT 协议。
 - **第三方数据源**：卡牌元数据、卡图与官方裁定来自 [Scryfall API](https://scryfall.com/docs/api)，可选战术组合来自 [Commander Spellbook](https://commanderspellbook.com/)。
+
+## 副本版本与旧牌册升级
+
+v1.3.0 的卡表按首条版本分配显示卡图和角标，可按系列、编号、语言或工艺筛选。单卡面板与套牌弹窗列出本人套牌、卡本、闲置代牌和未绑定在途的版本数量。版本资料不全时仍可查看牌名、余量和可用的默认图。
+
+使用项目引擎前缀运行 `doctor` 或 `schema status` 核对旧库。先运行 `schema migrate --dry-run`，核对预览后执行 `schema migrate --apply --agent WorkBuddy --reason "升级项目牌册"`。迁移前备份存放在项目的 `.mtg-vault/migrations/`。用 `printing list "Sol Ring"` 查询各位置的分配。

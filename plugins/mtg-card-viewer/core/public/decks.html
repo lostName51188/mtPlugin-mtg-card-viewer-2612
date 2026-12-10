@@ -16,7 +16,7 @@
   <label class="deck-picker">套牌 <select id="deck-select"></select></label>
   <div class="segments" aria-label="视图"><button id="visual">卡图</button><button id="text">文本</button></div>
   <select id="group" aria-label="分组方式"><option value="category">按类别</option><option value="mana">按法术力值</option><option value="state">按实体状态</option><option value="flat">平铺</option></select>
-  <input id="search" type="search" placeholder="查找牌名、编号（/）" aria-label="套牌内搜索">
+  <input id="search" type="search" placeholder="查找牌名、系列、编号、语言或工艺（/）" aria-label="套牌内搜索">
   <button id="reload">刷新</button><button id="theme">主题</button>
   <a id="open-wide" class="wide-link" target="_blank" rel="noopener noreferrer" hidden>大屏打开 ↗</a>
   <button id="copy-wide" type="button" hidden>复制大屏链接</button>
@@ -51,7 +51,7 @@
   <p id="status" role="status"></p>
   <article id="detail" hidden>
     <aside class="art-pane"><button id="zoom" aria-label="放大卡图"><img id="art" alt=""></button>
-      <div class="segments"><button id="art-en">英文卡图</button><button id="art-zh">中文卡图</button></div>
+      <div class="segments"><button id="art-printing" hidden>牌册版本</button><button id="art-en">英文卡图</button><button id="art-zh">中文卡图</button></div>
       <div class="bar"><button id="flip" hidden>🔄 翻转</button><a id="external" target="_blank" rel="noopener noreferrer">Scryfall ↗</a></div>
     </aside>
     <div class="info-pane"><header class="card-head"><h2 id="title"></h2><div class="bar"><span id="subtitle"></span><span id="mana"></span></div>

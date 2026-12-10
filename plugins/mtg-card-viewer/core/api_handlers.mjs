@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { withTacticsFile, buildTacticsGuide, safeUrl } from './tactics_guide.mjs';
+import { printingFields } from './scryfall_client.mjs';
 import { validId } from './cache_store.mjs';
 import { CardMatcher } from './card_matcher.mjs';
 import { isInitialized, validDeckId } from './vault_client.mjs';
@@ -124,7 +125,19 @@ export function createApi({ store, vault, scryfall, session, translator, project
       guideCards.push({en_name:c.en_name, full_name:card?.en_name, zh_name:c.zh_name || card?.zh_name,
         role:c.role, qty:c.qty, note_section_label:c.note_section_label, mana_cost:face?.mana_cost || card?.mana_cost || c.mana_cost,
         type_line:face?.type_line || c.primary_category, cmc:card?.cmc ?? c.cmc});
-      return { ...c, card_id: card?.id || null, zh_name: c.zh_name || card?.zh_name || '',
+      const printings = c.printings || [];
+      const printingUrls = {};
+      if (printings.length) {
+        const p = printings[0];
+        const params = new URLSearchParams({ set: p.set_code, cn: p.collector_number,
+          lang: p.lang || '', face: '0', name: c.en_name });
+        printingUrls.printing_image_url = '/api/image?' + params;
+        if (card?.separate_images || c.is_mdfc) {
+          params.set('face', '1');
+          printingUrls.printing_image_url_back = '/api/image?' + params;
+        }
+      }
+      return { ...c, printings, ...printingUrls, card_id: card?.id || null, zh_name: c.zh_name || card?.zh_name || '',
         cmc: card?.cmc ?? parseManaValue(c.mana_cost, c.note_section_label === '地牌'),
         type_line: face?.type_line || c.primary_category, image_url_en: face?.image_url_en || null,
         image_url_zh: face?.image_url_zh || null, separate_images: Boolean(card?.separate_images),
@@ -209,11 +222,20 @@ export function createApi({ store, vault, scryfall, session, translator, project
     return { results: results.slice(0, 20) };
   });
 
-  get('/api/image', async ({ id, face = '0', lang = 'en' }, signal) => {
-    if (!validId(id) || !['0','1'].includes(face) || !['en','zh'].includes(lang)) return fail(404, '未知卡图');
-    const bytes = await scryfall.getCardImage(id, Number(face), lang, signal);
-    return bytes ? new Response(bytes, { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400' } })
-      : fail(404, '未知卡图');
+  get('/api/image', async ({ id, set, cn, face = '0', lang, name }, signal) => {
+    if (!['0','1'].includes(face)) return fail(404, '未知卡图');
+    const headers = { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400' };
+    let bytes;
+    if (id !== undefined) {
+      lang ??= 'en';
+      if (!validId(id) || !['en','zh'].includes(lang)) return fail(404, '未知卡图');
+      bytes = await scryfall.getCardImage(id, Number(face), lang, signal);
+    } else if (printingFields(set, cn, lang || '')) {
+      const result = await scryfall.getPrintingImage(set, cn, lang || '', Number(face), { expectedName: name || '', signal });
+      bytes = result?.bytes;
+      if (result?.fallback) headers['X-Printing-Lang-Fallback'] = result.resolvedLang;
+    }
+    return bytes ? new Response(bytes, { headers }) : fail(404, '未知卡图');
   });
   get('/api/health', () => ({ ok: true, ...vaultStatus(), catalog_count: scryfall.catalog.names.length,
     vault_dict_count: vault.dictionary.length, translator_configured: translator.configured,

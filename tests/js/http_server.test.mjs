@@ -117,3 +117,27 @@ test('焦点事件校验项目、Host 和令牌，广播成功后可关闭活跃
   assert.ok(session.getFocus().updatedAt > 0);
   assert.deepEqual(new SessionMentions(cache, 'aaaa', session.id).getFocus(), session.getFocus());
 });
+
+test('版本图使用既有本地鉴权、编号解码与实际回退语言头', async t => {
+  const args = [];
+  const scryfall = {async getPrintingImage(...params) {
+    args.push(params);
+    return { bytes:Buffer.from([3,4]), resolvedLang:'en', fallback:params[2] === 'zhs' };
+  }};
+  const http = await startHttp({projectId:'aaaa',api:createApi({scryfall})});
+  t.after(() => http.server.close());
+  const page = await (await fetch(http.baseUrl)).text();
+  const headers = {'X-Viewer-Token':page.match(/name="viewer-token" content="([^"]+)"/)[1]};
+  const url = http.baseUrl + '/api/image?' + new URLSearchParams({set:'cmm',cn:'123★',name:'Front',face:'1'});
+  assert.equal((await fetch(url)).status,403);
+  for (const lang of ['zhs','']) {
+    const res = await fetch(url+'&lang='+lang,{headers});
+    assert.equal(res.status,200);
+    assert.equal(res.headers.get('content-type'),'image/jpeg');
+    assert.equal(res.headers.get('X-Printing-Lang-Fallback'),lang ? 'en' : null);
+    assert.deepEqual([...new Uint8Array(await res.arrayBuffer())],[3,4]);
+    const [set,cn,language,face,options] = args.at(-1);
+    assert.deepEqual([set,cn,language,face,options.expectedName],['cmm','123★',lang,1,'Front']);
+    assert.ok(options.signal instanceof AbortSignal);
+  }
+});

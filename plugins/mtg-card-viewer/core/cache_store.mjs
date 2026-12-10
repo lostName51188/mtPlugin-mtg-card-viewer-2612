@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 export const DAY = 86400000;
 export const validId = id => typeof id === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id);
 export const validHash = key => typeof key === 'string' && /^[\da-f]{40}$/i.test(key);
+export const printingKey = (set, cn, lang) => createHash('sha1').update([set, cn, lang].join('|')).digest('hex');
 const digest = name => createHash('sha1').update(name.toLowerCase()).digest('hex');
 
 function atomicWrite(path, data) {
@@ -35,6 +36,7 @@ export class CacheStore {
     this.dir = dir;
     this.imageLimit = imageLimit;
     this.imageUrlById = new Map();
+    this.printingImageUrlByKey = new Map();
     this.metaByName = new Map();
     this.fullNameByFront = new Map();
     this.scanned = false;
@@ -133,6 +135,27 @@ export class CacheStore {
     if (!validId(id) || ![0, 1].includes(face) || !['en', 'zh'].includes(lang)) return null;
     if (!this.imageUrlById.has(id)) this.scanCards();
     return this.imageUrlById.get(id)?.[lang]?.[face] || null;
+  }
+
+  readPrinting(key) {
+    if (!validHash(key)) throw new Error('无效的版本缓存键');
+    if (!this.printingImageUrlByKey.has(key)) {
+      const record = readJson(join(this.dir, 'printings', key + '.json'));
+      if (record) this.printingImageUrlByKey.set(key, record);
+    }
+    return this.printingImageUrlByKey.get(key);
+  }
+
+  writePrinting(key, record) {
+    const previous = this.readPrinting(key);
+    for (const face of [0, 1]) {
+      if (previous?.images?.[face] !== record.images?.[face]) {
+        rmSync(join(this.dir, 'images', 'print_' + key + '_' + face + '.jpg'), { force: true });
+      }
+    }
+    atomicWrite(join(this.dir, 'printings', key + '.json'), JSON.stringify(record));
+    this.printingImageUrlByKey.set(key, record);
+    return record;
   }
 
   readImage(key) {

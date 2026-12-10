@@ -75,7 +75,7 @@ const balaGed = {
 
 // Run the shipped browser script with an in-memory card response and no polling timer.
 async function viewer(card, vault = {}, {
-  getCard = () => card, getRulings = assert.fail,
+  getCard = () => card, getRulings = assert.fail, getImage = assert.fail,
   mentions = [], getMentions = searchParams => ({
     cards: mentions, conversationId: searchParams.get('conversationId') || '', etag: 'v1',
   }),
@@ -122,6 +122,7 @@ async function viewer(card, vault = {}, {
       requests.push({ pathname, query: Object.fromEntries(searchParams), init });
       if (responseStatus === 409) return {ok:false,status:409,json:()=>({error:'项目冲突'})};
       if (pathname === '/api/events') return events(init);
+      if (pathname === '/api/image') return getImage(searchParams);
       searchParams.set('conversationId', conversationId);
       const data = pathname === '/api/mentions/extract' ? extract(JSON.parse(init.body)) :
         pathname === '/api/stock' ? vault : pathname === '/api/rulings' ? await getRulings(searchParams.get('id')) :
@@ -696,4 +697,21 @@ test('嵌入查牌面板传会话参数，图片可使用只提供字节的独�
   assert.equal(images.length,1);
   assert.match(ui.byId('art').src,/^blob:/);
   await ui.displayArt(null);
+});
+
+test('单卡资产按位置显示版本、剩余张数与未绑定在途，默认展示登记版本并可翻面', async () => {
+  const row = {qty:4,printings:[{qty:2,set_code:'cmm',collector_number:'123★',lang:'zhs',finish:'foil'}]};
+  const vault = {found:true,own_deck_cards:[{...row,physical_status:'genuine'}],binder_items:[row],idle_proxies:[row],
+    friend_deck_cards:[],precon_maybe_items:[],in_transit_items:[{qty:3,target_deck_id:null},{qty:8,target_deck_id:'01'}],
+    unbound_transit_printings:row.printings};
+  const ui = await viewer(balaGed,vault,{getImage:() => new Response('image')});
+  const contents = node => [node.textContent,...node.children.flatMap(contents)];
+  const texts = contents(ui.byId('assets'));
+  assert.equal(texts.filter(s=>s==='CMM #123★ · 简中 · 闪 ×2').length,4);
+  assert.equal(texts.filter(s=>s==='其余 2 张未指定版本').length,3);
+  assert.ok(texts.includes('其余 1 张未指定版本'));
+  assert.equal(ui.byId('art-printing').hidden,false);
+  ui.flip();
+  assert.deepEqual(ui.requests.filter(r=>r.pathname==='/api/image').map(r=>[r.query.set,r.query.cn,r.query.face]),
+    [['cmm','123★','0'],['cmm','123★','1']]);
 });

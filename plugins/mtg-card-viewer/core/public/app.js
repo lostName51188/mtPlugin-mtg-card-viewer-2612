@@ -138,6 +138,22 @@ async function poll(listOnly = false) {
   }
 }
 
+function printingLabel(p) {
+  const language = { en:'英', zhs:'简中', zht:'繁中', ja:'日' }[p.lang] || p.lang;
+  const finish = { nonfoil:'平', foil:'闪', etched:'蚀刻闪', glossy:'亮面' }[p.finish] || p.finish;
+  return [p.set_code.toUpperCase() + ' #' + p.collector_number, language, finish].filter(Boolean).join(' · ');
+}
+
+function showPrintings(node, rows = [], qty) {
+  let remaining = qty;
+  for (const p of rows) {
+    node.append(el('span', printingLabel(p) + ' ×' + p.qty, 'printing-detail'));
+    remaining -= p.qty;
+  }
+  if (remaining > 0) node.append(el('span', '其余 ' + remaining + ' 张未指定版本', 'printing-detail'));
+  return node;
+}
+
 function assets() {
   const box = $('assets');
   box.replaceChildren();
@@ -159,19 +175,23 @@ function assets() {
   const join = values => values.filter(Boolean).join(' · ');
   const deck = r => {
     const node = el('p', join([r.deck_id, r.deck_title || r.deck_short_name, r.deck_author,
-      r.role === 'commander' ? '指挥官' : '主牌', r.collector_number]), 'asset');
+      r.role === 'commander' ? '指挥官' : '主牌', r.qty + ' 张', r.collector_number]), 'asset');
     node.append(badge(states[r.physical_status] || r.physical_status, r.physical_status));
     return node;
   };
-  group('我的套牌', vault.own_deck_cards, deck);
+  group('我的套牌', vault.own_deck_cards, r => showPrintings(deck(r), r.printings, r.qty));
   group('卡本现货', vault.binder_items, r => {
     const node = el('p', join([r.qty + (r.qty_at_least ? '+' : '') + ' 张', r.bucket, r.collector_number, r.source, r.notes]), 'asset');
     node.append(badge(r.qty_verified ? '已核' : '待核', r.qty_verified ? 'owned' : 'unverified'));
-    return node;
+    return showPrintings(node, r.printings, r.qty);
   });
   group('朋友套牌（仅参考，不计入持有）', vault.friend_deck_cards, deck, true);
-  group('闲置代牌', vault.idle_proxies, r => el('p', join([r.qty + ' 张', r.status_label, r.notes]), 'asset'));
+  group('闲置代牌', vault.idle_proxies, r => showPrintings(el('p', join([r.qty + ' 张', r.status_label, r.notes]), 'asset'), r.printings, r.qty));
   group('在途（ordered）', vault.in_transit_items, r => el('p', join([r.qty + ' 张', r.status_label, r.target_deck_id, r.note]), 'asset'));
+  const unboundQty = vault.in_transit_items.filter(r => r.target_deck_id == null).reduce((n,r) => n + r.qty, 0);
+  if (unboundQty || vault.unbound_transit_printings?.length) {
+    box.append(showPrintings(el('p', '未绑定套牌的在途版本', 'asset'), vault.unbound_transit_printings, unboundQty));
+  }
   group('预组可能清单', vault.precon_maybe_items, r => badge('可能存在（预组：' + r.precon_sources + '）', 'precon_maybe'));
 }
 
@@ -328,7 +348,13 @@ async function displayArt(src) {
     const blob = response.blob ? await response.blob() : new Blob([await response.arrayBuffer()]);
     if (artRequest === src) $('art').src = artObject = URL.createObjectURL(blob);
   } catch {
-    if (artRequest === src) { artRequest = null; $('zoom').hidden = true; }
+    if (artRequest === src) {
+      artRequest = null;
+      if (artLang === 'printing' && card?.faces[face]?.image_url_en && src !== card.faces[face].image_url_en) {
+        artLang = 'en';
+        renderDetail();
+      } else $('zoom').hidden = true;
+    }
   }
 }
 function renderDetail() {
@@ -351,13 +377,19 @@ function renderDetail() {
   const legality = card?.commander_legal;
   if (legality) traits.append(badge(({ legal: 'EDH 合法', banned: 'EDH 禁牌' })[legality] || 'Commander · ' + legality));
   if (vault.is_game_changer || card?.is_game_changer) traits.append(badge('GC', 'gc'));
-  const img = f?.['image_url_' + artLang];
+  const p = [...(vault.own_deck_cards || []), ...(vault.binder_items || []), ...(vault.idle_proxies || [])]
+    .find(row => row.printings?.length)?.printings[0] || vault.unbound_transit_printings?.[0];
+  const versionImage = p && '/api/image?' + new URLSearchParams({ set: p.set_code, cn: p.collector_number,
+    lang: p.lang || '', face, name: p.en_name || card?.en_name || selected });
+  $('art-printing').hidden = !versionImage;
+  const selectedArt = artLang === 'printing' && !versionImage ? 'en' : artLang;
+  const img = selectedArt === 'printing' ? versionImage : f?.['image_url_' + selectedArt];
   $('zoom').hidden = !img;
   void displayArt(img);
-  if (img) { $('art').alt = f.name + (artLang === 'zh' ? ' 中文卡图' : ' 英文卡图'); }
+  if (img) $('art').alt = (f?.name || selected) + ({ printing:' 牌册版本卡图', zh:' 中文卡图', en:' 英文卡图' })[selectedArt];
   $('art-en').disabled = !f?.image_url_en;
   $('art-zh').disabled = !f?.image_url_zh;
-  for (const lang of ['en','zh']) $('art-' + lang).setAttribute('aria-pressed', String(lang === artLang));
+  for (const lang of ['printing','en','zh']) $('art-' + lang).setAttribute('aria-pressed', String(lang === selectedArt));
   $('flip').hidden = !card?.separate_images;
   const external = $('external');
   external.hidden = !card?.scryfall_uri?.startsWith('https://scryfall.com/');
@@ -370,7 +402,7 @@ async function selectCard(name, manual = true, refresh = false) {
   pinned = manual;
   const same = selected === name;
   selected = name;
-  if (!same) { face = 0; mode = 'zh'; artLang = 'en'; resetRulings(); }
+  if (!same) { face = 0; mode = 'zh'; artLang = 'printing'; resetRulings(); }
   card = null;
   // Keep the previous layout in place while the next card loads.
   $('detail').inert = true;
@@ -383,7 +415,7 @@ async function selectCard(name, manual = true, refresh = false) {
     if (rulingsId !== card?.id) resetRulings(card?.id);
     vault = data.vault;
     if (!card?.faces[face]) face = 0;
-    if (!card?.faces[face]?.image_url_zh) artLang = 'en';
+    if (artLang === 'zh' && !card?.faces[face]?.image_url_zh) artLang = 'en';
     $('status').textContent = data.error ? '牌面暂不可用 · ' + data.error : '';
     if (data.error) {
       const retry = el('button', '重试');
@@ -400,10 +432,10 @@ async function selectCard(name, manual = true, refresh = false) {
   }
 }
 
-for (const lang of ['en','zh']) $('art-' + lang).onclick = () => { artLang = lang; renderDetail(); };
+for (const lang of ['printing','en','zh']) $('art-' + lang).onclick = () => { artLang = lang; renderDetail(); };
 $('flip').onclick = () => {
   face = (face + 1) % card.faces.length;
-  if (!card.faces[face].image_url_zh) artLang = 'en';
+  if (artLang === 'zh' && !card.faces[face].image_url_zh) artLang = 'en';
   renderDetail();
 };
 for (const b of document.querySelectorAll('[data-mode]')) b.onclick = () => { mode = b.dataset.mode; rules(); };

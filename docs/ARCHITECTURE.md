@@ -27,6 +27,7 @@
 | --- | --- |
 | 既有实现 | 自动分配两位数字编号，对话聚焦单卡面板。 |
 | Rev 2 | 自动生成不可变短 ID，独立卡表面板按 ID 定位，跨归属变更逐槽结算。 |
+| v1.3.0 | 套牌槽位与库存按副本分配印刷版本。卡表和单卡面板优先取已登记版本图，卡表支持按版本搜索。 |
 | 宿主接入 | 嵌入面板可使用宿主查询服务，并将当前套牌交给浏览器打开。 |
 | Rev 2 修订 | MCP 将一位数字补齐到两位，将字母转为小写，再按规范 ID 去重、生成链接并聚焦套牌。 |
 
@@ -42,8 +43,8 @@
 
 在用户确认的项目根目录执行 `init` 后，引擎管理以下文件：
 
-- `.mtg-vault.json`：项目配置（`schema: "mtg-vault.config.v1"`, `mode: "project"`, `engine_min_version: "3"`）。
-- `.mtg-vault/vault.sqlite3`：权威 SQLite 数据库（Schema v3，`decks.note_filename`）。读取和回滚逐表核对 v3 的全部列名，回滚在删除当前数据前完成核对。旧版备份允许已知旧列名与缺列默认值。
+- `.mtg-vault.json`：项目配置（`schema: "mtg-vault.config.v1"`, `mode: "project"`, `engine_min_version: "4"`）。
+- `.mtg-vault/vault.sqlite3`：权威 SQLite 数据库（Schema v4，upstream）。引擎在读取、写入和回滚前核对表、列与库的来源标记。
 - `.mtg-vault/backups/`：本机写前快照目录（最多保留最近 50 份，建议 `.gitignore`，仅承担本机撤销 `rollback`）。
 - `vault/我的牌册.md`、`vault/套牌总览.md`、`vault/套牌/*.md`：标准 Markdown 只读投影。
 - `dk_<8hex>_*.txt`、历史 `NN_*.txt` 与 `deck_lists.py`（`DECK_REGISTRY`）：面向套牌文本交换与可选 Commander Spellbook 战术同步的机器生成牌表及登记表。
@@ -53,9 +54,10 @@
 - **跨机器与完整灾备**：将 `.mtg-vault.json`、`.mtg-vault/vault.sqlite3`、`vault/` 与套牌 `.txt` 提交进项目的 Git 仓库（写入前先 `git pull`，提交前确认 `checkpoint` 清理 `-wal`）。
 - **本机误操作撤销**：使用 `backup list` 与 `rollback <backup_id> --sync` 从 `.mtg-vault/backups/` 还原。
 
-## Schema 演进与兼容性（v3）
+## Schema v4 与显式迁移
 
-- `SCHEMA_VERSION = "3"`、`ENGINE_VERSION = 3`：将历史表列升级为 `decks.note_filename`，并记录 `initialized_at`。
-- 写命令在 `BEGIN IMMEDIATE` 事务内、对旧库先完成 `before` 快照与预写备份后幂等执行 `ensure_schema()`，并在 `restore()` 还原旧版备份时通过 `LEGACY_COLUMN_ALIASES` 自动做列名映射且重跑 `ensure_schema()`。
-- 只读命令遇到未升级的 v1/v2 库时自动在内存副本完成迁移，不触碰磁盘。
-- 历史 `deck_layout_mode` 枚举值保留以保证既有数据兼容，后续版本可平滑演进。
+`card_printings` 用英文名、系列和收藏编号标识印刷版本。`deck_card_printings` 按槽位与角色分配副本，`item_printings` 按卡本、闲置代牌或未绑定在途分配副本。语言、工艺和数量随分配记录。面板把所在位置的总张数减去已分配的张数，显示剩余数量。纯英文牌表保持原格式。
+
+`mtg_vault_status` 返回磁盘原始版本和迁移标记。官方 v1 至 v3 可通过内存副本读取，写入前需要显式迁移。使用 `doctor` 只读诊断，运行 `schema migrate --dry-run` 预览。支持的社区 `3-local` 结构也可通过预检迁入。使用 `--apply` 后可在 `.mtg-vault/migrations/` 找到迁移前备份。迁移回执的 `restore_steps` 列出核对哈希以及恢复数据库、配置的步骤。
+
+版本图与普通卡图共用本地鉴权的 `GET /api/image`。版本查询以 `set`、`cn`、`lang`、`face` 与英文牌名定位，先查指定语言，再于 404 时查同一印刷的默认语言。发生回退时，响应头 `X-Printing-Lang-Fallback` 给出实际语言。版本元数据按系列、编号及请求语言独立缓存 30 天，未找到或牌名不符缓存 24 小时。版本图与普通图共用 500 MB 图片缓存。

@@ -128,3 +128,6 @@ dialog::backdrop { background:#071613bb }
 .card-ref { display:inline; font:inherit; padding:0; border:0; color:var(--dv-accent); text-decoration:underline; text-underline-offset:.16em }
 #tactics-body details { padding:.5rem 0; border-top:1px solid var(--dv-line) }
 #tactics-body details > * + * { margin-block-start:.5rem }
+
+.printing-detail { display: block; margin-top: .2em; font-size: .9em; }
+.printing-badge { display: inline-block; margin-inline-start: .4em; padding: 0 .35em; border: 1px solid currentColor; border-radius: .3em; }

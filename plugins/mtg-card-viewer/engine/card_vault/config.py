@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN_VERSION_FALLBACK = "1.2.0"
+PLUGIN_VERSION_FALLBACK = "1.3.0"
 
 
 def _load_plugin_version():

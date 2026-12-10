@@ -62,7 +62,7 @@ function clearImages() {
 }
 function putImage(node, src) {
   if (!node.querySelector('img')) {
-    const img = el('img');
+    const img = el('img', '', node.className === 'list-card' ? 'preview' : '');
     img.alt = '';
     img.src = src;
     node.append(img);
@@ -82,6 +82,7 @@ async function fetchImage(src, controller) {
 function pumpImages() {
   if (modal.open || hiddenPage) return;
   for (const node of nearby) {
+    if (failed.has(node.dataset.src)) node.dataset.src = node.dataset.fallback || '';
     const src = node.dataset.src;
     if (!node.isConnected || !src || failed.has(src)) continue;
     if (images.has(src)) putImage(node, images.get(src));
@@ -94,7 +95,8 @@ function pumpImages() {
 }
 function matches(c) {
   const search = $('search').value.trim().toLowerCase(), color = $('color').value;
-  if (search && ![c.en_name,c.zh_name,c.collector_number].some(s => s?.toLowerCase().includes(search))) return false;
+  if (search && ![c.en_name,c.zh_name,c.collector_number,
+    ...(c.printings || []).flatMap(p => [p.set_code,p.collector_number,p.lang,p.finish,printingLabel(p)])].some(s => s?.toLowerCase().includes(search))) return false;
   if ($('category').value && c.note_section_label !== $('category').value) return false;
   if ($('physical').value && c.physical_status !== $('physical').value) return false;
   if (color && !c.color_identity?.includes(color)) return false;
@@ -115,31 +117,37 @@ function grouped(cards, group) {
 function cardButton(c) {
   const visual = modeView === 'visual';
   const b = el('button', '', visual ? 'tile' : 'list-card');
-  b.onclick = () => openCard(c.en_name);
+  b.onclick = () => openCard(c.en_name, false, c);
   const tags = [states[c.physical_status], c.is_game_changer ? 'GC' : '', c.collector_number].filter(Boolean);
+  const printings = c.printings || [];
+  const picture = visual ? el('span', '', 'picture') : b;
+  const preferred = c.printing_image_url || c.image_url_en;
+  picture.dataset.src = (failed.has(preferred) ? c.image_url_en : preferred) || '';
+  picture.dataset.fallback = c.image_url_en || '';
   if (visual) {
-    const picture = el('span', '', 'picture');
     const stub = el('span', '', 'placeholder');
     stub.append(el('strong', c.zh_name || c.en_name), el('span', c.mana_cost), el('small', c.note_section_label));
     picture.append(stub);
-    picture.dataset.src = c.image_url_en || '';
     b.append(picture);
-    if (images.has(c.image_url_en)) putImage(picture, images.get(c.image_url_en));
+    const src = images.get(picture.dataset.src);
+    if (src) putImage(picture, src);
     observer.observe(picture);
   } else {
     b.append(el('span', c.qty + '×', 'qty'));
     b.onpointerenter = b.onfocus = () => {
-      const src = images.get(c.image_url_en);
-      if (!src || b.querySelector('.preview')) return;
-      const img = el('img', '', 'preview');
-      img.src = src; img.alt = ''; b.append(img);
+      nearby.add(b);
+      pumpImages();
     };
+    b.onpointerleave = b.onblur = () => nearby.delete(b);
   }
   b.append(el('strong', c.zh_name || c.en_name, 'card-name'));
   if (!visual) b.append(el('span', c.mana_cost));
   b.append(el('span', c.zh_name ? c.en_name : '', 'en'));
   if (visual) tags.unshift(c.qty + '×', c.mana_cost);
-  b.append(el('span', tags.filter(Boolean).join(' · '), 'meta'));
+  const meta = el('span', tags.filter(Boolean).join(' · '), 'meta');
+  if (printings.length) meta.append(el('span', printingLabel(printings[0]) +
+    (printings.length > 1 ? ' +' + (printings.length - 1) : ''), 'printing-badge'));
+  b.append(meta);
   return b;
 }
 const tileNodes = new Map();
@@ -188,7 +196,7 @@ function drawOverview() {
   $('ownership-label').textContent = d.is_owner_deck ? '本人套牌' : '牌友套牌';
   $('byline').textContent = [d.author, d.colors, d.bracket, d.group_tag].filter(Boolean).join(' · ');
   $('commanders').replaceChildren(...data.cards.filter(c => c.role === 'commander').map(c => {
-    const b = el('button', '主将 · ' + (c.zh_name || c.en_name)); b.onclick = () => openCard(c.en_name); return b;
+    const b = el('button', '主将 · ' + (c.zh_name || c.en_name)); b.onclick = () => openCard(c.en_name, false, c); return b;
   }));
   const metrics = [['总张数',s.total_cards],['地牌（含 MDFC）',s.land_count],['GC',s.gc_count]];
   if (d.is_owner_deck) metrics.push(['代牌',s.proxy_count],['在途',s.in_transit_count]);
@@ -385,7 +393,7 @@ function resetFilters() {
   filter = 'all'; manaFilter = ''; $('category').value = ''; $('physical').value = ''; $('color').value = ''; $('search').value = '';
 }
 const delays = [1500,3000,6000,6000,6000];
-const metadataFields = ['card_id','image_url_en','image_url_zh','cmc','zh_name'];
+const metadataFields = ['printing_image_url_back','separate_images','card_id','image_url_en','image_url_zh','cmc','zh_name'];
 function enrich(seq, result, attempt = 0) {
   const pending = (result.prefetching || result.missing_meta_count > 0) && attempt < delays.length;
   $('deck-status').textContent = pending ? '正在补齐卡图元数据…' : result.missing_meta_count ? '部分卡图暂无元数据' : '';
@@ -394,11 +402,11 @@ function enrich(seq, result, attempt = 0) {
     try {
       const next = await api('deck', { id: data.deck.deck_id });
       if (seq !== deckSeq) return;
-      const byName = new Map(next.cards.map(c => [c.en_name, c]));
+      const byName = new Map(next.cards.map(c => [c.role + ':' + c.en_name, c]));
       const retired = new Set();
       let redraw = false, renamed = false;
       for (const c of data.cards) {
-        const updated = byName.get(c.en_name);
+        const updated = byName.get(c.role + ':' + c.en_name);
         if (!updated || !metadataFields.some(key => c[key] !== updated[key])) continue;
         const tile = tileNodes.get(c);
         const picture = tile?.querySelector('.picture');
@@ -406,9 +414,14 @@ function enrich(seq, result, attempt = 0) {
         if (c.image_url_en !== updated.image_url_en) {
           if (c.image_url_en) retired.add(c.image_url_en);
           failed.delete(updated.image_url_en);
-          picture?.querySelector('img')?.remove();
-          tile?.querySelector('.preview')?.remove();
-          if (picture) picture.dataset.src = updated.image_url_en || '';
+          const target = picture || tile;
+          if (target) {
+            target.dataset.fallback = updated.image_url_en || '';
+            if (!c.printing_image_url || failed.has(c.printing_image_url)) {
+              target.querySelector('img')?.remove();
+              target.dataset.src = target.dataset.fallback;
+            }
+          }
         }
         if (c.zh_name !== updated.zh_name) {
           renamed = true;
@@ -420,7 +433,7 @@ function enrich(seq, result, attempt = 0) {
           }
         }
         if ($('group').value === 'mana' && bucket(c) !== bucket(updated)) redraw = true;
-        for (const key of metadataFields) c[key] = updated[key];
+        for (const key of metadataFields) if (key in updated || key in c) c[key] = updated[key];
         if (matched !== matches(c)) redraw = true;
       }
       for (const c of data.cards) retired.delete(c.image_url_en);
@@ -481,6 +494,22 @@ async function loadDecks(wanted = params('deck')) {
     $('deck-status').textContent = result.vault_initialized ? '项目中暂无套牌。' : '项目尚未建册。';
   } catch (e) { if (seq === listSeq) $('deck-status').textContent = e.message; }
 }
+function printingLabel(p) {
+  const language = { en:'英', zhs:'简中', zht:'繁中', ja:'日' }[p.lang] || p.lang;
+  const finish = { nonfoil:'平', foil:'闪', etched:'蚀刻闪', glossy:'亮面' }[p.finish] || p.finish;
+  return [p.set_code.toUpperCase() + ' #' + p.collector_number, language, finish].filter(Boolean).join(' · ');
+}
+
+function showPrintings(node, rows = [], qty) {
+  let remaining = qty;
+  for (const p of rows) {
+    node.append(el('span', printingLabel(p) + ' ×' + p.qty, 'printing-detail'));
+    remaining -= p.qty;
+  }
+  if (remaining > 0) node.append(el('span', '其余 ' + remaining + ' 张未指定版本', 'printing-detail'));
+  return node;
+}
+
 function assets() {
   const box = $('assets');
   box.replaceChildren();
@@ -506,15 +535,19 @@ function assets() {
     node.append(badge(states[r.physical_status] || r.physical_status, r.physical_status));
     return node;
   };
-  group('我的套牌', vault.own_deck_cards, deck);
+  group('我的套牌', vault.own_deck_cards, r => showPrintings(deck(r), r.printings, r.qty));
   group('卡本现货', vault.binder_items, r => {
     const node = el('p', join([r.qty + (r.qty_at_least ? '+' : '') + ' 张', r.bucket, r.collector_number, r.source, r.notes]), 'asset');
     node.append(badge(r.qty_verified ? '已核' : '待核', r.qty_verified ? 'owned' : 'unverified'));
-    return node;
+    return showPrintings(node, r.printings, r.qty);
   });
   group('朋友套牌（仅参考，不计入持有）', vault.friend_deck_cards, deck, true);
-  group('闲置代牌', vault.idle_proxies, r => el('p', join([r.qty + ' 张', r.status_label, r.notes]), 'asset'));
+  group('闲置代牌', vault.idle_proxies, r => showPrintings(el('p', join([r.qty + ' 张', r.status_label, r.notes]), 'asset'), r.printings, r.qty));
   group('在途（ordered）', vault.in_transit_items, r => el('p', join([r.qty + ' 张', r.status_label, r.target_deck_id, r.note]), 'asset'));
+  const unboundQty = vault.in_transit_items.filter(r => r.target_deck_id == null).reduce((n,r) => n + r.qty, 0);
+  if (unboundQty || vault.unbound_transit_printings?.length) {
+    box.append(showPrintings(el('p', '未绑定套牌的在途版本', 'asset'), vault.unbound_transit_printings, unboundQty));
+  }
   group('预组可能清单', vault.precon_maybe_items, r => badge('可能存在（预组：' + r.precon_sources + '）', 'precon_maybe'));
 }
 
@@ -673,7 +706,13 @@ async function displayArt(src) {
     const blob = response.blob ? await response.blob() : new Blob([await response.arrayBuffer()]);
     if (!controller.signal.aborted) $('art').src = artObject = URL.createObjectURL(blob);
   } catch {
-    if (!controller.signal.aborted) { artRequest = null; $('zoom').hidden = true; }
+    if (!controller.signal.aborted) {
+      artRequest = null;
+      if (artLang === 'printing' && card?.faces[face]?.image_url_en && src !== card.faces[face].image_url_en) {
+        artLang = 'en';
+        renderDetail();
+      } else $('zoom').hidden = true;
+    }
   }
 }
 function renderDetail() {
@@ -696,13 +735,16 @@ function renderDetail() {
   const legality = card?.commander_legal;
   if (legality) traits.append(badge(({ legal: 'EDH 合法', banned: 'EDH 禁牌' })[legality] || 'Commander · ' + legality));
   if (vault.is_game_changer || card?.is_game_changer) traits.append(badge('GC', 'gc'));
-  const img = f?.['image_url_' + artLang];
+  const versionImage = face ? selectedSlot?.printing_image_url_back : selectedSlot?.printing_image_url;
+  $('art-printing').hidden = !versionImage;
+  const selectedArt = artLang === 'printing' && !versionImage ? 'en' : artLang;
+  const img = selectedArt === 'printing' ? versionImage : f?.['image_url_' + selectedArt];
   $('zoom').hidden = !img;
   void displayArt(img);
-  if (img) { $('art').alt = f.name + (artLang === 'zh' ? ' 中文卡图' : ' 英文卡图'); }
+  if (img) $('art').alt = (f?.name || selected) + ({ printing:' 牌册版本卡图', zh:' 中文卡图', en:' 英文卡图' })[selectedArt];
   $('art-en').disabled = !f?.image_url_en;
   $('art-zh').disabled = !f?.image_url_zh;
-  for (const lang of ['en','zh']) $('art-' + lang).setAttribute('aria-pressed', String(lang === artLang));
+  for (const lang of ['printing','en','zh']) $('art-' + lang).setAttribute('aria-pressed', String(lang === selectedArt));
   $('flip').hidden = !card?.separate_images;
   const external = $('external');
   const href = safeExternalLink(card?.scryfall_uri, 'scryfall.com');
@@ -713,8 +755,9 @@ function renderDetail() {
 }
 
 
-let navigation = [];
-async function openCard(name, refresh = false) {
+let navigation = [], selectedSlot;
+async function openCard(name, refresh = false, slot) {
+  if (!refresh) selectedSlot = slot || data?.cards.find(c => c.en_name === name);
   const seq = ++modalSeq;
   if (!modal.open) {
     navigation = visible.map(c => c.en_name);
@@ -725,7 +768,7 @@ async function openCard(name, refresh = false) {
   const index = navigation.indexOf(name);
   $('position').textContent = '第 ' + (index + 1) + ' / ' + navigation.length + ' 张';
   $('previous').disabled = index <= 0; $('next').disabled = index >= navigation.length - 1;
-  if (name !== selected || !refresh) { face = 0; mode = 'zh'; artLang = 'en'; resetRulings(); }
+  if (name !== selected || !refresh) { face = 0; mode = 'zh'; artLang = 'printing'; resetRulings(); }
   void displayArt(null);
   selected = name; card = null; $('detail').hidden = true;
   $('status').textContent = '正在读取 ' + name + '…';
@@ -736,7 +779,7 @@ async function openCard(name, refresh = false) {
     const refreshRulings = refresh && rulingsBox.open && card?.id;
     if (rulingsId !== card?.id) resetRulings(card?.id);
     if (!card?.faces[face]) face = 0;
-    if (!card?.faces[face]?.image_url_zh) artLang = 'en';
+    if (artLang === 'zh' && !card?.faces[face]?.image_url_zh) artLang = 'en';
     $('status').textContent = result.error ? '牌面暂不可用 · ' + result.error : '';
     renderDetail(); assets();
     document.querySelector('.info-pane').scrollTop = 0;
@@ -762,10 +805,10 @@ $('stock').onclick = async () => {
     if (seq === modalSeq) { vault = result; assets(); renderDetail(); }
   } catch (e) { if (seq === modalSeq) $('status').textContent = e.message; }
 };
-for (const lang of ['en','zh']) $('art-' + lang).onclick = () => { artLang = lang; renderDetail(); };
+for (const lang of ['printing','en','zh']) $('art-' + lang).onclick = () => { artLang = lang; renderDetail(); };
 $('flip').onclick = () => {
   face = (face + 1) % card.faces.length;
-  if (!card.faces[face].image_url_zh) artLang = 'en';
+  if (artLang === 'zh' && !card.faces[face].image_url_zh) artLang = 'en';
   renderDetail();
 };
 for (const b of document.querySelectorAll('[data-mode]')) b.onclick = () => { mode = b.dataset.mode; rules(); };
