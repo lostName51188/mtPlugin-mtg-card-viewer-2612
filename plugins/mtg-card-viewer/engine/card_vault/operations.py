@@ -723,16 +723,20 @@ def mutate(conn, args, command):
             groups = s.get("printings", [])
             if not isinstance(groups, list):
                 raise ValueError("printings 需要数组")
-            if command == "binder set" and (explicit or groups):
+            requested_qty = positive(qty.rstrip("+"))
+            if explicit:
+                groups = [dict(explicit, qty=requested_qty), *groups]
+            printing_qty = sum(positive(group.get("qty", 1)) for group in groups)
+            if printing_qty > requested_qty:
+                raise VaultError("PRINTING_OVERFLOW", f"{name} 版本合计 {printing_qty} 张，超过本条入册的 {requested_qty} 张")
+            if command == "binder set" and groups:
                 printings.clear(conn, "binder", name)
             old_qty, new_qty = add_binder(
-                conn, name, qty.rstrip("+"), s.get("bucket", args.bucket), s.get("source", args.source),
+                conn, name, requested_qty, s.get("bucket", args.bucket), s.get("source", args.source),
                 s.get("notes", args.notes), verified, s.get("qty_at_least", qty.endswith("+")), args.merge_mode,
                 s.get("cost_or_color", args.cost), replace=command == "binder set",
                 collector_number=None if explicit else spec.get("collector_number"), warnings=args._warnings,
-                recheck_printings=bool(explicit or groups))
-            if explicit:
-                groups = [dict(explicit, qty=qty.rstrip("+")), *groups]
+                recheck_printings=bool(groups))
             if groups:
                 mode = args.merge_mode if command == "binder add" else "add"
                 assign_binder_printings(conn, name, groups, mode, old_qty, new_qty)

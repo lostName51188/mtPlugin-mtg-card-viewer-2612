@@ -138,14 +138,44 @@ def backup(source, p):
         tmp.unlink(missing_ok=True)
     config = p.repo / CONFIG_NAME
     sha = proj.digest(path.read_bytes())
-    instructions = ["停止使用项目牌库的面板与命令。",
-                    f"清除 {p.db}-wal 与 {p.db}-shm（如存在）。",
-                    f"核对 SHA-256 {sha} 后，将 {path} 复制至 {p.db}。"]
     if config.exists():
-        saved_config = path.with_suffix(".mtg-vault.json")
-        proj.atomic(saved_config, config.read_bytes())
-        instructions.append(f"将 {saved_config} 复制至 {config}。")
-    return dict(backup_path=str(path), backup_sha256=sha, restore_steps=instructions)
+        proj.atomic(path.with_suffix(".mtg-vault.json"), config.read_bytes())
+    return backup_receipt(p, path, sha)
+
+
+def backup_receipt(p, path, sha):
+    instructions = ["停止使用项目牌库的面板与命令。",
+                    f"清除 {p.db}-wal 与 {p.db}-shm（如存在）。"]
+    receipt = dict(backup_path=str(path), restore_steps=instructions)
+    if sha is not None:
+        receipt["backup_sha256"] = sha
+        instructions.append(f"核对 SHA-256 {sha} 后，将 {path} 复制至 {p.db}。")
+    else:
+        instructions.insert(0, f"备份 {path} 无法读取，请先恢复读取权限并重新取得 SHA-256，再执行恢复。")
+        instructions.append(f"核对 SHA-256 后，将 {path} 复制至 {p.db}。")
+    saved_config = path.with_suffix(".mtg-vault.json")
+    if saved_config.is_file():
+        instructions.append(f"将 {saved_config} 复制至 {p.repo / CONFIG_NAME}。")
+    return receipt
+
+
+def latest_backup_receipt(p, folder):
+    # The UTC timestamp in the filename preserves creation order across retries.
+    path = max((f for f in folder.glob("pre-v4-*.sqlite3") if not f.is_symlink() and f.is_file()), default=None)
+    if path is None:
+        return {}
+    try:
+        sha = proj.digest(path.read_bytes())
+    except OSError:
+        sha = None
+    receipt = backup_receipt(p, path, sha)
+    saved = path.with_suffix(".projections")
+    for file in sorted(saved.rglob("*")):
+        if file.is_file() and not file.is_symlink():
+            key = file.relative_to(saved).as_posix().replace("/", ":", 1)
+            dest = db.resolve_state_key(key, p)
+            receipt["restore_steps"].append(f"将 {file} 复制至 {dest}。")
+    return receipt
 
 
 def config_change(conn, p):
@@ -307,6 +337,8 @@ def run(p, args):
                     result["reconciled_config" if write else "would_reconcile_config"] = True
                 else:
                     result["already_migrated"] = True
+                if write or not reconcile:
+                    result.update(latest_backup_receipt(p, pending.parent))
                 if not write or not reconcile:
                     return None, result
             else:

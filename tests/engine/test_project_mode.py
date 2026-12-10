@@ -299,7 +299,10 @@ class ProjectTest(unittest.TestCase):
         path.write_bytes(old_config)
         with closing(db.connect(self.database)) as conn:
             conn.execute("UPDATE sync_state SET sha256='' WHERE target_path=?", ("repo:" + CONFIG_NAME,))
-        self.assertTrue(self.call("schema", "migrate", "--apply")["data"]["reconciled_config"])
+        repaired = self.call("schema", "migrate", "--apply")["data"]
+        self.assertTrue(repaired["reconciled_config"])
+        for key in ("backup_path", "backup_sha256", "restore_steps"):
+            self.assertEqual(repaired[key], migrated[key])
         self.audit()
         with patch("card_vault.config.ENGINE_VERSION", 3):
             self.assertIn("升级", str(self.call("status", ok=False)["errors"]))
@@ -407,7 +410,16 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
     def test_migration_retries_after_commit_without_replacing_files(self):
         pending = self.interrupt_migration_at_commit("after")
         self.assertTrue(pending.is_file())
-        self.assertTrue(self.call("schema", "migrate", "--apply")["data"]["already_migrated"])
+        saved, = pending.parent.glob("pre-v4-*.sqlite3")
+        (pending.parent / "pre-v4-20000101T000000000000Z.sqlite3").touch()
+        result = self.call("schema", "migrate", "--apply")["data"]
+        self.assertTrue(result["already_migrated"])
+        self.assertEqual(result["backup_path"], str(saved))
+        self.assertEqual(result["backup_sha256"], hashlib.sha256(saved.read_bytes()).hexdigest())
+        steps = "\n".join(result["restore_steps"])
+        for source in (saved, saved.with_suffix(".mtg-vault.json"),
+                       saved.with_suffix(".projections") / "docs" / "我的牌册.md"):
+            self.assertIn(str(source), steps)
         self.assertFalse(pending.exists())
         self.assertEqual(self.call("sync", "--check")["data"]["changed_files"], [])
         self.audit()

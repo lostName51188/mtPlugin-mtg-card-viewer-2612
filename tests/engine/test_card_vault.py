@@ -311,6 +311,16 @@ class VaultTest(unittest.TestCase):
             printings.assign(conn, ("14", "main"), "Forest", dict(set_code="tst", collector_number="1"), 1)
             self.assertIn("FRIEND_DECK_PRINTING", {r["code"] for r in validate_all(conn)})
 
+    def test_binder_batch_rejects_printings_above_entry_qty(self):
+        for groups in ([dict(set_code="cmm", collector_number="410", qty=2)],
+                       [dict(set_code="cmm", collector_number=cn) for cn in ("410", "411")]):
+            batch = json.dumps([dict(en_name="Forest", qty=1, printings=groups)])
+            for mode in ("add", "max", "keep-verified"):
+                with self.subTest(mode=mode, groups=groups):
+                    error = self.call("binder", "add", "--merge-mode", mode, "--batch-json", batch, ok=False)
+                    self.assertIn("PRINTING_OVERFLOW", error)
+                    self.assertEqual(self.lookup("Forest")["binder_items"], [])
+
     def test_printing_set_remove_batch_and_markdown(self):
         self.call("binder", "set", "Beta", "--qty", "4", "--collector-number", "old note")
         flags = ["--location", "binder", "--set", " CMM ", "--collector-number", "410★", "--lang", "EN"]
