@@ -429,11 +429,18 @@ def atomic(path, data):
         temp.unlink(missing_ok=True)
 
 
-def manifest(folder, vault_id):
+def read_manifest(folder):
     raw = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    if (folder.is_symlink() or raw.get("schema") != 2 or raw.get("database_key") != "self"
-            or raw.get("vault_id") != vault_id or not isinstance(raw.get("files"), list)
+    if (folder.is_symlink() or not isinstance(raw, dict) or raw.get("schema") != 2
+            or raw.get("database_key") != "self" or not isinstance(raw.get("files"), list)
             or not folder.name.endswith("_" + raw["tx_id"])):
+        raise ValueError("备份清单与当前库不匹配")
+    return raw
+
+
+def manifest(folder, vault_id):
+    raw = read_manifest(folder)
+    if raw.get("vault_id") != vault_id:
         raise ValueError("备份清单与当前库不匹配")
     return raw
 
@@ -451,7 +458,7 @@ def backups(paths, vault_id):
     return sorted(matched, key=lambda p: (p/"manifest.json").stat().st_mtime_ns, reverse=True)
 
 
-def backup(paths, before, tx, changes):
+def backup(paths, before, tx, changes, *, init_dirs_before=None):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     folder = paths.backups/(stamp+"_"+tx)
     folder.mkdir(parents=True)
@@ -465,8 +472,10 @@ def backup(paths, before, tx, changes):
             dest.parent.mkdir(parents=True)
             dest.write_bytes(old)
         files.append(dict(key=db.state_key(path, paths), copy=save if old is not None else None, after=digest(new)))
-    (folder/"manifest.json").write_text(json.dumps(dict(schema=2, database_key="self", vault_id=meta(before, "vault_id"), tx_id=tx, files=files),
-                                                   ensure_ascii=False, indent=2), encoding="utf-8")
+    record = dict(schema=2, database_key="self", vault_id=meta(before, "vault_id"), tx_id=tx, files=files)
+    if init_dirs_before is not None:
+        record["init_dirs_before"] = sorted(path.relative_to(paths.docs).as_posix() for path in init_dirs_before)
+    (folder/"manifest.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     return folder
 
 
