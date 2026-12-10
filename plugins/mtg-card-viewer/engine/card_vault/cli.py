@@ -273,34 +273,69 @@ def checkpoint(conn, path):
     return not busy and not (wal.exists() and wal.stat().st_size)
 
 
+def pending_entries(folder, files, p):
+    entries = []
+    seen = set()
+    for f in files:
+        path = db.resolve_state_key(f["key"], p)
+        if f["key"].casefold() in seen or not (f["after"] is None or re.fullmatch("[0-9a-f]{64}", f["after"])):
+            raise ValueError("无效 pending 清单记录")
+        seen.add(f["key"].casefold())
+        old = None
+        if f["copy"] is not None:
+            copy = folder / f["copy"]
+            if not copy.resolve().is_relative_to(folder / "files") or copy.is_symlink():
+                raise ValueError("备份副本路径越界")
+            old = copy.read_bytes()
+        entries.append((path, old, f["after"]))
+    return entries
+
+
+def rollback_pending_entries(entries, operation):
+    for path, old, after in reversed(entries):
+        actual = proj.disk(path)
+        if actual == old:
+            continue
+        if proj.digest(actual) != after:
+            raise ValueError(f"EXTERNAL_DRIFT {operation} {path}")
+        proj.atomic(path, old)
+
+
+def remove_empty_init_dirs(p, dirs_before):
+    for directory in (p.docs/"套牌", p.docs):
+        if directory not in dirs_before and directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
+
+
+def recover_unpublished_init(p):
+    for folder in p.backups.glob("*"):
+        pending = folder/"pending"
+        if not pending.exists():
+            continue
+        try:
+            m = proj.read_manifest(folder)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise ValueError(f"孤立 pending {folder.name}: {exc}") from exc
+        entries = pending_entries(folder, m["files"], p)
+        rollback_pending_entries(entries, "未完成建册")
+        dirs_before = m.get("init_dirs_before")
+        if dirs_before is not None:
+            remove_empty_init_dirs(p, {p.docs / name for name in dirs_before})
+        elif any(path == p.repo / CONFIG_NAME and old is None for path, old, _ in entries):
+            # A legacy init without an existing config also required absent docs.
+            remove_empty_init_dirs(p, set())
+        pending.unlink()
+
+
 def recover(conn, p):
     for folder in proj.backups(p, db.meta(conn, "vault_id")):
         pending = folder/"pending"
         if not pending.exists():
             continue
         m = proj.manifest(folder, db.meta(conn, "vault_id"))
-        entries = []
-        seen = set()
-        for f in m["files"]:
-            path = db.resolve_state_key(f["key"], p)
-            if f["key"].casefold() in seen or not (f["after"] is None or re.fullmatch("[0-9a-f]{64}", f["after"])):
-                raise ValueError("无效 pending 清单记录")
-            seen.add(f["key"].casefold())
-            old = None
-            if f["copy"] is not None:
-                copy = folder / f["copy"]
-                if not copy.resolve().is_relative_to(folder / "files") or copy.is_symlink():
-                    raise ValueError("备份副本路径越界")
-                old = copy.read_bytes()
-            entries.append((path, old, f["after"]))
+        entries = pending_entries(folder, m["files"], p)
         if not db.one(conn, "SELECT seq FROM audit_log WHERE tx_id=? LIMIT 1", (m["tx_id"],)):
-            for path, old, after in reversed(entries):
-                actual = proj.disk(path)
-                if actual == old:
-                    continue
-                if proj.digest(actual) != after:
-                    raise ValueError(f"EXTERNAL_DRIFT 未完成事务 {path}")
-                proj.atomic(path, old)
+            rollback_pending_entries(entries, "未完成事务")
         pending.unlink()
 
 
@@ -332,8 +367,12 @@ def prepare_color_sync(a, p):
         proj.atomic(a.saved_json, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode())
 
 
+def init_database_exists(p):
+    return p.db.exists() or (p.repo / DEFAULT_CONFIG["db"]).exists()
+
+
 def check_init_destination(a, p):
-    if p.db.exists() or (p.repo / ".mtg-vault/vault.sqlite3").exists():
+    if init_database_exists(p):
         raise ValueError("项目数据库已存在")
     if not (p.repo/CONFIG_NAME).exists() and (any((p.repo/n).exists() for n in ("deck_lists.py", "vault"))
             or p.docs.exists() or any(p.repo.glob("dk_*_*.txt")) or any(p.repo.glob("[0-9][0-9]_*.txt"))):
@@ -377,10 +416,10 @@ def run(a):
     if cmd == "deck import":
         from .deck_input import prepare_import
         prepare_import(a, p)
-    if cmd == "init":
-        check_init_destination(a, p)
     with db.lock(p, write):
         if cmd == "init":
+            if write and not init_database_exists(p):
+                recover_unpublished_init(p)
             check_init_destination(a, p)
         creating = write and not p.db.exists()
         # Build a new vault on the destination volume. A rejected import must
@@ -468,9 +507,7 @@ def transaction(conn, prior, p, a, write, publication=None):
                 raise ValueError("EXTERNAL_DRIFT 中断恢复 "+str(path))
             proj.atomic(path, old)
         if cmd == "init":
-            for directory in (p.docs/"套牌", p.docs):
-                if directory not in dirs_before and directory.is_dir() and not any(directory.iterdir()):
-                    directory.rmdir()
+            remove_empty_init_dirs(p, dirs_before)
         if folder:
             (folder/"pending").unlink(missing_ok=True)
     try:
@@ -542,7 +579,7 @@ def transaction(conn, prior, p, a, write, publication=None):
         if not write:
             conn.rollback()
             return None, dict(result, dry_run=True)
-        folder = proj.backup(p, prior, tx, changes)
+        folder = proj.backup(p, prior, tx, changes, init_dirs_before=dirs_before if cmd == "init" else None)
         result["backup_id"] = folder.name
         (folder/"pending").touch()
         for path, (old, new) in changes.items():
