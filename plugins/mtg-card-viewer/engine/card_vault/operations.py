@@ -42,7 +42,8 @@ def item(conn, table, name):
 
 
 def add_binder(conn, name, qty=1, bucket="", source="", notes="", verified=None, at_least=False,
-               merge_mode="add", cost="", replace=False, collector_number=None, warnings=None):
+               merge_mode="add", cost="", replace=False, collector_number=None, warnings=None,
+               recheck_printings=False):
     qty = positive(qty)
     if verified is not None and verified not in (True, False):
         raise ValueError("核验状态须为布尔值")
@@ -57,7 +58,8 @@ def add_binder(conn, name, qty=1, bucket="", source="", notes="", verified=None,
     if merge_mode not in ("add", "keep-verified", "max") or bucket not in BUCKETS:
         raise ValueError("无效合并策略或卡本分区")
     if old and not replace:
-        keep = verified is False and old["qty_verified"] and merge_mode == "keep-verified"
+        preserve_count = verified is False or (verified is None and recheck_printings)
+        keep = preserve_count and old["qty_verified"] and merge_mode == "keep-verified"
         if keep:
             qty = old["qty"]
         elif merge_mode == "max":
@@ -88,6 +90,34 @@ def add_binder(conn, name, qty=1, bucket="", source="", notes="", verified=None,
     if replace:
         printings.trim_to_cap(conn, "binder", name, qty, warnings if warnings is not None else [])
     conn.execute("DELETE FROM precon_maybe_items WHERE en_name=?", (name,))
+    return old.get("qty", 0), qty
+
+
+def assign_binder_printings(conn, name, groups, merge_mode, old_qty, new_qty):
+    if merge_mode == "add":
+        for group in groups:
+            printings.assign(conn, "binder", name, group, positive(group.get("qty", 1)))
+        return
+
+    added_qty = new_qty - old_qty
+    rows = printings.allocations(conn, "binder", name)
+    existing = {tuple(row[k] for k in printings.ATTRS): row["qty"] for row in rows}
+    remaining = added_qty if added_qty else new_qty - sum(existing.values())
+    for group in groups:
+        qty = positive(group.get("qty", 1))
+        attrs = printings.attributes(group)
+        key = tuple(attrs[k] for k in printings.ATTRS)
+        if not added_qty and key in existing:
+            continue
+        if added_qty and merge_mode == "max":
+            # A batch can split the requested total for one printing across groups.
+            matched = min(qty, existing.get(key, 0))
+            existing[key] = existing.get(key, 0) - matched
+            qty -= matched
+        qty = min(qty, remaining)
+        if qty:
+            printings.assign(conn, "binder", name, group, qty)
+            remaining -= qty
 
 
 def update(conn, table, values, where, params):
@@ -695,15 +725,17 @@ def mutate(conn, args, command):
                 raise ValueError("printings 需要数组")
             if command == "binder set" and (explicit or groups):
                 printings.clear(conn, "binder", name)
-            add_binder(conn, name, qty.rstrip("+"), s.get("bucket", args.bucket), s.get("source", args.source),
-                       s.get("notes", args.notes), verified, s.get(
-                           "qty_at_least", qty.endswith("+")), args.merge_mode,
-                       s.get("cost_or_color", args.cost), replace=command == "binder set",
-                       collector_number=None if explicit else spec.get("collector_number"), warnings=args._warnings)
+            old_qty, new_qty = add_binder(
+                conn, name, qty.rstrip("+"), s.get("bucket", args.bucket), s.get("source", args.source),
+                s.get("notes", args.notes), verified, s.get("qty_at_least", qty.endswith("+")), args.merge_mode,
+                s.get("cost_or_color", args.cost), replace=command == "binder set",
+                collector_number=None if explicit else spec.get("collector_number"), warnings=args._warnings,
+                recheck_printings=bool(explicit or groups))
             if explicit:
-                printings.assign(conn, "binder", name, explicit, positive(qty.rstrip("+")))
-            for group in groups:
-                printings.assign(conn, "binder", name, group, positive(group.get("qty", 1)))
+                groups = [dict(explicit, qty=qty.rstrip("+")), *groups]
+            if groups:
+                mode = args.merge_mode if command == "binder add" else "add"
+                assign_binder_printings(conn, name, groups, mode, old_qty, new_qty)
         return
     if command in ("precon add", "proxy add"):
         name = register(conn, args.card, bucket=getattr(args, "bucket", ""),

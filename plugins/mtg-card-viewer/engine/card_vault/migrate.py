@@ -1,11 +1,12 @@
 """Explicit project schema migration and protected pre-migration snapshots."""
+import base64
 import json
 import os
 import re
 import sqlite3
 import tempfile
 import uuid
-from contextlib import closing
+from contextlib import ExitStack, closing
 from copy import copy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -162,9 +163,53 @@ def config_change(conn, p):
     return {path: (old, new)}
 
 
-def apply(p, args, current, result):
+def save_pending(pending, conn, p, tx, changes):
+    files = []
+    for path, (old, new) in changes.items():
+        if old != new:
+            files.append(dict(key=db.state_key(path, p), after=proj.digest(new),
+                              before=None if old is None else base64.b64encode(old).decode("ascii")))
+    journal = dict(tx_id=tx, vault_id=db.meta(conn, "vault_id"), files=files)
+    proj.atomic(pending, json.dumps(journal).encode())
+
+
+def checkpoint(conn, pending, result):
+    if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+        result.setdefault("warnings", []).append("WAL_NOT_CHECKPOINTED")
+    else:
+        pending.unlink()
+
+
+def recover_pending(pending, conn, p, result):
+    journal = json.loads(pending.read_bytes())
+    info = origin(conn)
+    if journal["vault_id"] != db.meta(conn, "vault_id"):
+        raise ValueError("迁移 pending 清单与当前库不匹配")
+    if "audit_log" in info["tables"] and conn.execute(
+            "SELECT 1 FROM audit_log WHERE tx_id=? AND command='schema migrate'", (journal["tx_id"],)).fetchone():
+        checkpoint(conn, pending, result)
+        return
+    config = p.repo / CONFIG_NAME
+    config_key = db.state_key(config, p)
+    tracked = db.load_state(conn, p) if any(f["key"] != config_key for f in journal["files"]) else {}
+    restore = []
+    for entry in journal["files"]:
+        path = db.resolve_state_key(entry["key"], p)
+        old = None if entry["before"] is None else base64.b64decode(entry["before"], validate=True)
+        if path != config and (path not in tracked or proj.digest(old) != tracked[path]):
+            raise ValueError(f"迁移 pending 副本与登记投影不匹配 {path}")
+        actual = proj.disk(path)
+        if actual != old:
+            if proj.digest(actual) != entry["after"]:
+                raise ValueError(f"EXTERNAL_DRIFT 未完成迁移 {path}")
+            restore.append((path, old))
+    for path, old in reversed(restore):
+        proj.atomic(path, old)
+    pending.unlink()
+
+
+def apply(p, args, current, result, pending):
     tx = uuid.uuid4().hex
-    applied = []
     with closing(db.connect(p.db)) as conn:
         conn.execute("PRAGMA foreign_keys=OFF")
         conn.execute("BEGIN IMMEDIATE")
@@ -187,23 +232,22 @@ def apply(p, args, current, result):
             conn.execute("INSERT INTO audit_log(tx_id,timestamp,agent,command,reason,entity_type,entity_key,action) "
                          "VALUES (?,?,?,?,?,?,?,?)",
                          (tx, db.now(), args.agent, "schema migrate", args.reason, "meta", "schema_version", "update"))
+            save_pending(pending, conn, p, tx, changes)
             for path, (old, new) in changes.items():
                 if proj.disk(path) != old:
                     raise ValueError(f"EXTERNAL_DRIFT {path}")
                 if old != new:
                     proj.atomic(path, new)
-                    applied.append((path, old))
                 db.save_state(conn, p, path, proj.digest(new), tx)
             assert conn.in_transaction
             conn.commit()
         except BaseException:
             conn.rollback()
-            for path, old in reversed(applied):
-                proj.atomic(path, old)
+            if pending.exists():
+                recover_pending(pending, conn, p, result)
             raise
         conn.execute("PRAGMA foreign_keys=ON")
-        if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-            result.setdefault("warnings", []).append("WAL_NOT_CHECKPOINTED")
+        checkpoint(conn, pending, result)
     result.update(from_schema_version=result["schema_version"], schema_version=db.SCHEMA_VERSION,
                   schema_family=db.SCHEMA_FAMILY, migration_required=False, tables=sorted(db.V4_TABLES))
     return tx, result
@@ -234,7 +278,20 @@ def run(p, args):
             return None, report
     result = {}
     try:
-        with db.lock(p, write), tempfile.TemporaryDirectory() as tmp, closing(db.raw_read_connection(p, tmp)) as source:
+        with db.lock(p, write), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            pending = p.db.parent / "migrations" / "pending"
+            if not status:
+                if pending.parent.is_symlink() or pending.is_symlink():
+                    raise ValueError("迁移清单不能重定向")
+                if pending.exists():
+                    if not write:
+                        return None, dict(dry_run=True, pending_migration=True, blocking_issues=[],
+                                          warnings=["检测到未完成迁移，运行 schema migrate --apply 恢复后继续。"])
+                    with closing(db.connect(p.db)) as live:
+                        recover_pending(pending, live, p, result)
+                    if pending.exists():
+                        raise ValueError("未完成迁移仍在等待 WAL checkpoint，请稍后重试")
+            source = stack.enter_context(closing(db.raw_read_connection(p, tmp)))
             info = db.raw_schema_info(source)
             current = info["schema_version"] == db.SCHEMA_VERSION
             result = dict(info, migration_required=not current, blocking_issues=[])
@@ -258,6 +315,6 @@ def run(p, args):
                     return None, dict(result, dry_run=True)
                 with closing(db.connect(p.db.as_uri() + "?mode=ro")) as original:
                     result.update(backup(original, p))
-            return apply(p, args, current, result)
+            return apply(p, args, current, result, pending)
     except (sqlite3.Error, ValueError, OSError, KeyError, TypeError) as exc:
         return failure(exc, result)

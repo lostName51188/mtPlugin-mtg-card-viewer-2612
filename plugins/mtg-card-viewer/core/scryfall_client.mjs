@@ -198,11 +198,12 @@ export class ScryfallClient {
   }
 
   async loadPrinting(key, set, cn, lang) {
-    const path = '/cards/' + [set, cn].map(encodeURIComponent).join('/');
-    const localized = lang && await this.json(path + '/' + encodeURIComponent(lang));
-    const data = localized || await this.json(path);
+    const path = api + '/cards/' + [set, cn].map(encodeURIComponent).join('/');
+    const localized = lang && await this.request(path + '/' + encodeURIComponent(lang));
+    const response = localized || await this.request(path);
     const record = { savedAt: Date.now(), status: 'not_found' };
-    if (data) {
+    if (response) {
+      const data = await response.json();
       const faces = data.card_faces || [data];
       Object.assign(record, { status: 'ok', id: data.id, en_name: data.name, set_code: set,
         collector_number: cn, lang, resolved_lang: data.lang || 'en',
@@ -231,10 +232,7 @@ export class ScryfallClient {
     }
     signal?.throwIfAborted();
     if (record.status !== 'ok') return null;
-    if (expectedName && front(record.en_name) !== front(expectedName)) {
-      this.store.writePrinting(key, { savedAt: Date.now(), status: 'not_found' });
-      return null;
-    }
+    if (expectedName && front(record.en_name) !== front(expectedName)) return null;
     const source = record.images[face];
     if (!URL.canParse(source)) return null;
     const url = new URL(source);

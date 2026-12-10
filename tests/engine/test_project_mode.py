@@ -170,6 +170,42 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual([(r["qty"], r["finish"], r["rarity"]) for r in owned["printings"]], [(1, "etched", "rare")])
         self.audit()
 
+    def test_binder_merge_rechecks_printings_without_adding_copies(self):
+        self.call("init")
+        flags = ["--set", "cmm", "--collector-number", "410"]
+        self.call("binder", "add", "Forest", "--qty", "1", *flags)
+        for mode in ("max", "keep-verified"):
+            for options in (["Forest", "--qty", "1", *flags],
+                            ["--batch-json", json.dumps([dict(en_name="Forest", qty=1, printings=[
+                                dict(set_code="CMM", collector_number="410", qty=1)])])]):
+                for preview in (["--dry-run"], []):
+                    with self.subTest(mode=mode, options=options, preview=preview):
+                        self.call("binder", "add", *options, "--merge-mode", mode, *preview)
+                        row = self.call("printing", "list", "Forest")["data"]["binder_items"][0]
+                        self.assertEqual((row["qty"], [g["qty"] for g in row["printings"]]), (1, [1]))
+
+    def test_binder_max_assigns_only_growth_or_unassigned_copies(self):
+        self.call("init")
+        self.call("binder", "add", "Forest", "--qty", "3")
+        def merge(qty, cn):
+            self.call("binder", "add", "Forest", "--qty", str(qty), "--merge-mode", "max",
+                      "--set", "cmm", "--collector-number", cn)
+        merge(2, "410")
+        merge(3, "410")
+        merge(3, "411")
+        merge(5, "410")
+        row = self.call("printing", "list", "Forest")["data"]["binder_items"][0]
+        self.assertEqual(row["qty"], 5)
+        self.assertEqual({r["collector_number"]: r["qty"] for r in row["printings"]}, {"410": 4, "411": 1})
+        groups = [dict(set_code="cmm", collector_number=cn, qty=q)
+                  for cn, q in (("410", 2), ("410", 2), ("411", 1), ("412", 1), ("412", 1))]
+        self.call("binder", "add", "--batch-json", json.dumps([dict(en_name="Forest", qty=7, printings=groups)]),
+                  "--merge-mode", "max")
+        row = self.call("printing", "list", "Forest")["data"]["binder_items"][0]
+        self.assertEqual((row["qty"], {r["collector_number"]: r["qty"] for r in row["printings"]}),
+                         (7, {"410": 4, "411": 1, "412": 2}))
+        self.audit()
+
     def test_owner_import_copy_and_transfer_printings(self):
         self.call("init")
         version = ["--set", "lea", "--collector-number", "42", "--lang", "en"]
@@ -320,6 +356,71 @@ class ProjectTest(unittest.TestCase):
                     self.assertTrue(result["blocking_issues"])
                     self.assertEqual(tree(self.repo), before)
                 self.assertFalse((self.database.parent / "migrations").exists())
+
+    def interrupt_migration_at_commit(self, phase):
+        self.old_project()
+        script = """
+import os, sqlite3, sys
+from pathlib import Path
+from card_vault import cli, db
+
+connect = db.connect
+class Interrupt(sqlite3.Connection):
+    def commit(self):
+        if sys.argv[2] == 'after':
+            super().commit()
+        os._exit(73)
+
+def connect_for_migration(path):
+    if path != Path(sys.argv[1]):
+        return connect(path)
+    conn = sqlite3.connect(path, factory=Interrupt, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.create_function('casefold', 1, str.casefold)
+    return conn
+
+db.connect = connect_for_migration
+sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'test',
+                   'schema', 'migrate', '--apply']))
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(self.database), phase, str(self.repo)],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
+        self.assertEqual(json.loads((self.repo / CONFIG_NAME).read_bytes())["engine_min_version"], "4")
+        return self.database.parent / "migrations" / "pending"
+
+    def test_migration_retries_after_files_replaced_before_commit(self):
+        pending = self.interrupt_migration_at_commit("before")
+        self.assertTrue(pending.is_file())
+        self.assertEqual(self.call("schema", "status")["data"]["schema_version"], "3")
+        before = tree(self.repo)
+        self.assertIn("pending", str(self.call("schema", "migrate", "--dry-run")["data"]))
+        self.assertEqual(tree(self.repo), before)
+        result = self.call("schema", "migrate", "--apply")["data"]
+        self.assertEqual((result["from_schema_version"], result["schema_version"]), ("3", "4"))
+        self.assertFalse(pending.exists())
+        groups = self.call("printing", "list", "Forest")["data"]["binder_items"][0]["printings"]
+        self.assertEqual([(g["set_code"], g["collector_number"], g["qty"]) for g in groups], [("cmm", "410", 3)])
+        self.assertEqual(self.call("sync", "--check")["data"]["changed_files"], [])
+        self.audit()
+
+    def test_migration_retries_after_commit_without_replacing_files(self):
+        pending = self.interrupt_migration_at_commit("after")
+        self.assertTrue(pending.is_file())
+        self.assertTrue(self.call("schema", "migrate", "--apply")["data"]["already_migrated"])
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.call("sync", "--check")["data"]["changed_files"], [])
+        self.audit()
+
+    def test_interrupted_migration_preserves_external_projection_edits(self):
+        pending = self.interrupt_migration_at_commit("before")
+        edited = self.repo / "vault" / "我的牌册.md"
+        edited.write_bytes(edited.read_bytes() + b"\nexternal edit\n")
+        before = tree(self.repo)
+        error = self.call("schema", "migrate", "--apply", ok=False)
+        self.assertIn("EXTERNAL_DRIFT", str(error["errors"]))
+        self.assertTrue(pending.exists())
+        self.assertEqual(tree(self.repo), before)
 
     def test_migration_rolls_back_ddl_and_files_on_commit_error(self):
         self.local_project()

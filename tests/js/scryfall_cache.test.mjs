@@ -315,13 +315,15 @@ test('版本校验、命中、牌名不符与 404 负缓存（24 小时）', asy
   }
   assert.equal(calls.length,0);
   const load = name => client.getPrintingImage('ab','A1','ja',0,{expectedName:name});
-  assert.deepEqual(await load('Sol Ring'),{bytes:Buffer.from('JPEG'),resolvedLang:'ja',fallback:false});
+  const expected = {bytes:Buffer.from('JPEG'),resolvedLang:'ja',fallback:false};
+  assert.deepEqual(await load('Sol Ring'),expected);
   assert.equal(await load('Other'),null);
+  assert.deepEqual(await load('Sol Ring'),expected);
   assert.equal(calls.length,2);
   const key = printingKey('ab','A1','ja');
-  assert.equal(store.readImage('print_'+key+'_0.jpg'),null);
+  assert.equal(store.readPrinting(key).status,'ok');
   const cold = new ScryfallClient(new CacheStore(dir),{fetchImpl:assert.fail});
-  assert.equal(await cold.getPrintingImage('ab','A1','ja'),null);
+  assert.deepEqual(await cold.getPrintingImage('ab','A1','ja',0,{expectedName:'Sol Ring'}),expected);
   const missing = () => client.getPrintingImage('ab','000','');
   assert.equal(await missing(),null); assert.equal(await missing(),null); assert.equal(calls.length,3);
   store.writePrinting(printingKey('ab','000',''),{savedAt:Date.now()-DAY,status:'not_found'});
