@@ -1,4 +1,5 @@
 """Read exchange formats and obtain an immutable card metadata snapshot before the write lock."""
+import gzip
 import json
 import re
 import time
@@ -57,18 +58,47 @@ def zh_ready(print_):
     return any(f.get("printed_name") or f.get("printed_text") for f in print_.get("card_faces") or [])
 
 
+# Scryfall 的 /cards/search 与 /cards/collection 官方限 2 次/秒，其余接口 10 次/秒。
+# 之前统一按 10 次/秒排队，逐张查中文时是官方上限的 5 倍，撞上 429 会让整次导入失败。
+FAST_ENDPOINTS = ("/cards/search", "/cards/collection")
+FAST_INTERVAL = .55
+DEFAULT_INTERVAL = .101
+# /cards/search 的查询串长度有限：实测 20 个 oracleid 可用、30 个返回 400
+# "unclosed parentheses"。取 20 留余量，被拒时再对半拆。
+ZH_BATCH = 20
+# 单页 175 张，翻页上限留个余量，避免异常数据把导入卡死。
+ZH_MAX_PAGES = 5
+
+
 def fetch_metadata(names):
     last = None
 
     def request(url, data=None):
         nonlocal last
-        if last is not None:
-            time.sleep(max(0, .101 - (time.monotonic() - last)))
-        req = urllib.request.Request(url, data=data, headers={"Accept": "application/json",
-                                     "User-Agent": USER_AGENT, "Content-Type": "application/json"})
-        last = time.monotonic()
-        with urllib.request.urlopen(req, timeout=30) as response:
-            return json.load(response)
+        gap = FAST_INTERVAL if any(endpoint in url for endpoint in FAST_ENDPOINTS) else DEFAULT_INTERVAL
+        for attempt in (1, 2):
+            if last is not None:
+                time.sleep(max(0, gap - (time.monotonic() - last)))
+            # 中文印次的响应动辄每批数百 KB，urllib 默认不请求压缩，加上 gzip 能省掉大半下载时间。
+            req = urllib.request.Request(url, data=data, headers={"Accept": "application/json",
+                                         "Accept-Encoding": "gzip",
+                                         "User-Agent": USER_AGENT, "Content-Type": "application/json"})
+            last = time.monotonic()
+            try:
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    raw = response.read()
+                    if (getattr(response, "headers", {}).get("Content-Encoding") or "").lower() == "gzip":
+                        raw = gzip.decompress(raw)
+                    return json.loads(raw)
+            except urllib.error.HTTPError as exc:
+                # 429 退避后只重试一次：官方在 429 之后限制 30 秒，反复重试只会更糟。
+                if exc.code != 429 or attempt == 2:
+                    raise
+                try:
+                    wait = int(exc.headers.get("Retry-After") or 30)
+                except (TypeError, ValueError):
+                    wait = 30
+                time.sleep(min(max(wait, 1), 30))
 
     cards = {}
     def collect(batch_names):
@@ -79,17 +109,43 @@ def fetch_metadata(names):
     collect(names)
     matches = {n.casefold() for n in cards}
     collect([n.partition(" // ")[0] for n in names if " // " in n and n.casefold() not in matches])
-    for name, card in cards.items():
-        query = urlencode({"q": 'lang:zhs !"' + name + '"', "unique": "prints"})
-        try:
-            prints = request("https://api.scryfall.com/cards/search?" + query)["data"]
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
+
+    def zh_prints(chunk):
+        """批量查一批 oracle 的官方简体中文印次；查询串过长被拒时对半拆开重试。"""
+        query = "(" + " or ".join("oracleid:" + str(o) for o in chunk) + ") lang:zhs"
+        url = "https://api.scryfall.com/cards/search?" + urlencode(
+            {"q": query, "unique": "prints", "order": "released", "dir": "desc"})
+        prints = []
+        for page in range(1, ZH_MAX_PAGES + 1):
+            try:
+                data = request(url + ("" if page == 1 else "&page=" + str(page)))
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    return prints
+                if exc.code == 400 and len(chunk) > 1:
+                    mid = len(chunk) >> 1
+                    return zh_prints(chunk[:mid]) + zh_prints(chunk[mid:])
                 raise
-            prints = []
-        # 取「真的带中文文本」的最新印次；只有空壳筒中印次时宁可为空，交给查牌页的规范中文。
-        candidates = [r for r in prints if r.get("lang") == "zhs" and r.get("name") == name and zh_ready(r)]
-        chinese = max(candidates, key=lambda r: r.get("released_at") or "", default={})
+            prints.extend(data.get("data") or [])
+            if not data.get("has_more"):
+                break
+        return prints
+
+    # 中文按 oracle 级取一次就够（不按印次区分），所以按 oracle_id 批量查，
+    # 每批 20 个：300 张牌从 300 次请求降到约 15 次。
+    oracles = list(dict.fromkeys(c.get("oracle_id") for c in cards.values() if c.get("oracle_id")))
+    best = {}
+    for i in range(0, len(oracles), ZH_BATCH):
+        for print_ in zh_prints(oracles[i:i + ZH_BATCH]):
+            oid = print_.get("oracle_id")
+            if not oid or not zh_ready(print_):
+                continue
+            old = best.get(oid)
+            if old is None or (print_.get("released_at") or "") > (old.get("released_at") or ""):
+                best[oid] = print_
+    for card in cards.values():
+        # 只有空壳筒中印次时宁可为空，交给查牌页的规范中文。
+        chinese = best.get(card.get("oracle_id")) or {}
         faces = [f.get("printed_name", "") for f in chinese.get("card_faces", [])]
         card["zh_name"] = chinese.get("printed_name") or (" // ".join(faces) if faces and all(faces) else "")
     return {"data": list(cards.values())}

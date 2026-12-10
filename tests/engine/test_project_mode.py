@@ -1,9 +1,11 @@
 """Project-only acceptance tests. All databases, lock files and documents are temporary."""
 import ast
+import gzip
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -14,6 +16,7 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 from test_card_vault import ROOT, tree, seed_v3_vault
 from card_vault import cli, db, deck_input, projections
@@ -1126,26 +1129,51 @@ sys.exit(cli.main(sys.argv[1:]))
         self.assertFalse(self.call("inventory", "search", "--scope", "binder")["data"])
         self.audit()
 
+    def test_fetch_metadata_decodes_gzip(self):
+        class GzipResponse(io.BytesIO):
+            headers = {"Content-Encoding": "gzip"}
+        payload = {"data": [dict(name="Sol Ring", type_line="Artifact", color_identity=[],
+                                 oracle_id="20129459-a386-41eb-899d-1aede3427300")]}
+        def reply(req, timeout):
+            # 中文印次的响应动辄数百 KB，必须请求并解开 gzip，否则按 UTF-8 解压失败。
+            return GzipResponse(gzip.compress(json.dumps(payload).encode()))
+        with patch.object(deck_input.urllib.request, "urlopen", reply), patch.object(deck_input.time, "sleep"):
+            data = deck_input.fetch_metadata(["Sol Ring"])
+        self.assertEqual([c["name"] for c in data["data"]], ["Sol Ring"])
+        self.assertEqual(data["data"][0]["zh_name"], "")
+
     def test_fetch_metadata_batches_and_lock_release(self):
-        requests = []
+        requests, searches = [], []
         def reply(req, timeout):
             if req.data:
                 names = [e["name"] for e in json.loads(req.data)["identifiers"]]
                 requests.append(names)
                 cards = [dict(name="First // Last" if n == "First" else n, type_line="Artifact",
-                              color_identity=[]) for n in names if n != "First // Last"]
+                              color_identity=[], oracle_id="oracle-" + n)
+                         for n in names if n != "First // Last"]
             else:
                 self.assertIn("lang%3Azhs", req.full_url)
-                cards = [{"lang": "zht", "name": "First // Last", "printed_name": "不可用"},
-                         {"lang": "zhs", "name": "Test0", "printed_name": "简体牌名"},
-                         # 空壳中文印次（lang=zhs 却没有中文牌名）不能挡住真正带中文的旧印次。
-                         {"lang": "zhs", "name": "Test1", "released_at": "2024-01-01"},
-                         {"lang": "zhs", "name": "Test1", "printed_name": "简体牌名2", "released_at": "2015-03-27"}]
+                # 中文按 oracle_id 批量查，不再是逐张 !"name"。
+                self.assertNotIn("%21", req.full_url)
+                ids = re.findall(r"oracleid:([\w-]+)", parse_qs(urlparse(req.full_url).query)["q"][0])
+                searches.append(len(ids))
+                cards = []
+                for oid in ids:
+                    name = oid[len("oracle-"):]
+                    if name == "Test0":
+                        cards.append({"lang": "zhs", "oracle_id": oid, "name": name, "printed_name": "简体牌名"})
+                    elif name == "Test1":
+                        # 空壳中文印次（lang=zhs 却有中文牌名）不能挡住真正带中文的旧印次。
+                        cards += [{"lang": "zhs", "oracle_id": oid, "name": name, "released_at": "2024-01-01"},
+                                  {"lang": "zhs", "oracle_id": oid, "name": name, "printed_name": "简体牌名2",
+                                   "released_at": "2015-03-27"}]
             return io.BytesIO(json.dumps({"data": cards}).encode())
         with patch.object(deck_input.urllib.request, "urlopen", reply), patch.object(deck_input.time, "sleep"):
             names = ["Test"+str(i) for i in range(75)] + ["First // Last"]
             result = deck_input.fetch_metadata(names)
             self.assertEqual(requests, [names[:75], names[75:], ["First"]])
+            # 76 个 oracle 按 20 一批：20/20/20/16，共 4 次请求（逐张是 76 次）。
+            self.assertEqual(searches, [20, 20, 20, 16])
             self.assertEqual(len(result["data"]), 76)
             self.assertEqual({r["name"]: r["zh_name"] for r in result["data"] if r["zh_name"]},
                              {"Test0": "简体牌名", "Test1": "简体牌名2"})
