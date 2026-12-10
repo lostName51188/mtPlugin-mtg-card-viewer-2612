@@ -306,7 +306,15 @@ export class ScryfallClient {
     if (!response) return null;
     const data = await response.json();
     if (!Array.isArray(data?.data)) throw new Error('无法读取中文印刷列表');
-    return data.data[0] || null;
+    // 带 lang 的印次不一定真有中文文本：Scryfall 里存在 printed_name 为空的空壳印次
+    // （例如 Dragon Tempest 的 pl24、Talisman of Impulse 的 mrd）。取 data[0] 会把
+    // 「有中文印次」误当成「有中文」，得到空牌名，而且不再回落到 mtgch。
+    // 双面牌的顶层 printed_name 是空的、中文名在 card_faces 里，两面都要看，
+    // 否则会把合法的双面中文印次也判成空壳。列表按 released 降序，
+    // find 取到的第一条带中文名的就是最新的有效印次；全为空则回落到下一来源。
+    const hasChineseText = print => nonEmptyString(print?.printed_name)
+      || (Array.isArray(print?.card_faces) && print.card_faces.some(face => nonEmptyString(face?.printed_name)));
+    return data.data.find(hasChineseText) || null;
   }
 
   async lookupChinese(card) {
