@@ -5,6 +5,8 @@ import { readFileSync, statSync } from 'node:fs';
 const assets = new Map([['/styles.css', 'text/css'], ['/app.js', 'application/javascript'],
   ['/decks.css', 'text/css'], ['/decks.js', 'application/javascript']]);
 const asset = path => new URL('../core/public' + path, import.meta.url);
+// 法术力符号图标：文件名即符号名（W/U → WU.svg）。限制字符集，顺带挡住路径穿越。
+const manaAsset = path => /^\/mana\/[A-Za-z0-9]{1,8}\.svg$/.test(path);
 const conflict = '该链接属于另一项目，请在当前对话重新打开';
 
 export function preferredPort(projectId) {
@@ -71,6 +73,9 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
       return send(200, 'text/html; charset=utf-8', html);
     }
     if (req.method === 'GET' && assets.has(path)) return send(200, assets.get(path), readFileSync(asset(path)));
+    if (req.method === 'GET' && manaAsset(path)) {
+      return send(200, 'image/svg+xml', readFileSync(asset(path)));
+    }
     if (!path.startsWith('/api/')) return json(404, { error: '未知路径' });
     const allowed = origins.has(req.headers.origin);
     if (allowed) {

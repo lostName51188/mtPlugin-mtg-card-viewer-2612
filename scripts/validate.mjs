@@ -4,6 +4,10 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
+const PLUGIN_SRC = join(REPO_ROOT, 'plugins/mtg-card-viewer');
+// 法术力符号图标：官方符号集，随插件离线分发，文件名即符号名（斜杠已去掉，如 W/U → WU.svg）。
+const MANA_DIR = 'core/public/mana';
+const MANA_ICONS = readdirSync(join(PLUGIN_SRC, MANA_DIR)).filter(name => name.endsWith('.svg')).sort();
 
 // Construct sensitive detection patterns without embedding literal forbidden substrings.
 const PUBLIC_TEXT_RULES = [
@@ -47,6 +51,7 @@ const REQUIRED_PLUGIN_FILES = [
   ...['api_handlers', 'tactics_guide', 'cache_store', 'card_matcher', 'scryfall_client', 'translator', 'vault_client', 'version'].map(n => `core/${n}.mjs`),
   'core/stopwords.json',
   ...['app.js', 'index.html', 'styles.css', 'decks.html', 'decks.css', 'decks.js'].map(n => `core/public/${n}`),
+  ...MANA_ICONS.map(n => `${MANA_DIR}/${n}`),
   ...['http_server', 'mcp_server', 'mcp_transport', 'session_mentions'].map(n => `server/${n}.mjs`),
   ...['mtg_cards.py', 'sync_spellbook_tactics.py', 'spellbook_api.py', 'tactics_lists.py'].map(n => `engine/${n}`),
   ...['__init__', 'catalog', 'cli', 'colors', 'config', 'db', 'deck_input', 'formats', 'invariants', 'operations', 'projections', 'queries'].map(n => `engine/card_vault/${n}.py`),

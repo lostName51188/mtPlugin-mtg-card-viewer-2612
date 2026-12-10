@@ -7,8 +7,54 @@ const el = (tag, text = '', cls = '') => {
   return node;
 };
 const badge = (text, cls = '') => el('span', text, 'badge ' + cls);
+// 标识色徽章：把 WUBRG 字母换成法术力图标；含其它字符时原样退回文字。
+function colorBadge(text, cls = 'identity') {
+  const value = String(text ?? '');
+  const b = el('span', '', 'badge ' + cls);
+  if (!value || !/^[WUBRGC]+$/.test(value)) { b.textContent = value; return b; }
+  b.className += ' icons';
+  b.title = value;
+  b.setAttribute('aria-label', '标识色 ' + value);
+  for (const ch of value) b.append(manaImg(ch));
+  return b;
+}
 const hints = { owned:'已持有', proxy_or_transit:'代牌/在途', precon_maybe:'预组可能', friend_deck_only:'朋友套牌', none:'未入库' };
 const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', untracked:'未追踪' };
+
+// 法术力符号：图全部落在 core/public/mana/，离线可用；加载失败时回退成原文字面量。
+// 文件名即符号名，斜杠去掉（{W/U} → WU.svg）。
+const manaAliases = { '½': 'HALF', '∞': 'INFINITY' };
+const manaFile = sym => '/mana/' + (manaAliases[sym] || sym.replace(/\//g, '')) + '.svg';
+function manaImg(sym) {
+  const img = new Image();
+  img.className = 'mana-sym';
+  img.src = manaFile(sym);
+  img.alt = img.title = '{' + sym + '}';
+  img.onerror = () => img.replaceWith('{' + sym + '}');
+  return img;
+}
+function withMana(text) {
+  // 上游文本可能把换行存成字面量「\n」，这里兜底还原；否则规则框里会出现一个 \n 字样。
+  const source = String(text ?? '').replace(/\\r\\n|\\n|\\r/g, '\n');
+  const frag = document.createDocumentFragment();
+  const pattern = /\{([^{}\s]+)\}/g;
+  const appendLine = line => {
+    let last = 0, match;
+    pattern.lastIndex = 0;
+    while ((match = pattern.exec(line))) {
+      if (match.index > last) frag.append(line.slice(last, match.index));
+      frag.append(manaImg(match[1]));
+      last = pattern.lastIndex;
+    }
+    if (last < line.length) frag.append(line.slice(last));
+  };
+  // 规则文字按行渲染（每个异能一行），与官方牌面一致。
+  source.split('\n').forEach((line, i) => {
+    if (i) frag.append(document.createElement('br'));
+    appendLine(line);
+  });
+  return frag;
+}
 const host = window.__MTG_HOST__ || {};
 const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
 const meta = name => document.querySelector('meta[name="' + name + '"]').content;
@@ -49,7 +95,7 @@ function renderList() {
     name.append(el('span', c.zh_name || c.en_name, 'zh'));
     if (c.zh_name) name.append(el('span', c.en_name, 'en'));
     b.append(name);
-    if (c.color_identity) b.append(badge(c.color_identity, 'identity'));
+    if (c.color_identity) b.append(colorBadge(c.color_identity));
     b.append(badge(hints[c.in_vault_hint] || hints.none, c.in_vault_hint));
     if (c.is_game_changer) b.append(badge('GC', 'gc'));
     b.onclick = () => selectCard(c.en_name);
@@ -224,7 +270,10 @@ function rules() {
     if (indices.length > 1) box.append(el('strong', chinese ? f.printed_name || f.name : f.name));
     if (mixed) box.append(el('small', label));
     const text = printed ? cleanPrintedText(card, f) : f.oracle_text;
-    box.append(el('p', text || '此面无规则文字'));
+    const body = text || '此面无规则文字';
+    const p = el('p');
+    p.append(withMana(body));
+    box.append(p);
   }
   for (const b of document.querySelectorAll('[data-mode]')) {
     b.disabled = b.dataset.mode === 'zh' && !chineseAvailable;
@@ -339,13 +388,15 @@ function renderDetail() {
   $('title').textContent = f?.printed_name || card?.zh_name || vault.zh_name || card?.en_name || selected;
   const manaCost = card?.faces.length > 1 ? f?.mana_cost : f?.mana_cost || card?.mana_cost || vault.mana_cost;
   $('subtitle').textContent = f?.name || selected;
-  $('mana').textContent = manaCost || '';
-  $('mana').hidden = !manaCost;
+  const mana = $('mana');
+  mana.replaceChildren();
+  if (manaCost) mana.append(withMana(manaCost));
+  mana.hidden = !manaCost;
   $('type-line').textContent = [f?.printed_type_line, f?.type_line].filter(Boolean).join(' · ');
   const traits = $('traits');
   traits.replaceChildren();
   const color = vault.color_identity || card?.color_identity;
-  if (color) traits.append(badge('标识色 ' + color, 'identity'));
+  if (color) traits.append(colorBadge(color));
   if (f?.power != null) traits.append(badge(f.power + '/' + f.toughness));
   if (f?.loyalty != null) traits.append(badge('忠诚 ' + f.loyalty));
   const legality = card?.commander_legal;

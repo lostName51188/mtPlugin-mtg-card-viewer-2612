@@ -65,7 +65,7 @@ ul:empty,p:empty { display:none }
 .tile { display:flex; flex-direction:column; gap:3px; padding:7px 7px 10px; box-shadow:0 3px 10px var(--dv-shadow); border-radius:12px }
 .picture { width:100%; aspect-ratio:63/88; position:relative; display:grid; place-content:center; background:linear-gradient(145deg,var(--dv-tint),var(--dv-panel)); border-radius:8px; overflow:hidden }
 .placeholder { display:grid; gap:8px; margin:14px; padding:18px 10px; border-block:1px solid var(--dv-line); text-align:center; color:var(--dv-accent); font-family:Georgia,serif }
-.picture img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain }
+.picture img.card-art { position:absolute; inset:0; width:100%; height:100%; object-fit:contain }
 .tile>strong,.tile>.en,.tile>.meta { padding-inline:4px }
 .en,.meta { font-size:.8rem }
 .text-groups { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr)); gap:20px; align-items:start }
@@ -77,6 +77,10 @@ ul:empty,p:empty { display:none }
   .list-card:hover .preview,.list-card:focus-visible .preview { display:block; position:absolute; pointer-events:none; bottom:95%; right:0; width:150px; border-radius:9px; z-index:2; box-shadow:0 6px 22px var(--dv-shadow) }
 }
 .badge { display:inline-block; padding:2px 8px; border-radius:20px; background:var(--dv-tint); color:var(--dv-accent); font-size:.8rem; font-weight:650; margin-right:4px }
+/* 法术力符号：按行内图标渲染，费用列不再显示 {2}{W}{U} 这样的字面量。 */
+.mana-sym { display:inline-block; width:1.05em; height:1.05em; vertical-align:-0.16em; margin:0 1px; flex:none }
+.badge.icons { display:inline-flex; align-items:center; gap:1px; padding:2px 3px; line-height:1 }
+.badge.icons .mana-sym { width:1.45em; height:1.45em; margin:0 }
 dialog { background:var(--dv-panel); color:var(--dv-ink); border:1px solid var(--dv-line); border-radius:16px; padding:0; box-shadow:0 16px 70px var(--dv-shadow) }
 dialog::backdrop { background:#071613bb }
 #card-modal { width:min(940px,94vw); max-height:90vh }

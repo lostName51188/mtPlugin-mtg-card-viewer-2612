@@ -6,6 +6,8 @@ import { runInNewContext } from 'node:vm';
 
 const asset = name => readFileSync(new URL('../../plugins/mtg-card-viewer/core/public/' + name, import.meta.url), 'utf8');
 const css = asset('styles.css');
+// 费用现在渲染成法术力符号图，文本只能从 alt 读（真实浏览器里 <img> 的 textContent 同样是空的）。
+const manaText = node => node.children.map(child => typeof child === 'string' ? child : (child.alt || '')).join('');
 const app = asset('app.js');
 const html = asset('index.html');
 
@@ -86,13 +88,25 @@ async function viewer(card, vault = {}, {
     let text = '';
     return {
       tag, children: [], dataset: {}, style: {}, attributes: {}, remove() {},
-      get textContent() { return text; },
-      set textContent(value) { text = String(value); },
+      // 与浏览器一致：文本既可以是自己的，也可以来自子节点（规则文字现在按符号切成多个节点）。
+      get textContent() {
+        if (!this.children.length) return text;
+        // <br> 在真实浏览器里没有文本，但对这一段文本快照而言它就是换行。
+        return text + this.children.map(c => typeof c === 'string' ? c
+          : (c.tag === 'br' ? '\n' : (c.textContent || c.alt || ''))).join('');
+      },
+      set textContent(value) { text = String(value); this.children = []; },
       setAttribute(key, value) { this.attributes[key] = value; },
       removeAttribute(key) { delete this.attributes[key]; },
       focus() {}, blur() {},
       scrollIntoView() { scrolls.push(this); },
-      append(...nodes) { this.children.push(...nodes); },
+      // 文档片段插入时子节点直接并入（浏览器行为），否则 fragment 会变成一层外壳。
+      append(...nodes) {
+        for (const node of nodes) {
+          if (node?.tag === '#fragment') this.children.push(...node.children);
+          else this.children.push(node);
+        }
+      },
       replaceChildren(...nodes) { this.children = nodes; },
     };
   }
@@ -111,8 +125,11 @@ async function viewer(card, vault = {}, {
   const listeners = new Map();
   const context = {
     document: { getElementById: byId, createElement: element, documentElement: element('html'),
+      createDocumentFragment: () => element('#fragment'),
       querySelector: key => ({content:host ? '' : (key.includes('viewer-token') ? 'test-token' : 'project-a')}),
       querySelectorAll: () => modes, addEventListener(type, fn) { listeners.set(type, fn); } },
+    // 浏览器自带的 Image：法术力符号用 new Image() 载图，失败时 replaceWith 回退成文字。
+    Image: class { constructor() { this.className = ''; this.src = ''; this.alt = ''; } replaceWith() {} },
     AbortController, TextDecoder, Blob, URL,
     window: {__MTG_HOST__:host, addEventListener(type, fn) { listeners.set(type, fn); }, matchMedia:()=>({matches:false,addEventListener(){}})}, location: { search, origin:'http://viewer', href:'http://viewer/' }, URLSearchParams,
     MutationObserver: class { observe() {} }, getComputedStyle: () => ({ color: 'rgb(7, 7, 8)' }),
@@ -157,14 +174,14 @@ test('独立双面图可翻转，地面隐藏费用，返回正面恢复费用',
   const ui = await viewer(balaGed, { mana_cost: '{2}{G}' });
   assert.equal(ui.byId('flip').hidden, false);
   assert.equal(ui.subtitle(), 'Bala Ged Recovery');
-  assert.equal(ui.byId('mana').textContent, '{2}{G}');
+  assert.equal(manaText(ui.byId('mana')), '{2}{G}');
   assert.equal(ui.byId('mana').hidden, false);
   ui.flip();
   assert.equal(ui.subtitle(), 'Bala Ged Sanctuary');
-  assert.equal(ui.byId('mana').textContent, '');
+  assert.equal(manaText(ui.byId('mana')), '');
   assert.equal(ui.byId('mana').hidden, true);
   ui.flip();
-  assert.equal(ui.byId('mana').textContent, '{2}{G}');
+  assert.equal(manaText(ui.byId('mana')), '{2}{G}');
   assert.equal(ui.byId('mana').hidden, false);
 });
 
@@ -173,12 +190,12 @@ test('单面牌依次从牌面、整张牌和牌册取费用，牌册也能单�
   for (const [faceCost, cardCost, expected] of [['{1}', '{2}', '{1}'], ['', '{2}', '{2}'], ['', '', '{3}']]) {
     const ui = await viewer({ faces: [{ name: 'Test', mana_cost: faceCost }], mana_cost: cardCost }, vault);
     assert.equal(ui.subtitle(), 'Test');
-    assert.equal(ui.byId('mana').textContent, expected);
+    assert.equal(manaText(ui.byId('mana')), expected);
     assert.equal(ui.byId('flip').hidden, true);
   }
   const ui = await viewer(null, vault);
   assert.equal(ui.subtitle(), 'Vault card');
-  assert.equal(ui.byId('mana').textContent, '{3}');
+  assert.equal(manaText(ui.byId('mana')), '{3}');
   assert.equal(ui.byId('flip').hidden, true);
   assert.equal(ui.byId('rulings-box').hidden, true);
 });
@@ -202,7 +219,8 @@ test('提及列表将中英文牌名放在同行；右侧徽章保留完整牌�
   assert.equal(name.title, '琉晶研究 · Rhystic Study');
   assert.deepEqual(name.children.map(n => [n.tag, n.className, n.textContent]),
     [['span', 'zh', '琉晶研究'], ['span', 'en', 'Rhystic Study']]);
-  assert.deepEqual(badges.map(n => n.textContent), ['U', '已持有', 'GC']);
+  // 标识色现在是符号图，文本从 alt 读；其余徽章仍是文字。
+  assert.deepEqual(badges.map(n => n.textContent), ['{U}', '已持有', 'GC']);
   assert.deepEqual(english.children[0].children.map(n => n.textContent), ['An English Name']);
   assert.equal(english.children[0].title, 'An English Name');
   assert.match(css, /\.mention\s*\{[^}]*white-space:\s*nowrap/);
@@ -224,7 +242,8 @@ test('规则只显示所选语言，牌面类别行和资料徽章各自独立',
     assert.deepEqual(ui.modes.map(b => b.dataset.mode), ['zh', 'en']);
     assert.equal(ui.byId('title').textContent, '正面');
     assert.equal(ui.byId('type-line').textContent, '法术 · Sorcery');
-    assert.deepEqual(ui.byId('traits').children.map(n => n.textContent), ['标识色 UG', '4/4', '忠诚 4', label, 'GC']);
+    // 标识色徽章只放符号图（W/U/B/R/G/C），不再显示字母。
+    assert.deepEqual(ui.byId('traits').children.map(n => n.textContent), ['{U}{G}', '4/4', '忠诚 4', label, 'GC']);
     assert.deepEqual(ui.rules(), ['中文正文']);
     ui.english();
     assert.deepEqual(ui.rules(), ['English text']);

@@ -90,10 +90,14 @@ test('两种主题真实文字色对比度、CSP 和浮窗边界', () => {
 });
 
 function element(tag) {
-  return { tag, children:[], dataset:{}, attrs:{}, style:{}, value:'', isConnected:true,
+  const node = { tag, children:[], dataset:{}, attrs:{}, style:{}, value:'', isConnected:true,
     append(...children) {
-      this.children.push(...children);
-      for (const child of children) child.remove = () => { this.children = this.children.filter(c => c !== child); };
+      for (const child of children) {
+        // 文档片段插入时子节点直接并入（浏览器行为）。
+        if (child?.tag === '#fragment') { this.children.push(...child.children); continue; }
+        this.children.push(child);
+        if (child && typeof child === 'object') child.remove = () => { this.children = this.children.filter(c => c !== child); };
+      }
     },
     replaceChildren(...children) { this.children = children; },
     setAttribute(k,v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },
@@ -104,12 +108,33 @@ function element(tag) {
     },
     showModal() { this.open = true; }, close() { this.open = false; this.onclose?.(); },
     querySelector(selector) {
+      // 同时支持 '.cls'、'tag'、'tag.cls' 三种写法（卡图是 img.card-art，占位块里另有图标 img）。
+      const byClass = selector.startsWith('.');
+      const [tag, cls] = byClass ? [null, selector.slice(1)] : selector.split('.');
       for (const child of this.children) {
-        if (child.className === selector.slice(1) || child.tag === selector) return child;
+        const hit = cls
+          ? (byClass || child.tag === tag) && String(child.className).split(/\s+/).includes(cls)
+          : child.tag === tag;
+        if (hit) return child;
         const found = child.querySelector?.(selector); if (found) return found;
       }
     },
   };
+  let own = '';
+  // 标题这类元素既有自己的文字又有张数子节点，需要能单独拿到自有部分。
+  Object.defineProperty(node, 'ownText', { enumerable: true, configurable: true, get() { return own; } });
+  // 与浏览器一致：文本可以是自己的，也可以来自子节点（规则文字按符号切成了多个节点）。
+  Object.defineProperty(node, 'textContent', {
+    enumerable: true, configurable: true,
+    get() {
+      if (!node.children.length) return own;
+      // <br> 在真实浏览器里没有文本，但对这一段文本快照而言它就是换行。
+      return own + node.children.map(c => typeof c === 'string' ? c
+        : (c.tag === 'br' ? '\n' : (c.textContent || c.alt || ''))).join('');
+    },
+    set(value) { own = String(value ?? ''); node.children = []; },
+  });
+  return node;
 }
 
 const reply = data => ({ok:true,json:async()=>structuredClone(data)});
@@ -124,7 +149,12 @@ async function startPanel(detail, { imageResponse, urlClass = URL, host, search 
   const window = {__MTG_HOST__:host, addEventListener(){},matchMedia:()=>({matches:false,addEventListener(){}})};
   const context = { AbortController, Blob, URL:urlClass, URLSearchParams, window, history:{replaceState(){}},
     location:{search,href:'http://localhost/decks?deck=01&project=p',origin:'http://localhost'},
-    document:{getElementById:get,documentElement:element('html'),createTextNode:text=>({...element('text'),textContent:text}),createElement:element,addEventListener(){},
+    // 浏览器自带的 Image：法术力符号用 new Image() 载图，失败时用 replaceWith 回退成文字。
+    // tag 必须是 img —— 否则「按 img 判断是否已有卡图」这类错误在测试里永远看不见。
+    Image:class { constructor(){ this.tag = 'img'; this.dataset = {}; this.className = ''; this.src = ''; this.alt = ''; }
+      replaceWith() {} },
+    document:{getElementById:get,documentElement:element('html'),createTextNode:text=>({...element('text'),textContent:text}),createElement:element,
+      createDocumentFragment:()=>element('#fragment'),addEventListener(){},
       querySelector:q=>q.startsWith('meta')?{content:metaValue}:get(q),querySelectorAll:q=>q==='[data-mode]'?modes:[]},
     IntersectionObserver:class {
       constructor(cb,opts) { seen=cb; assert.equal(opts.rootMargin,'250px'); }
@@ -159,7 +189,7 @@ test('实际面板脚本：文本/卡图切换、曲线筛选、增量补图、�
   const detail = { deck, cards, stats:deckStats(cards), tactics:[], prefetching:true, missing_meta_count:7 };
   const {context,get,observed,timers,calls,signals,pending,seen,modes} = await startPanel(detail);
   assert.equal(get('deck-title').textContent,deck.title);
-  assert.deepEqual(Array.from(get('groups').children,s=>s.children[0].textContent),['主将','神器','地牌']);
+  assert.deepEqual(Array.from(get('groups').children,s=>s.children[0].ownText),['主将','神器','地牌']);
   get('text').onclick(); assert.equal(get('groups').className,'text-groups');
   get('curve').children[2].onclick(); assert.equal(get('shown').textContent,'1 张');
   get('clear').onclick(); get('visual').onclick();
@@ -222,8 +252,11 @@ test('过期元数据没有缺项时仍轮询，替换 404 卡图并释放已显
   const [a,b] = observed;
   seen([a,b].map(target=>({target,isIntersecting:true})));
   await wait();
-  assert.equal(a.querySelector('img'),undefined);
-  assert.equal(b.querySelector('img').src,'blob:B-old');
+  // 占位块里本来就有法术力图标 <img>：卡图必须单独认 img.card-art，
+  // 否则「有没有 img」恒为真，卡图永远插不进来（只会看到一个放大的法术力符号）。
+  assert.equal(a.querySelector('img.card-art'),undefined);
+  assert.ok(a.querySelector('.mana-sym'),'卡图缺失时占位块的法术力图标应留在原位');
+  assert.equal(b.querySelector('img.card-art').src,'blob:B-old');
   detail.cards = ['A','B'].map(name=>printing(name,'new',3));
   detail.stats = deckStats(detail.cards);
   detail.prefetching = false;
@@ -231,12 +264,14 @@ test('过期元数据没有缺项时仍轮询，替换 404 卡图并释放已显
   await timers.shift().fn(); await wait();
   assert.deepEqual(calls.filter(u=>u.pathname==='/api/image').map(u=>u.searchParams.get('id')),
     ['A-old','B-old','A-new','B-new']);
-  assert.equal(a.querySelector('img').src,'blob:A-new');
-  assert.equal(b.querySelector('img').src,'blob:B-new');
+  assert.equal(a.querySelector('img.card-art').src,'blob:A-new');
+  assert.equal(b.querySelector('img.card-art').src,'blob:B-new');
+  // 换图只摘旧卡图，不能顺手把占位块里的法术力图标当卡图删掉。
+  assert.ok(a.querySelector('.mana-sym'),'换图后法术力图标不应被误删');
   assert.equal(a.querySelector('strong').textContent,'A-new');
   assert.deepEqual(revoked,['blob:B-old']);
   assert.deepEqual(structuredClone(runInNewContext('data.cards',context)),detail.cards);
-  assert.equal(get('curve').children[3].children[0].textContent,2);
+  assert.equal(get('curve').children[3].children[0].textContent,'2');
   assert.equal(timers.length,0);
 });
 
@@ -365,4 +400,16 @@ test('五个战术页签、同窗预览和补全期间的展开状态', async ()
   await context.selectDeck('01');
   assert.ok(body.querySelectorAll('[data-combo-id]')[0].open);
   assert.equal(context.safeExternalLink('https://user@commanderspellbook.com','commanderspellbook.com'),'');
+});
+
+test('视觉视图脚注的费用渲染成图标，不漏 {5}{U}{R} 字面量', async () => {
+  const cards = [slot('Storm','主将',5,{mana_cost:'{5}{U}{R}',color_identity:'UR'})];
+  const detail = {deck,cards,stats:deckStats(cards),tactics:[],prefetching:false,missing_meta_count:0};
+  const {get} = await startPanel(detail);
+  const meta = get('groups').querySelector('.meta');
+  assert.ok(meta,'卡片脚注应存在');
+  // 图标节点的 alt 本身就是 {5}，所以要按「字符串子节点」判断有没有漏出原文。
+  assert.equal(meta.children.some(c=>typeof c==='string'&&c.includes('{')),false,
+    '脚注费用不能拼成 {5}{U}{R} 字面量');
+  assert.ok(meta.querySelector('.mana-sym'),'脚注费用应渲染成法术力图标');
 });

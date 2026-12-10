@@ -8,6 +8,55 @@ const el = (tag, text = '', cls = '') => {
 };
 const badge = (text, cls = '') => el('span', text, 'badge ' + cls);
 const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', untracked:'牌友' };
+
+// 法术力符号：与主面板同一套离线图标（core/public/mana/），失败时回退成原文字面量。
+const manaAliases = { '½': 'HALF', '∞': 'INFINITY' };
+const manaFile = sym => '/mana/' + (manaAliases[sym] || sym.replace(/\//g, '')) + '.svg';
+function manaImg(sym) {
+  const img = new Image();
+  img.className = 'mana-sym';
+  img.src = manaFile(sym);
+  img.alt = img.title = '{' + sym + '}';
+  img.onerror = () => img.replaceWith('{' + sym + '}');
+  return img;
+}
+function withMana(text) {
+  const source = String(text ?? '').replace(/\\r\\n|\\n|\\r/g, '\n');
+  const frag = document.createDocumentFragment();
+  const pattern = /\{([^{}\s]+)\}/g;
+  const appendLine = line => {
+    let last = 0, match;
+    pattern.lastIndex = 0;
+    while ((match = pattern.exec(line))) {
+      if (match.index > last) frag.append(line.slice(last, match.index));
+      frag.append(manaImg(match[1]));
+      last = pattern.lastIndex;
+    }
+    if (last < line.length) frag.append(line.slice(last));
+  };
+  source.split('\n').forEach((line, i) => {
+    if (i) frag.append(document.createElement('br'));
+    appendLine(line);
+  });
+  return frag;
+}
+// 列表里的费用只放图标，够不到就保持文字（不吞掉原文）。
+function manaInline(cost) {
+  const span = el('span');
+  span.append(withMana(cost || ''));
+  return span;
+}
+// 标识色徽章：把 WUBRG 字母换成法术力图标；含其它字符时原样退回文字。
+function colorBadge(text, cls = 'identity') {
+  const value = String(text ?? '');
+  const b = el('span', '', 'badge ' + cls);
+  if (!value || !/^[WUBRGC]+$/.test(value)) { b.textContent = value; return b; }
+  b.className += ' icons';
+  b.title = value;
+  b.setAttribute('aria-label', '标识色 ' + value);
+  for (const ch of value) b.append(manaImg(ch));
+  return b;
+}
 const host = window.__MTG_HOST__ || {};
 const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
 const meta = name => document.querySelector('meta[name="' + name + '"]').content;
@@ -60,9 +109,11 @@ function clearImages() {
   for (const object of images.values()) URL.revokeObjectURL(object);
   images.clear();
 }
+// 卡图单独认一类标签：占位块里已经有法术力符号的 <img>，按「有没有 img」
+// 判断会恒为真，卡图永远插不进来。
 function putImage(node, src) {
-  if (!node.querySelector('img')) {
-    const img = el('img');
+  if (!node.querySelector('img.card-art')) {
+    const img = el('img', '', 'card-art');
     img.alt = '';
     img.src = src;
     node.append(img);
@@ -120,7 +171,7 @@ function cardButton(c) {
   if (visual) {
     const picture = el('span', '', 'picture');
     const stub = el('span', '', 'placeholder');
-    stub.append(el('strong', c.zh_name || c.en_name), el('span', c.mana_cost), el('small', c.note_section_label));
+    stub.append(el('strong', c.zh_name || c.en_name), manaInline(c.mana_cost), el('small', c.note_section_label));
     picture.append(stub);
     picture.dataset.src = c.image_url_en || '';
     b.append(picture);
@@ -136,10 +187,16 @@ function cardButton(c) {
     };
   }
   b.append(el('strong', c.zh_name || c.en_name, 'card-name'));
-  if (!visual) b.append(el('span', c.mana_cost));
+  if (!visual) b.append(manaInline(c.mana_cost));
   b.append(el('span', c.zh_name ? c.en_name : '', 'en'));
-  if (visual) tags.unshift(c.qty + '×', c.mana_cost);
-  b.append(el('span', tags.filter(Boolean).join(' · '), 'meta'));
+  // 脚注里的费用也要走图标：整行拼字符串会把 {5}{U}{R} 原样露出来。
+  const meta = el('span', '', 'meta');
+  (visual ? [c.qty + '×', c.mana_cost, ...tags] : tags).filter(Boolean)
+    .forEach((part, index) => {
+      if (index) meta.append(' · ');
+      meta.append(part === c.mana_cost ? manaInline(c.mana_cost) : part);
+    });
+  b.append(meta);
   return b;
 }
 const tileNodes = new Map();
@@ -406,7 +463,7 @@ function enrich(seq, result, attempt = 0) {
         if (c.image_url_en !== updated.image_url_en) {
           if (c.image_url_en) retired.add(c.image_url_en);
           failed.delete(updated.image_url_en);
-          picture?.querySelector('img')?.remove();
+          picture?.querySelector('img.card-art')?.remove();
           tile?.querySelector('.preview')?.remove();
           if (picture) picture.dataset.src = updated.image_url_en || '';
         }
@@ -567,7 +624,10 @@ function rules() {
     if (indices.length > 1) box.append(el('strong', chinese ? f.printed_name || f.name : f.name));
     if (mixed) box.append(el('small', label));
     const text = printed ? cleanPrintedText(card, f) : f.oracle_text;
-    box.append(el('p', text || '此面无规则文字'));
+    const body = text || '此面无规则文字';
+    const p = el('p');
+    p.append(withMana(body));
+    box.append(p);
   }
   for (const b of document.querySelectorAll('[data-mode]')) {
     b.disabled = b.dataset.mode === 'zh' && !chineseAvailable;
@@ -684,13 +744,15 @@ function renderDetail() {
   $('title').textContent = f?.printed_name || card?.zh_name || vault.zh_name || card?.en_name || selected;
   const manaCost = card?.faces.length > 1 ? f?.mana_cost : f?.mana_cost || card?.mana_cost || vault.mana_cost;
   $('subtitle').textContent = f?.name || selected;
-  $('mana').textContent = manaCost || '';
-  $('mana').hidden = !manaCost;
+  const mana = $('mana');
+  mana.replaceChildren();
+  if (manaCost) mana.append(withMana(manaCost));
+  mana.hidden = !manaCost;
   $('type-line').textContent = [f?.printed_type_line, f?.type_line].filter(Boolean).join(' · ');
   const traits = $('traits');
   traits.replaceChildren();
   const color = vault.color_identity || card?.color_identity;
-  if (color) traits.append(badge('标识色 ' + color, 'identity'));
+  if (color) traits.append(colorBadge(color));
   if (f?.power != null) traits.append(badge(f.power + '/' + f.toughness));
   if (f?.loyalty != null) traits.append(badge('忠诚 ' + f.loyalty));
   const legality = card?.commander_legal;

@@ -35,6 +35,10 @@ summary { font-weight:650 }
 .mention .en { margin-left:6px; font-size:.8rem; font-weight:400; color:var(--cv-muted) }
 .mention .badge { flex:none }
 .badge { display:inline-block; width:fit-content; border:1px solid currentColor; border-radius:4px; font:600 .72rem/1.5 system-ui; padding:0 4px; color:var(--cv-muted) }
+/* 法术力符号：与正文同高，基线略下移，和官方牌面的排版一致。 */
+.mana-sym { display:inline-block; width:1.05em; height:1.05em; vertical-align:-0.16em; margin:0 1px; flex:none }
+/* 只放符号的徽章：改成 flex 排布，图标略放大，小字号下仍清晰。 */
+.badge.icons { display:inline-flex; align-items:center; gap:1px; padding:2px 3px; line-height:1 }
 .identity { color:var(--cv-accent) }
 .owned,.genuine { color:var(--cv-green) }
 .gc { color:var(--cv-purple) }
