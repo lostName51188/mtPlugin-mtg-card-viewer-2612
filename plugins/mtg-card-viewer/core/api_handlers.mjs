@@ -229,7 +229,8 @@ export function createApi({ store, vault, scryfall, session, translator, project
 
   get('/api/image', async ({ id, set, cn, face = '0', lang, name }, signal) => {
     if (!['0','1'].includes(face)) return fail(404, '未知卡图');
-    const headers = { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400' };
+    // 卡图按 id/印次 + 面 + 语言唯一确定，内容不会再变，可以长期强缓存。
+    const headers = { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=604800, immutable' };
     let bytes;
     if (id !== undefined) {
       lang ??= 'en';
@@ -238,7 +239,11 @@ export function createApi({ store, vault, scryfall, session, translator, project
     } else if (printingFields(set, cn, lang || '')) {
       const result = await scryfall.getPrintingImage(set, cn, lang || '', Number(face), { expectedName: name || '', signal });
       bytes = result?.bytes;
-      if (result?.fallback) headers['X-Printing-Lang-Fallback'] = result.resolvedLang;
+      // 语言回退的结果会随中文图补齐而改变，不能按「内容永不变化」强缓存。
+      if (result?.fallback) {
+        headers['X-Printing-Lang-Fallback'] = result.resolvedLang;
+        headers['Cache-Control'] = 'private, max-age=86400';
+      }
     }
     return bytes ? new Response(bytes, { headers }) : fail(404, '未知卡图');
   });

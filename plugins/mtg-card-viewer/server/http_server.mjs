@@ -6,6 +6,9 @@ const assets = new Map([['/styles.css', 'text/css'], ['/app.js', 'application/ja
   ['/decks.css', 'text/css'], ['/decks.js', 'application/javascript']]);
 const asset = path => new URL('../core/public' + path, import.meta.url);
 const conflict = '该链接属于另一项目，请在当前对话重新打开';
+// 卡图下载的整链路上限（含排队）。首字节实测约 1.6 秒、整张约 2.5 秒，
+// 链路抖动时 12 秒会把排在后面的请求全部误杀成 500。
+const IMAGE_TIMEOUT = 30000;
 
 export function preferredPort(projectId) {
   return 48000 + (parseInt(projectId.slice(0, 4), 16) % 1000 || 0);
@@ -90,13 +93,15 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Content-Type-Options': 'nosniff' });
       res.flushHeaders();
       server.streams.add(res);
+      // 断开的连接上 write 会抛错，且这里都在异步回调里，抛出去就是进程退出。
+      const push = line => { if (!res.destroyed && !res.writableEnded) res.write(line); };
       const unsubscribe = api.onFocusChange(({ card, seq }) => {
-        res.write('event: focus\ndata: ' + JSON.stringify({ card, seq }) + '\n\n');
+        push('event: focus\ndata: ' + JSON.stringify({ card, seq }) + '\n\n');
       });
       const unsubscribeDeck = api.onDeckFocusChange?.(focus => {
-        res.write('event: deck_focus\ndata: ' + JSON.stringify(focus) + '\n\n');
+        push('event: deck_focus\ndata: ' + JSON.stringify(focus) + '\n\n');
       });
-      const heartbeat = setInterval(() => res.write(': ping\n\n'), 25000);
+      const heartbeat = setInterval(() => push(': ping\n\n'), 25000);
       res.once('close', () => {
         clearInterval(heartbeat);
         unsubscribe();
@@ -121,11 +126,20 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
       if (query.name) cooldown.set(query.name.trim().toLowerCase(), now + 10000);
     }
     const imageRequest = path === '/api/image' ? new AbortController() : null;
+    let imageTimedOut = false;
     if (imageRequest) {
-      const timeout = setTimeout(() => imageRequest.abort(), 12000);
+      const timeout = setTimeout(() => { imageTimedOut = true; imageRequest.abort(); }, IMAGE_TIMEOUT);
       res.once('close', () => { clearTimeout(timeout); imageRequest.abort(); });
     }
-    const result = await handler(req.method === 'POST' ? await readBody(req) : query, imageRequest?.signal);
+    let result;
+    try {
+      result = await handler(req.method === 'POST' ? await readBody(req) : query, imageRequest?.signal);
+    } catch (error) {
+      // 面板被刷新或关掉时浏览器主动断开，属正常路径，静默收场。
+      if (res.destroyed || res.headersSent) return;
+      if (imageTimedOut) return json(504, { error: '卡图下载超时' });
+      throw error;
+    }
     if (res.destroyed) return;
     // A first lookup can resolve an unknown name to a printing ID.
     if (expires && result?.card?.id) cooldown.set(result.card.id, expires);
@@ -135,8 +149,13 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
   }
   const server = new ViewerServer((req,res) => {
     handle(req,res).catch(error => {
-      res.writeHead(error.status || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: error.status ? error.message : '本地查牌服务读取失败' }));
+      // 响应已经写出去再 writeHead 会抛 ERR_HTTP_HEADERS_SENT，而这里是在 rejection
+      // 回调里抛，没有外层 catch，等于整个面板进程退出。断开的连接直接收场。
+      if (res.destroyed || res.headersSent) { res.destroy?.(); return; }
+      try {
+        res.writeHead(error.status || 500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: error.status ? error.message : '本地查牌服务读取失败' }));
+      } catch { res.destroy?.(); }
     });
   });
   try { await listen(server, preferredPort(projectId)); }

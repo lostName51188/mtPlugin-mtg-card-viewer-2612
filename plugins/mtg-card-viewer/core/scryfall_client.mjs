@@ -52,6 +52,11 @@ const FILE_ORIGIN = 'https://cards.scryfall.io/';
 // 429 只再试一次：官方要求收到 429 必须主动降速，放大重试会变成请求风暴。
 const MAX_429_RETRY = 1;
 const MAX_BACKOFF = 30000;
+// *.scryfall.io 不限速，但仍要限并发：单路串行会让一页卡图排成一条长队
+// （实测单张 normal 图首字节约 1.6 秒，100 张串行就是几分钟）。6 路接近浏览器的连接数上限。
+const FILE_CONCURRENCY = 6;
+// 单次请求的默认超时。卡图首字节实测 1.6 秒、传输 2.5 秒左右，链路抖动时 12 秒会误杀。
+const FETCH_TIMEOUT = 30000;
 
 // Match Python str.strip()/re \s, including NEL and the four ASCII separators.
 const stripPrintingField = value => value.replace(/^[\p{White_Space}\x1c-\x1f]+|[\p{White_Space}\x1c-\x1f]+$/gu, '');
@@ -99,6 +104,7 @@ export class ScryfallClient {
     this.catalog = store.readCatalog() || { names: [], savedAt: 0 };
     this.pending = new Map();
     this.pendingPrintings = new Map();
+    this.pendingImages = new Map();
     this.pendingRulings = new Map();
     // 上一次没拿到中文的牌，冷却期内不再重试，避免源不可用时每次查牌都多打两轮请求。
     this.mtgchTried = new Map();
@@ -116,8 +122,10 @@ export class ScryfallClient {
 
   /** 把请求排进对应通道，保证两次请求的间隔不小于官方上限。 */
   queue(bucket, interval, url, options) {
-    const state = this.buckets.get(bucket) || { lastStart: -Infinity, turn: Promise.resolve() };
+    const state = this.buckets.get(bucket) || { lastStart: -Infinity, turn: Promise.resolve(), active: 0, waiters: [] };
     this.buckets.set(bucket, state);
+    // 不限速的通道（卡图文件源）不排队，只限并发；限速通道严格串行，否则间隔算不准。
+    if (interval <= 0) return this.concurrent(state, url, options);
     const run = state.turn.then(async () => {
       if (options?.signal?.aborted) return null;
       const wait = interval - (performance.now() - state.lastStart);
@@ -126,14 +134,30 @@ export class ScryfallClient {
         if (options?.signal?.aborted) return null;
       }
       state.lastStart = performance.now();
-      const signal = options?.signal || AbortSignal.timeout(12000);
-      return this.fetchImpl(String(url), {
-        ...options, headers: { ...headers, ...options?.headers }, signal, redirect: 'error',
-      });
+      return this.send(url, options);
     });
     // 通道链不能因为单次失败而中断，否则后续请求再也排不进来。
     state.turn = run.then(() => {}, () => {});
     return run;
+  }
+
+  /** 不限速通道的并发池：拿到空位就发，凑满 FILE_CONCURRENCY 后排队等空位。 */
+  concurrent(state, url, options) {
+    const start = async () => {
+      if (options?.signal?.aborted) return null;
+      state.active += 1;
+      try { return await this.send(url, options); }
+      finally { state.active -= 1; state.waiters.shift()?.(); }
+    };
+    if (state.active < FILE_CONCURRENCY) return start();
+    return new Promise(resolve => state.waiters.push(() => resolve(start())));
+  }
+
+  send(url, options) {
+    const signal = options?.signal || AbortSignal.timeout(FETCH_TIMEOUT);
+    return this.fetchImpl(String(url), {
+      ...options, headers: { ...headers, ...options?.headers }, signal, redirect: 'error',
+    });
   }
 
   async request(url, options = {}) {
@@ -439,16 +463,14 @@ export class ScryfallClient {
     if (expectedName && front(record.en_name) !== front(expectedName)) return null;
     const source = record.images[face];
     if (!URL.canParse(source)) return null;
-    const url = new URL(source);
-    if (url.protocol !== 'https:' || url.origin !== 'https://cards.scryfall.io' || url.username || url.password) return null;
+    // 只接受 Scryfall 文件源的 https 地址；校验在 imageOnce/downloadImage 里统一做。
+    if (!String(source).startsWith(FILE_ORIGIN)) return null;
     const file = 'print_' + key + '_' + face + '.jpg';
     let bytes = this.store.readImage(file);
     if (!bytes) {
-      const response = await this.request(url, { signal });
-      if (!response) return null;
-      bytes = Buffer.from(await response.arrayBuffer());
+      bytes = await this.imageOnce(file, source, signal);
+      if (!bytes) return null;
       if (source !== this.store.readPrinting(key)?.images?.[face]) return null;
-      this.store.writeImage(file, bytes);
     }
     const resolvedLang = record.resolved_lang;
     return { bytes, resolvedLang, fallback: Boolean(lang && resolvedLang && lang !== resolvedLang) };
@@ -460,12 +482,32 @@ export class ScryfallClient {
     const key = id + '_' + face + '_' + lang + '.jpg';
     const cached = this.store.readImage(key);
     if (cached) return cached;
+    const bytes = await this.imageOnce(key, source, signal);
+    if (!bytes) return null;
+    // 下载期间卡片元数据可能换成新图源，旧图不返回。
+    if (source !== this.store.imageSource(id, face, lang)) return null;
+    return bytes;
+  }
+
+  /**
+   * 同一张图被多路同时要（格子、放大视图、中英切换）时只下载一次。
+   * 调用方的 signal 只结束它自己的等待，不取消别人的下载；下载本身用默认超时。
+   */
+  async imageOnce(key, source, signal) {
+    if (!this.pendingImages.has(key)) {
+      this.pendingImages.set(key, this.downloadImage(key, source).finally(() => this.pendingImages.delete(key)));
+    }
+    const bytes = await this.pendingImages.get(key);
+    signal?.throwIfAborted();
+    return bytes;
+  }
+
+  async downloadImage(key, source) {
     const url = new URL(source);
     if (url.origin !== 'https://cards.scryfall.io' || url.username || url.password) return null;
-    const response = await this.request(url, { signal });
+    const response = await this.request(url, {});
     if (!response) return null;
     const bytes = Buffer.from(await response.arrayBuffer());
-    if (source !== this.store.imageSource(id, face, lang)) return null;
     this.store.writeImage(key, bytes);
     return bytes;
   }

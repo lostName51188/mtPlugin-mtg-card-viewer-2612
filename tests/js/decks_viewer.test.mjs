@@ -208,7 +208,7 @@ test('实际面板脚本：文本/卡图切换、曲线筛选、增量补图、�
   await timers.shift().fn();
   assert.deepEqual([...observed],old);
   seen(old.map(target=>({target,isIntersecting:true})));
-  assert.equal(signals.length,4);
+  assert.equal(signals.length,7);
   const opening = context.openCard('Front'); await wait();
   assert.ok(get('card-modal').open); assert.ok(signals.every(s=>s.aborted));
   const newer = context.openCard('A');
@@ -237,7 +237,9 @@ test('实际面板脚本：文本/卡图切换、曲线筛选、增量补图、�
   assert.equal(get('external').hidden,true);
   assert.deepEqual(calls.filter(u=>u.pathname==='/api/rulings').map(u=>u.searchParams.get('refresh')), ['0','1']);
   assert.equal(calls.filter(u=>u.pathname==='/api/card').at(-1).searchParams.get('refresh'),'1');
-  get('dismiss').onclick(); assert.equal(signals.length,8);
+  get('dismiss').onclick();
+  // 7 张卡一轮全发（并发上限 8），浮窗打开期间中断，关闭后补回同样 7 张。
+  assert.equal(signals.length,14);
   assert.ok(calls.filter(u=>u.pathname==='/api/deck').every(u=>!u.searchParams.has('refresh')));
 });
 

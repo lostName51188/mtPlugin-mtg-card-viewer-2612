@@ -40,7 +40,7 @@ let deckSeq = 0, listSeq = 0, timer, eventController, reconnect, hiddenPage = fa
 let selected = '', card, vault, face = 0, artLang = 'en', mode = 'zh', modalSeq = 0;
 try { modeView = localStorage.getItem('deck-viewer-mode') === 'text' ? 'text' : 'visual'; } catch {}
 const pressed = (b, value) => b.setAttribute('aria-pressed', String(value));
-const images = new Map(), requests = new Map(), nearby = new Set(), failed = new Set();
+const images = new Map(), requests = new Map(), nearby = new Set(), failed = new Set(), retried = new Set();
 const observer = new IntersectionObserver(entries => {
   for (const entry of entries) {
     if (entry.isIntersecting && entry.target.isConnected) nearby.add(entry.target);
@@ -57,6 +57,7 @@ function clearImages() {
   observer.disconnect();
   nearby.clear();
   failed.clear();
+  retried.clear();
   for (const object of images.values()) URL.revokeObjectURL(object);
   images.clear();
 }
@@ -64,6 +65,8 @@ function putImage(node, src) {
   if (!node.querySelector('img')) {
     const img = el('img', '', node.className === 'list-card' ? 'preview' : '');
     img.alt = '';
+    // 解码放到解码线程，100 张图同时解码会卡住主线程。
+    img.decoding = 'async';
     img.src = src;
     node.append(img);
   }
@@ -73,10 +76,17 @@ async function fetchImage(src, controller) {
     const url = new URL(src, location.href);
     if (url.origin !== location.origin || url.pathname !== '/api/image') throw Error('无效卡图地址');
     const response = await request(url.pathname, Object.fromEntries(url.searchParams), null, controller.signal);
-    if (!response.ok) throw Error('卡图不可用');
+    // 4xx 是确定性结果：源上确实没有这张图，重试只会重复打源。5xx 与超时才算链路抖动。
+    if (!response.ok) throw Object.assign(Error('卡图不可用'), { retryable: response.status >= 500 });
     const blob = response.blob ? await response.blob() : new Blob([await response.arrayBuffer()]);
     if (!controller.signal.aborted) images.set(src, URL.createObjectURL(blob));
-  } catch { if (!controller.signal.aborted) failed.add(src); }
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    if (error?.retryable === false) { failed.add(src); return; }
+    // 链路抖动或超时先自动重试一次，第二次仍失败才退到后备图：一次抖动不该让整页缺图。
+    if (retried.has(src)) failed.add(src);
+    else retried.add(src);
+  }
   finally { requests.delete(src); pumpImages(); }
 }
 function pumpImages() {
@@ -86,7 +96,8 @@ function pumpImages() {
     const src = node.dataset.src;
     if (!node.isConnected || !src || failed.has(src)) continue;
     if (images.has(src)) putImage(node, images.get(src));
-    else if (requests.size < 4 && !requests.has(src)) {
+    // 服务端已把卡图下载并发放到 6 路，前端再压到 4 路等于自我限速；8 路与浏览器单源连接数上限接近。
+    else if (requests.size < 8 && !requests.has(src)) {
       const controller = new AbortController();
       requests.set(src, controller);
       void fetchImage(src, controller);

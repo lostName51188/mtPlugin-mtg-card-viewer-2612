@@ -301,7 +301,7 @@ function routes(deps) {
   return (path, query) => routes.get('GET /api/'+path)(query);
 
 }
-test('图片路由先校验本地元数据白名单，已知 ID 返回二进制和私有缓存头', async t => {
+test('图片路由先校验本地元数据白名单，已知 ID 返回二进制和长期强缓存头', async t => {
   const {client,store,calls} = setup(t,url => url.pathname==='/cards/named'?base:
     url.hostname==='cards.scryfall.io'?new Response(new Uint8Array([1,2,3])):null);
   const call = routes({store,scryfall:client});
@@ -311,7 +311,7 @@ test('图片路由先校验本地元数据白名单，已知 ID 返回二进制�
   assert.equal((await call('image',{id,face:'1'})).status,404);
   const r = await call('image',{id});
   assert.equal(r.status,200); assert.equal(r.headers.get('content-type'),'image/jpeg');
-  assert.equal(r.headers.get('Cache-Control'),'private, max-age=86400'); assert.deepEqual([...new Uint8Array(await r.arrayBuffer())],[1,2,3]);
+  assert.equal(r.headers.get('Cache-Control'),'public, max-age=604800, immutable'); assert.deepEqual([...new Uint8Array(await r.arrayBuffer())],[1,2,3]);
 });
 test('列表立即返回、同一 etag 返回未变化；搜索去重并优先本地，单卡采用牌册颜色', async t => {
   const {client,store} = setup(t,assert.fail);
@@ -444,4 +444,46 @@ test('版本图拒绝其他图源及 userinfo，成功元数据 30 天后刷新'
   }
   assert.equal(calls.length,3);
   assert.ok(calls.every(c => c.url.hostname === 'api.scryfall.com'));
+});
+
+test('卡图文件源按 6 路并发下载，不再一路串行', async t => {
+  const dir = mkdtempSync(join(tmpdir(),'mtg-img-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  let active = 0, peak = 0, calls = 0;
+  const fetchImpl = async () => {
+    calls += 1; active += 1; peak = Math.max(peak,active);
+    await new Promise(resolve => setTimeout(resolve,20));
+    active -= 1;
+    return new Response(Buffer.from([0xff,0xd8,0xff]));
+  };
+  const client = new ScryfallClient(new CacheStore(dir),{fetchImpl});
+  const started = performance.now();
+  const urls = Array.from({length:12},(_,n)=>'https://cards.scryfall.io/normal/img'+n+'.jpg');
+  const responses = await Promise.all(urls.map(url => client.request(new URL(url),{})));
+  const elapsed = performance.now() - started;
+  assert.equal(calls,12);
+  assert.equal(responses.length,12);
+  assert.ok(responses.every(response => response.status === 200));
+  // 12 张、上限 6 路：峰值必须是 6；串行至少要 12×20=240ms，6 路约 40ms。
+  assert.equal(peak,6);
+  assert.ok(elapsed < 150,'12 张卡图耗时 '+Math.round(elapsed)+'ms，未并发');
+});
+
+test('同一张图多路并发只下载一次并共用结果', async t => {
+  const dir = mkdtempSync(join(tmpdir(),'mtg-img-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  let calls = 0;
+  const written = [];
+  const store = { readCatalog:()=>null, imageUrlById:new Map(),
+    imageSource:()=>'https://cards.scryfall.io/normal/sol.jpg',
+    readImage:()=>null, writeImage:(key,data)=>written.push({key,size:data.length}) };
+  const client = new ScryfallClient(store,{fetchImpl:async () => {
+    calls += 1;
+    await new Promise(resolve => setTimeout(resolve,20));
+    return new Response(Buffer.from([1,2,3]));
+  }});
+  const results = await Promise.all([0,1,2,3].map(() => client.getCardImage(id,0,'en')));
+  assert.equal(calls,1);
+  assert.deepEqual(written,[{key:id+'_0_en.jpg',size:3}]);
+  for (const bytes of results) assert.deepEqual([...bytes],[1,2,3]);
 });
