@@ -180,16 +180,16 @@ def apply_metadata(conn, records, names, *, preserve_existing_decks=False):
         name = r.get("name") or r["en_name"]
         front, separator, _ = name.partition(" // ")
         key = name.casefold()
-        active_matches = active_fronts.get(key, ())
-        if requested.isdisjoint((key, front.casefold())) and requested.isdisjoint(n.casefold() for n in active_matches):
+        if requested.isdisjoint((key, front.casefold())):
             continue
         existing = [n for n, in conn.execute(
             "SELECT en_name FROM cards WHERE casefold(en_name) IN (?,?) ORDER BY en_name", (front.casefold(), key))]
         if len(existing) > 1:
             raise ValueError(f"需要唯一牌名 {name!r}：{existing}")
-        if len(active_matches) > 1:
-            raise ValueError(f"需要唯一牌名 {name!r}：{sorted(active_matches)}")
         stored = existing[0] if existing else None
+        active_matches = active_fronts.get(key, ())
+        if not stored and len(active_matches) > 1:
+            raise ValueError(f"需要唯一牌名 {name!r}：{sorted(active_matches)}")
         target = stored or next(iter(active_matches), None)
         zh = r.get("zh_name") or (r.get("printed_name") if r.get("lang") == "zhs" else "") or ""
         protected = preserve_existing_decks and target in active
@@ -216,11 +216,14 @@ def apply_metadata(conn, records, names, *, preserve_existing_decks=False):
                                ("is_saga", "Saga" in types), ("is_enchantment", "Enchantment" in types)):
             if present or r.get(field):
                 conn.execute(f"UPDATE cards SET {field}=1 WHERE en_name=? AND {field}=0", (name,))
-    # Check after all writes so a later catalog entry cannot shadow a snapshot translation.
+    # Resolve translations after all English names and aliases are known.
     for key, names_seen in translations.items():
+        if key in aliases or key in requested or conn.execute(
+                "SELECT 1 FROM cards WHERE casefold(en_name)=?", (key,)).fetchone():
+            continue
         targets = {renamed.get(n, n) for n in names_seen}
-        targets.update(row["en_name"] for row in exact_cards(conn, key))
-        if key in aliases:
-            targets.add(aliases[key])
+        targets.update(n for n, in conn.execute(
+            "SELECT en_name FROM cards WHERE casefold(zh_name)=? OR casefold(rtrim(zh_name, '*'))=NULLIF(?, '')",
+            (key, key.rstrip("*"))))
         aliases[key] = next(iter(targets)) if len(targets) == 1 else None
     return aliases

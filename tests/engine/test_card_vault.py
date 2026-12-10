@@ -775,6 +775,34 @@ class VaultTest(unittest.TestCase):
         error = self.import_with_snapshot("26", listing, records[:1], {"重名": "unowned"}, ok=False)
         self.assertIn("需要唯一牌名", error)
 
+    def test_snapshot_translation_preserves_exact_english_source(self):
+        records = [{"name": "Captain", "type_line": "Legendary Creature", "color_identity": ["U"]},
+                   {"name": "Alpha", "type_line": "Creature", "color_identity": ["U"], "zh_name": "Captain"}]
+        self.import_with_snapshot("26", "98 Forest\n1 Alpha\nCommander\n1 Captain", records, {"Captain": "new"})
+        slots = self.call("deck", "show", "26")["cards"]
+        self.assertEqual({s["en_name"]: s["physical_status"] for s in slots},
+                         {"Captain": "genuine", "Alpha": "unowned", "Forest": "unowned"})
+
+    def test_shared_active_front_preserves_exact_english_names(self):
+        from card_vault.catalog import catalog
+
+        full = "Alpha // Omega"
+        with closing(connect(self.db)) as conn, conn:
+            conn.execute("BEGIN")
+            rename_card(conn, "Alpha", full)
+            rename_card(conn, "Captain", "Alpha // Zeta")
+        with self.subTest(name=full):
+            records = [{"name": full, "type_line": "Creature", "color_identity": ["U"]}, {"name": "Alpha"}]
+            self.import_with_snapshot("25", f"99 Forest\n1 {full}", records)
+            slots = self.call("deck", "show", "25")["cards"]
+            self.assertEqual([s["en_name"] for s in slots if s["role"] == "commander"], [full])
+        with self.subTest(name="Alpha"):
+            with closing(connect(self.db)) as conn, conn:
+                catalog(conn, "Alpha", category="生物", color_identity="G")
+            self.import_with_snapshot("26", "99 Forest\n1 Alpha", [{"name": "Alpha"}])
+            slots = self.call("deck", "show", "26")["cards"]
+            self.assertEqual([s["en_name"] for s in slots if s["role"] == "commander"], ["Alpha"])
+
     def test_shared_active_front_rejects_front_only_metadata(self):
         with closing(connect(self.db)) as conn, conn:
             conn.execute("BEGIN")
