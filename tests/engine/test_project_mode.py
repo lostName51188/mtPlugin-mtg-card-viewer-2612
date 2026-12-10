@@ -435,7 +435,7 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         result = subprocess.run([sys.executable, "-B", "-c", script, str(self.database), phase, str(self.repo)],
                                 cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
-        self.assertEqual(json.loads((self.repo / CONFIG_NAME).read_bytes())["engine_min_version"], "4")
+        self.assertEqual(json.loads((self.repo / CONFIG_NAME).read_bytes())["engine_min_version"], "5")
         return self.database.parent / "migrations" / "pending"
 
     def test_migration_retries_after_files_replaced_before_commit(self):
@@ -446,7 +446,7 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         self.assertIn("pending", str(self.call("schema", "migrate", "--dry-run")["data"]))
         self.assertEqual(tree(self.repo), before)
         result = self.call("schema", "migrate", "--apply")["data"]
-        self.assertEqual((result["from_schema_version"], result["schema_version"]), ("3", "4"))
+        self.assertEqual((result["from_schema_version"], result["schema_version"]), ("3", "5"))
         self.assertFalse(pending.exists())
         groups = self.call("printing", "list", "Forest")["data"]["binder_items"][0]["printings"]
         self.assertEqual([(g["set_code"], g["collector_number"], g["qty"]) for g in groups], [("cmm", "410", 3)])
@@ -456,8 +456,8 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
     def test_migration_retries_after_commit_without_replacing_files(self):
         pending = self.interrupt_migration_at_commit("after")
         self.assertTrue(pending.is_file())
-        saved, = pending.parent.glob("pre-v4-*.sqlite3")
-        (pending.parent / "pre-v4-20000101T000000000000Z.sqlite3").touch()
+        saved, = pending.parent.glob("pre-v5-*.sqlite3")
+        (pending.parent / "pre-v5-20000101T000000000000Z.sqlite3").touch()
         result = self.call("schema", "migrate", "--apply")["data"]
         self.assertTrue(result["already_migrated"])
         self.assertEqual(result["backup_path"], str(saved))
@@ -623,7 +623,7 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         for key in ("db", "docs_dir"):
             config.write_text(json.dumps(dict(DEFAULT_CONFIG, **{key: "escape/outside"})))
             self.assertIn("逃出", str(self.call("sync", ok=False)["errors"]))
-        config.write_text(json.dumps(dict(DEFAULT_CONFIG, engine_min_version="5")))
+        config.write_text(json.dumps(dict(DEFAULT_CONFIG, engine_min_version="6")))
         self.assertIn("升级", str(self.call("sync", ok=False)["errors"]))
         config.write_text(json.dumps(DEFAULT_CONFIG))
         for key, value in (("schema_version", "99"), ("state_key_mode", "absolute")):
@@ -634,7 +634,7 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
             self.call("backup", "list", ok=False)
             self.assertEqual(self.database.read_bytes(), before)
             with closing(db.connect(self.database)) as conn:
-                db.set_meta(conn, key, "4" if key == "schema_version" else "logical")
+                db.set_meta(conn, key, "5" if key == "schema_version" else "logical")
 
     def test_init_conflicts_and_empty_vault(self):
         for name in ("deck_lists.py", "vault", "01_x.txt", "dk_abcdef12_x.txt"):
@@ -1056,7 +1056,7 @@ sys.exit(cli.main(sys.argv[1:]))
                     self.assertEqual((db.assert_schema_lineage(conn), list(conn.execute(query))), (version, before))
                 self.call("schema", "migrate", "--apply")
                 with closing(db.connect(self.database)) as conn:
-                    self.assertEqual((db.assert_schema_lineage(conn), list(conn.execute(query))), ("4", before))
+                    self.assertEqual((db.assert_schema_lineage(conn), list(conn.execute(query))), ("5", before))
                 self.call("deck", "set-slot", did, "Sol Ring", "--status", "unowned")
                 self.audit()
 
@@ -1081,7 +1081,7 @@ sys.exit(cli.main(sys.argv[1:]))
                 cli.restore(main, self.database.parent)
             self.assertEqual(list(main.iterdump()), before)
 
-    def test_schema_v2_to_v4_migration_readonly_and_rollback(self):
+    def test_schema_v2_to_v5_migration_readonly_and_rollback(self):
         self.call("init")
         did = self.import_deck("--owner", "--title", "测试 (森)")["data"]["deck_id"]
         # Simulate a legacy schema v2 database on disk with the old column name and bootstrapped_at
@@ -1110,7 +1110,7 @@ sys.exit(cli.main(sys.argv[1:]))
         tx_id = write_res["tx_id"]
         backup_id = write_res["data"]["backup_id"]
         with closing(db.connect(self.database)) as conn:
-            self.assertEqual(db.meta(conn, "schema_version"), "4")
+            self.assertEqual(db.meta(conn, "schema_version"), "5")
             self.assertTrue(db.meta(conn, "initialized_at"))
             cols = {r["name"] for r in db.rows(conn, "PRAGMA table_info(decks)")}
             self.assertIn("note_filename", cols)
@@ -1121,7 +1121,7 @@ sys.exit(cli.main(sys.argv[1:]))
         # Same-version rollback retains the migrated note filename.
         self.call("rollback", backup_id, "--sync")
         with closing(db.connect(self.database)) as conn:
-            self.assertEqual(db.meta(conn, "schema_version"), "4")
+            self.assertEqual(db.meta(conn, "schema_version"), "5")
             self.assertEqual(db.rows(conn, "SELECT note_filename FROM decks")[0]["note_filename"], f"{did}_测试 (森).md")
         self.assertFalse(self.call("inventory", "search", "--scope", "binder")["data"])
         self.audit()

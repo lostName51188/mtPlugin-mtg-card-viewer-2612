@@ -48,7 +48,7 @@ test('真实 stdio 初始化、链接、建册与库存变化，原面板及项�
   assert.equal((await client.init()).protocolVersion,'2024-11-05');
   assert.deepEqual((await client.rpc('ping')).result,{});
   const {tools} = (await client.rpc('tools/list')).result;
-  assert.equal(new Set(tools.map(t=>t.name)).size,8);
+  assert.equal(new Set(tools.map(t=>t.name)).size,10);
   assert.equal((await client.rpc('unknown')).error.code,-32601);
   assert.equal((await client.rpc('tools/call',{name:'mtg_lookup_card',arguments:{}})).error.code,-32602);
   client.send({method:'notifications/cancelled',params:{requestId:999}});
@@ -97,7 +97,7 @@ test('真实 stdio 初始化、链接、建册与库存变化，原面板及项�
   }
   engine(['init']);
   const after = await client.call('mtg_vault_status');
-  assert.equal(after.vault_schema_version, '4'); assert.equal(after.migration_required, false);
+  assert.equal(after.vault_schema_version, '5'); assert.equal(after.migration_required, false);
   assert.equal(after.project_id,before.project_id); assert.equal(after.viewer_url,before.viewer_url);
   assert.equal(after.workspace_dir,repo); assert.equal(after.workspace_confirmation_required,false);
   assert.equal(after.vault_initialized,true); assert.equal(after.vault_mode,'project');
@@ -274,4 +274,45 @@ test('v4 撞号库在 MCP 状态查询中保留错误且不改变库内容', asy
     assert.equal((await client.call('mtg_vault_status')).vault_error_code, 'SCHEMA_COLLISION', sql);
     assert.deepEqual(readFileSync(dbPath), before);
   }
+});
+
+test('临时 v5 项目的真实牌册保存、聚焦与版本冲突', async t => {
+  const { tmp, repo, project, env } = fixture(t);
+  const client = openClient(t, { cwd: tmp, env, roots: [{ uri: pathToFileURL(repo).href }] });
+  await client.init();
+  const before = await client.call('mtg_vault_status');
+  const [cmd, ...prefix] = before.write_command_prefix;
+  execFileSync(cmd, [...prefix, 'init', '--agent', 'WorkBuddy', '--reason', '离线测试', '--json']);
+  const page = await (await fetch(before.binders_url)).text();
+  const token = page.match(/name="viewer-token" content="([a-f0-9]{64})"/)[1];
+  const api = async path => (await fetch(before.base_url + '/api/' + path, { headers: { 'X-Viewer-Token': token } })).json();
+  const binderList = await client.call('mtg_list_binders');
+  assert.equal(binderList.binders_url, before.base_url + '/binders?project=' + project);
+  const changes = { expected_revision: binderList.state_revision, operations: [
+    { op: 'create_binder', tmp_id: 'tmp_bd_test', name: '测试册' },
+    { op: 'add_entry', binder_id: 'tmp_bd_test', page: 1, pocket: 3, en_name: '阳光戒', qty: 2 },
+  ] };
+  const apply = async payload => fetch(before.base_url + '/api/binders/apply', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': token }, body: JSON.stringify(payload) });
+  assert.equal((await (await apply({ ...changes, dry_run: true })).json()).dry_run, true);
+  assert.deepEqual((await client.call('mtg_list_binders')).binders, []);
+  const saved = await (await apply(changes)).json();
+  assert.ok(saved.binder_id_map, JSON.stringify(saved));
+  const binderId = saved.binder_id_map.tmp_bd_test;
+  assert.equal((await api('binders')).state_revision, saved.state_revision);
+  const binder = await api('binder?id=' + binderId);
+  assert.equal(binder.entries[0].qty, 2);
+  assert.equal(binder.entries[0].en_name, 'Sol Ring');
+  assert.equal((await api('stock?name=Sol+Ring')).binder_entries[0].pocket, 3);
+  const openedBinder = await client.call('mtg_open_binder_viewer', { binder_id: binderId });
+  assert.equal(new URL(openedBinder.binder_url).searchParams.get('binder'), binderId);
+  for (const binder_id of ['../', 'bd_ff']) {
+    const result = await client.rpc('tools/call', { name: 'mtg_open_binder_viewer', arguments: { binder_id } });
+    assert.equal(result.result.isError, true);
+  }
+  assert.equal((await apply(changes)).status, 409);
+  const cleanup = await apply({ expected_revision: saved.state_revision, operations: [
+    { op: 'delete_entry', entry_id: binder.entries[0].entry_id }, { op: 'delete_binder', binder_id: binderId },
+  ] });
+  assert.equal(cleanup.status, 200);
 });

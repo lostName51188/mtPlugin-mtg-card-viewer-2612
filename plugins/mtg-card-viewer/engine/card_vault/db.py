@@ -1,4 +1,5 @@
 """SQLite schema, schema lineage, and transaction support."""
+import hashlib
 import json
 import os
 import shutil
@@ -200,25 +201,95 @@ CREATE INDEX IF NOT EXISTS idx_deck_card_printings_printing
 CREATE INDEX IF NOT EXISTS idx_item_printings_printing
     ON item_printings(en_name, set_code, collector_number);
 """
-SCHEMA = V3_SCHEMA.replace(DECK_CARDS_V3_DEFINITION, DECK_CARDS_V4_DEFINITION) + V4_ADDITIONS_DDL
+V4_SCHEMA = V3_SCHEMA.replace(DECK_CARDS_V3_DEFINITION, DECK_CARDS_V4_DEFINITION) + V4_ADDITIONS_DDL
+
+V5_ADDITIONS_DDL = """
+CREATE TABLE IF NOT EXISTS binders (
+    binder_id  TEXT PRIMARY KEY NOT NULL,
+    name       TEXT NOT NULL,
+    page_rows  INTEGER NOT NULL DEFAULT 3 CHECK (typeof(page_rows)='integer' AND page_rows BETWEEN 1 AND 8),
+    page_cols  INTEGER NOT NULL DEFAULT 3 CHECK (typeof(page_cols)='integer' AND page_cols BETWEEN 1 AND 8),
+    pages      INTEGER NOT NULL DEFAULT 20 CHECK (typeof(pages)='integer' AND pages BETWEEN 1 AND 200),
+    sort_order INTEGER NOT NULL DEFAULT 0 CHECK (typeof(sort_order)='integer'),
+    notes      TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (substr(binder_id, 1, 3) = 'bd_' AND length(binder_id) BETWEEN 5 AND 32
+           AND substr(binder_id, 4) NOT GLOB '*[^0-9a-f]*'),
+    CHECK (length(trim(name)) BETWEEN 1 AND 64 AND name = trim(name))
+);
+
+CREATE TABLE IF NOT EXISTS binder_entries (
+    entry_id         TEXT PRIMARY KEY NOT NULL,
+    binder_id        TEXT,
+    page             INTEGER,
+    pocket           INTEGER,
+    slot_order       INTEGER NOT NULL DEFAULT 0 CHECK (typeof(slot_order)='integer' AND slot_order >= 0),
+    en_name          TEXT NOT NULL,
+    qty              INTEGER NOT NULL CHECK (typeof(qty)='integer' AND qty >= 1),
+    set_code         TEXT,
+    collector_number TEXT,
+    lang             TEXT NOT NULL DEFAULT '',
+    finish           TEXT NOT NULL DEFAULT '',
+    note             TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    CHECK (substr(entry_id, 1, 3) = 'be_' AND length(entry_id) BETWEEN 5 AND 40
+           AND substr(entry_id, 4) NOT GLOB '*[^0-9a-f]*'),
+    CHECK ((binder_id IS NULL AND page IS NULL AND pocket IS NULL)
+           OR (binder_id IS NOT NULL AND page IS NOT NULL AND pocket IS NOT NULL
+               AND typeof(page)='integer' AND page >= 1
+               AND typeof(pocket)='integer' AND pocket >= 1)),
+    CHECK ((set_code IS NULL AND collector_number IS NULL AND lang = '' AND finish = '')
+           OR (set_code IS NOT NULL AND collector_number IS NOT NULL
+               AND set_code != '' AND set_code = lower(trim(set_code))
+               AND collector_number != '' AND collector_number = trim(collector_number))),
+    CHECK (lang = lower(trim(lang))),
+    CHECK (finish = lower(trim(finish))),
+    FOREIGN KEY (binder_id) REFERENCES binders(binder_id) ON DELETE RESTRICT,
+    FOREIGN KEY (en_name) REFERENCES cards(en_name),
+    FOREIGN KEY (en_name, set_code, collector_number)
+        REFERENCES card_printings(en_name, set_code, collector_number)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_binders_name_nocase
+    ON binders(lower(name));
+CREATE INDEX IF NOT EXISTS idx_binder_entries_loc
+    ON binder_entries(binder_id, page, pocket, slot_order, entry_id);
+CREATE INDEX IF NOT EXISTS idx_binder_entries_card
+    ON binder_entries(en_name);
+CREATE INDEX IF NOT EXISTS idx_binder_entries_printing
+    ON binder_entries(en_name, set_code, collector_number)
+    WHERE set_code IS NOT NULL;
+"""
+SCHEMA = V4_SCHEMA + V5_ADDITIONS_DDL
 
 TABLE_KEYS = {
-    "cards": ("en_name",), "decks": ("deck_id",), "deck_cards": ("deck_id", "en_name", "role"),
-    "binder_items": ("en_name",), "in_transit_items": ("id",), "precon_maybe_items": ("en_name",),
-    "idle_proxies": ("en_name",),
-    "card_printings": ("en_name", "set_code", "collector_number"),
-    "deck_card_printings": ("deck_id", "en_name", "role", "set_code", "collector_number", "lang", "finish"),
-    "item_printings": ("location", "en_name", "set_code", "collector_number", "lang", "finish"),
     "meta": ("key",),
+    "cards": ("en_name",),
+    "card_printings": ("en_name", "set_code", "collector_number"),
+    "decks": ("deck_id",),
+    "deck_cards": ("deck_id", "en_name", "role"),
+    "deck_card_printings": ("deck_id", "en_name", "role", "set_code", "collector_number", "lang", "finish"),
+    "binders": ("binder_id",),
+    "binder_items": ("en_name",),
+    "binder_entries": ("entry_id",),
+    "item_printings": ("location", "en_name", "set_code", "collector_number", "lang", "finish"),
+    "in_transit_items": ("id",),
+    "precon_maybe_items": ("en_name",),
+    "idle_proxies": ("en_name",),
 }
 
 SCHEMA_FAMILY = "upstream"
-SCHEMA_VERSION = "4"
-SUPPORTED_SCHEMA_VERSIONS = ("1", "2", "3", SCHEMA_VERSION)
+SCHEMA_VERSION = "5"
+SUPPORTED_SCHEMA_VERSIONS = ("1", "2", "3", "4", SCHEMA_VERSION)
 LEGACY_COLUMN_ALIASES = {"decks": {LEGACY_NOTE_COL: "note_filename"}}
 V3_TABLES = frozenset(("meta", "cards", "decks", "deck_cards", "binder_items", "in_transit_items",
                        "precon_maybe_items", "idle_proxies", "audit_log", "sync_state"))
-V4_TABLES = frozenset(TABLE_KEYS) | {"audit_log", "sync_state"}
+V4_TABLES = frozenset(("meta", "cards", "decks", "deck_cards", "binder_items", "in_transit_items",
+                       "precon_maybe_items", "idle_proxies", "card_printings", "deck_card_printings",
+                       "item_printings", "audit_log", "sync_state"))
+V5_TABLES = V4_TABLES | {"binders", "binder_entries"}
 
 
 def now():
@@ -304,7 +375,9 @@ def _reference_columns(ddl, tables):
 
 
 V3_TABLE_COLUMNS = _reference_columns(V3_SCHEMA, V3_TABLES)
-V4_TABLE_COLUMNS = _reference_columns(SCHEMA, V4_TABLES)
+V4_TABLE_COLUMNS = _reference_columns(V4_SCHEMA, V4_TABLES)
+V5_TABLE_COLUMNS = _reference_columns(SCHEMA, V5_TABLES)
+VERSION_TABLE_COLUMNS = {"3": V3_TABLE_COLUMNS, "4": V4_TABLE_COLUMNS, "5": V5_TABLE_COLUMNS}
 
 
 def raw_schema_info(conn, *, schema="main"):
@@ -345,9 +418,9 @@ def assert_schema_lineage(conn, *, schema="main"):
     if version not in SUPPORTED_SCHEMA_VERSIONS:
         raise VaultError("UNSUPPORTED_SCHEMA", f"不支持的 schema_version {version!r}")
     legacy = version in ("1", "2")
-    if version == "4" and info["schema_family"] != SCHEMA_FAMILY:
+    if version in ("4", "5") and info["schema_family"] != SCHEMA_FAMILY:
         raise VaultError("SCHEMA_COLLISION", "schema_family 与官方版本不符")
-    columns = V4_TABLE_COLUMNS if version == "4" else V3_TABLE_COLUMNS
+    columns = VERSION_TABLE_COLUMNS.get(version, V3_TABLE_COLUMNS)
     extra = tables - columns.keys()
     missing = set() if legacy else columns.keys() - tables
     if extra or missing:
@@ -362,7 +435,7 @@ def assert_schema_lineage(conn, *, schema="main"):
         if extra or missing:
             raise VaultError("SCHEMA_COLLISION", "数据库列与声明的版本不符", table=table,
                              extra_columns=sorted(extra), missing_columns=sorted(missing))
-    if version == "4" and not _supports_unowned(conn, schema):
+    if version in ("4", "5") and not _supports_unowned(conn, schema):
         raise VaultError("SCHEMA_COLLISION", "槽位表缺少未持有状态", table="deck_cards")
     return version
 
@@ -378,7 +451,39 @@ def ddl_statements(script):
             yield statement.strip()
 
 
-def upgrade_in_memory(conn, *, defer_indexes=False):
+def backfill_binder_entries(conn, *, strict=True):
+    if conn.execute("SELECT 1 FROM binder_entries LIMIT 1").fetchone():
+        return
+    if not conn.execute("SELECT 1 FROM binder_items LIMIT 1").fetchone():
+        return
+    vault_id = meta(conn, "vault_id") or "vault"
+    slot_seq = 0
+    for row in rows(conn, "SELECT * FROM binder_items ORDER BY sort_order,en_name"):
+        name = row["en_name"]
+        groups = rows(conn, "SELECT set_code,collector_number,lang,finish,qty,created_at,updated_at "
+                      "FROM item_printings WHERE location='binder' AND en_name=? "
+                      "ORDER BY set_code,collector_number,lang,finish", (name,))
+        remaining = row["qty"]
+        overflow = sum(g["qty"] for g in groups) > remaining
+        if strict and overflow:
+            raise VaultError("PRINTING_OVERFLOW", f"{name} 版本分配超过卡本库存")
+        groups.append(dict(qty=remaining, created_at=row["updated_at"], updated_at=row["updated_at"]))
+        for idx, group in enumerate(groups):
+            if not remaining:
+                break
+            group["qty"] = min(group["qty"], remaining)
+            digest = hashlib.sha256(f"{vault_id}:{name}:{idx}".encode("utf-8")).hexdigest()
+            put(conn, "binder_entries", dict(entry_id="be_" + digest[:12], en_name=name, slot_order=slot_seq, **group))
+            slot_seq += 1
+            remaining -= group["qty"]
+        if overflow:
+            # Only the disposable read copy may reconcile an over-allocated legacy row.
+            from . import binders, printings
+            binders.sync_binder_rollups(conn, [name])
+            printings.prune_unused_printings(conn)
+
+
+def upgrade_in_memory(conn, *, defer_indexes=False, defer_v5_backfill=False, strict_backfill=True):
     """Build the current schema on a private copy or in a validated migration transaction."""
     for ddl in ddl_statements(V3_SCHEMA):
         table = ddl.split()[2]
@@ -409,9 +514,11 @@ def upgrade_in_memory(conn, *, defer_indexes=False):
         conn.execute(f"INSERT INTO deck_cards_v4 ({columns}) SELECT {columns} FROM deck_cards ORDER BY rowid")
         conn.execute("DROP TABLE deck_cards")
         conn.execute("ALTER TABLE deck_cards_v4 RENAME TO deck_cards")
-    for ddl in ddl_statements(V4_ADDITIONS_DDL):
-        if not (defer_indexes and ddl.startswith("CREATE INDEX")):
+    for ddl in ddl_statements(V4_ADDITIONS_DDL + V5_ADDITIONS_DDL):
+        if not (defer_indexes and ddl.startswith(("CREATE INDEX", "CREATE UNIQUE INDEX"))):
             conn.execute(ddl)
+    if not defer_v5_backfill:
+        backfill_binder_entries(conn, strict=strict_backfill)
     set_meta(conn, "schema_version", SCHEMA_VERSION)
     set_meta(conn, "schema_family", SCHEMA_FAMILY)
 
@@ -540,7 +647,7 @@ def validate_database(conn, paths):
 
 
 def _needs_memory_migration(conn):
-    return (meta(conn, "schema_version") or "1") in ("1", "2", "3")
+    return (meta(conn, "schema_version") or "1") in ("1", "2", "3", "4")
 
 
 def raw_read_connection(p, tmp):
@@ -581,7 +688,7 @@ def read_connection(p, tmp, *, writable_copy=False, allow_memory_upgrade=True, d
     if migrate_in_mem:
         try:
             conn.execute("BEGIN")
-            upgrade_in_memory(conn)
+            upgrade_in_memory(conn, strict_backfill=False)
             conn.commit()
         except BaseException:
             conn.close()

@@ -61,22 +61,38 @@ def capacity(conn, ref, name):
     return row[0] if row and row[0] else 0
 
 
+def writable(ref):
+    if ref == "binder":
+        raise ValueError("binder 版本写入必须经由 binders.py")
+
+
 def clear(conn, ref, name):
+    writable(ref)
     table, keys = scope(ref, name)
     conn.execute(f"DELETE FROM {table} WHERE " + condition(keys), tuple(keys.values()))
 
 
-def assign(conn, ref, name, spec, qty):
+def ensure_printing(conn, name, spec):
     attrs = attributes(spec)
     stamp = db.now()
     parent = dict(en_name=name, set_code=attrs["set_code"], collector_number=attrs["collector_number"])
     metadata = {k: spec[k] for k in METADATA if spec.get(k)}
     db_values = dict(**parent, **metadata, updated_at=stamp)
     cols = ",".join(db_values)
-    conflict = ("DO UPDATE SET " + ",".join(f"{k}=excluded.{k}" for k in (*metadata, "updated_at"))
-                if metadata else "DO NOTHING")
+    conflict = "DO NOTHING"
+    if metadata:
+        changes = ",".join(f"{k}=excluded.{k}" for k in (*metadata, "updated_at"))
+        changed = " OR ".join(f"{k}!=excluded.{k}" for k in metadata)
+        conflict = f"DO UPDATE SET {changes} WHERE {changed}"
     conn.execute(f"INSERT INTO card_printings ({cols}) VALUES ({','.join('?' * len(db_values))}) "
                  f"ON CONFLICT(en_name,set_code,collector_number) {conflict}", tuple(db_values.values()))
+    return attrs
+
+
+def assign(conn, ref, name, spec, qty):
+    writable(ref)
+    attrs = ensure_printing(conn, name, spec)
+    stamp = db.now()
     table, keys = scope(ref, name)
     values = dict(**keys, **attrs, qty=qty, created_at=stamp, updated_at=stamp)
     conn.execute(f"INSERT INTO {table} ({','.join(values)}) VALUES ({','.join('?' * len(values))}) "
@@ -85,6 +101,7 @@ def assign(conn, ref, name, spec, qty):
 
 
 def deduct(conn, ref, name, spec, qty):
+    writable(ref)
     table, keys = scope(ref, name)
     keys.update(attributes(spec))
     where = condition(keys)
@@ -99,6 +116,7 @@ def deduct(conn, ref, name, spec, qty):
 
 
 def trim_to_cap(conn, ref, name, cap, warnings):
+    writable(ref)
     existing = allocations(conn, ref, name)
     excess = sum(r["qty"] for r in existing) - cap
     for r in reversed(existing):
@@ -113,6 +131,7 @@ def trim_to_cap(conn, ref, name, cap, warnings):
 
 def take_allocation(conn, ref, name, qty, before, warnings, explicit=None, *, preserve_allocations=False):
     """Debit the source now. Return the allocation to credit after the target exists."""
+    writable(ref)
     existing = allocations(conn, ref, name)
     selected = explicit
     if selected is None and len(existing) == 1 and existing[0]["qty"] == before:
@@ -135,6 +154,8 @@ def take_allocation(conn, ref, name, qty, before, warnings, explicit=None, *, pr
 def prune_unused_printings(conn):
     conn.execute("""DELETE FROM card_printings AS p
         WHERE NOT EXISTS (SELECT 1 FROM deck_card_printings a WHERE
+          (a.en_name,a.set_code,a.collector_number)=(p.en_name,p.set_code,p.collector_number))
+        AND NOT EXISTS (SELECT 1 FROM binder_entries a WHERE a.set_code IS NOT NULL AND
           (a.en_name,a.set_code,a.collector_number)=(p.en_name,p.set_code,p.collector_number))
         AND NOT EXISTS (SELECT 1 FROM item_printings a WHERE
           (a.en_name,a.set_code,a.collector_number)=(p.en_name,p.set_code,p.collector_number))""")

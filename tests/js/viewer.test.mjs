@@ -769,7 +769,8 @@ test('单卡资产复用同源套牌页，保留修饰键和原生回退，休�
       openPeer(...args) { opened.push(structuredClone(args)); return allowed; } };
   };
   const vault = { found: true, own_deck_cards: [{ deck_id: '01', qty: 1, physical_status: 'genuine' }],
-    friend_deck_cards: [], binder_items: [], idle_proxies: [], in_transit_items: [], precon_maybe_items: [] };
+    friend_deck_cards: [], binder_items: [{ qty: 2 }],
+    binder_entries: [{ binder_name: '主卡本', binder_id: 'bd_12', page: 1, pocket: 3, qty: 2 }], idle_proxies: [], in_transit_items: [], precon_maybe_items: [] };
   const ui = await viewer(balaGed, vault, { singleton, events: () => new Promise(() => {}) });
   const link = ui.byId('assets').children[0].children[1].children.find(n => n.tag === 'a');
   assert.equal(callbacks.kind, 'card');
@@ -782,6 +783,11 @@ test('单卡资产复用同源套牌页，保留修饰键和原生回退，休�
   allowed = false; link.onclick(event); assert.ok(!event.defaultPrevented);
   allowed = true; link.onclick(event); assert.ok(event.defaultPrevented);
   assert.deepEqual(opened[0], ['decks', link.href, { action: 'focus_deck', deckId: '01' }]);
+  const location = ui.byId('assets').children[1].children[1].children.find(n => n.tag === 'a');
+  assert.equal(location.textContent, '主卡本 P1-#3 ×2');
+  assert.equal(location.href, '/binders?project=project-a&binder=bd_12');
+  location.onclick({ ...event, defaultPrevented: false });
+  assert.deepEqual(opened.at(-1), ['binders', location.href, { action: 'focus_binder', binderId: 'bd_12' }]);
   const stream = ui.requests.find(r => r.pathname === '/api/events').init.signal;
   assert.ok(!stream.aborted);
   dormant = true; callbacks.onSuspend(); callbacks.onDormantChange(true);

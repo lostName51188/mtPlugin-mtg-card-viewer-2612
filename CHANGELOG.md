@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-11
+
+- Manage physical binders in list, image grid, and paged pocket views. Preview and save a session draft across binders, with per-change conflict resolution.
+- Upgrade project vaults to Schema v5, preserving existing stock and printing allocations in the unfiled pool.
+- Open a dedicated binder viewer alongside card and deck viewers with `mtg_list_binders` and `mtg_open_binder_viewer`.
+
 ## [1.4.1] - 2026-12-10
 
 - Keep one active card viewer and one active deck viewer per project and origin. A new tab takes over its page type and suspends the previous viewer.

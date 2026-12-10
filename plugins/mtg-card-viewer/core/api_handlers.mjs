@@ -4,7 +4,8 @@ import { withTacticsFile, buildTacticsGuide, safeUrl } from './tactics_guide.mjs
 import { detectImageMime, printingFields } from './scryfall_client.mjs';
 import { validId } from './cache_store.mjs';
 import { CardMatcher } from './card_matcher.mjs';
-import { isInitialized, validDeckId } from './vault_client.mjs';
+import { validateBatch, enrichBatch, scryfallUrl } from './binder_payload.mjs';
+import { isInitialized, validBinderScope, validDeckId } from './vault_client.mjs';
 
 export function parseManaValue(cost, isLand = false) {
   if (isLand) return 0;
@@ -37,7 +38,15 @@ export function deckStats(cards) {
   return stats;
 }
 
-export function createApi({ store, vault, scryfall, session, translator, projectId, tacticsDir }) {
+const ERROR_STATUS = new Map(Object.entries({
+  INVALID_INPUT: 400, INVALID_PRINTING_ATTR: 400, BINDER_NOT_EMPTY: 400, BINDER_CAPACITY_TOO_SMALL: 400,
+  BINDER_REORDER_MISMATCH: 400, BINDER_NAME_CONFLICT: 400, FORBIDDEN: 403, BINDER_NOT_FOUND: 404,
+  ENTRY_NOT_FOUND: 404, CARD_NOT_FOUND: 404, VAULT_CONFLICT: 409, SCHEMA_MIGRATION_REQUIRED: 409, EXTERNAL_DRIFT: 409,
+  PAYLOAD_TOO_LARGE: 413, UNSUPPORTED_MEDIA_TYPE: 415, INVARIANT_VIOLATION: 422, PRINTING_OVERFLOW: 422,
+  VAULT_LOCKED: 423, VAULT_WRITE_TIMEOUT: 504,
+}));
+
+export function createApi({ store, vault, scryfall, session, translator, projectId, tacticsDir, writeToken = '' }) {
   const routes = new Map();
   const get = (path, handler) => routes.set('GET ' + path, handler);
   const fail = (status, error) => Response.json({ error }, { status });
@@ -149,6 +158,65 @@ export function createApi({ store, vault, scryfall, session, translator, project
       prefetching, ...await deckTactics(data.deck, guideCards) };
   });
 
+  const binderFocus = new Set(), binderUpdated = new Set();
+  function subscribe(listeners, fn) {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  }
+  function binderError(error) {
+    return engineError(error, ERROR_STATUS.get(error.code) ?? (error.code?.startsWith('BINDER_') ? 422 : 503));
+  }
+  get('/api/binders', async () => {
+    try { return await vault.listBinders(); } catch (error) { return binderError(error); }
+  });
+  get('/api/binder', async ({ id = 'pool' } = {}) => {
+    if (!validBinderScope(id)) return binderError({ code: 'INVALID_INPUT', message: '无效的牌册 ID' });
+    try {
+      const data = await vault.getBinder(id);
+      const stale = [];
+      let missing = 0;
+      const entries = data.entries.map(e => {
+        const record = cached(e.en_name), card = record?.card, face = card?.faces?.[0];
+        if (!card) missing++;
+        if (!scryfall.fresh(record)) stale.push(e.en_name);
+        const type = face?.type_line || e.primary_category || '';
+        const isLand = /\bLand\b|地牌/.test(type.split(' — ')[0]);
+        const mana = face?.mana_cost ?? (card?.mana_cost || e.mana_cost || '');
+        const mdfc = card?.layout === 'modal_dfc' || Boolean(e.is_mdfc);
+        const separate = card?.separate_images ?? mdfc;
+        let printUrl = null, backUrl = null;
+        if (e.set_code && e.collector_number) {
+          const params = new URLSearchParams({ set: e.set_code, cn: e.collector_number, lang: e.lang || '', face: '0', name: e.en_name });
+          printUrl = '/api/image?' + params;
+          params.set('face', '1');
+          if (separate) backUrl = '/api/image?' + params;
+        }
+        return { ...e, zh_name: card?.zh_name || e.zh_name || '', mana_cost: mana,
+          cmc: (mdfc ? face?.cmc : card?.cmc) ?? parseManaValue(mana.split(' // ')[0], isLand),
+          color_identity: card?.color_identity || e.color_identity || '', type_line: type,
+          image_url_en: face?.image_url_en || null, image_url_zh: face?.image_url_zh || null,
+          printing_image_url: printUrl, printing_image_url_back: backUrl, separate_images: separate,
+          has_zh_print: Boolean(card?.has_zh_print), scryfall_uri: scryfallUrl(card?.scryfall_uri) || scryfallUrl(e.scryfall_uri) };
+      });
+      return { ...data, entries, missing_meta_count: missing, prefetching: prefetch(stale) };
+    } catch (error) { return binderError(error); }
+  });
+  get('/api/card/printings', ({ name, refresh }) => {
+    if (!name?.trim()) return fail(400, '缺少牌名');
+    const resolved = dictionary().names.get(name.trim().toLowerCase())?.en_name || name.trim();
+    return scryfall.getCardPrintings(resolved, { refresh: refresh === '1' });
+  });
+  routes.set('POST /api/binders/apply', async (body, context) => {
+    try {
+      const batch = validateBatch(body, context?.token, writeToken);
+      await enrichBatch(batch, dictionary, cached, scryfall);
+      const dryRun = Boolean(body.dry_run);
+      const result = await vault.applyBinderChanges(batch, { dryRun });
+      if (!dryRun) for (const fn of binderUpdated) fn({ revision: result.state_revision });
+      return result;
+    } catch (error) { return binderError(error); }
+  });
+
   const warmed = new Set();
   get('/api/conversation-cards', ({ etag, sort }) => {
     const dict = dictionary();
@@ -257,6 +325,10 @@ export function createApi({ store, vault, scryfall, session, translator, project
     const canonical = dictionary().names.get(name)?.en_name.toLowerCase() || name;
     return store.metaByName.get(canonical)?.id || canonical;
   }
-  return { setDeckFocus: id => session.setDeckFocus(id), onDeckFocusChange: cb => session.onDeckFocusChange(cb),
+  return { setBinderFocus(id) {
+    if (!validBinderScope(id)) throw new Error('无效的牌册 ID');
+    for (const fn of binderFocus) fn({ binder_id: id });
+  }, onBinderFocusChange: fn => subscribe(binderFocus, fn), onBinderUpdate: fn => subscribe(binderUpdated, fn),
+    setDeckFocus: id => session.setDeckFocus(id), onDeckFocusChange: cb => session.onDeckFocusChange(cb),
     routes, vaultStatus, record, dictionary, refreshKey, onFocusChange: listener => session.onFocusChange(listener) };
 }

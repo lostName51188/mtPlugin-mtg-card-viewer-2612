@@ -226,6 +226,12 @@ function assets() {
   group('卡本现货', vault.binder_items, r => {
     const node = el('p', join([r.qty + (r.qty_at_least ? '+' : '') + ' 张', r.bucket, r.collector_number, r.source, r.notes]), 'asset');
     node.append(badge(r.qty_verified ? '已核' : '待核', r.qty_verified ? 'owned' : 'unverified'));
+    for (const entry of vault.binder_entries || []) {
+      const where = entry.binder_id ? entry.binder_name + ' P' + entry.page + '-#' + entry.pocket : '未入册牌仓';
+      const link = el('a', where + ' ×' + entry.qty, 'deck-link');
+      wireLink(link, 'binders', entry.binder_id || 'pool');
+      node.append(el('span', ' · '), link);
+    }
     return showPrintings(node, r.printings, r.qty);
   });
   group('朋友套牌（仅参考，不计入持有）', vault.friend_deck_cards, deck, true);
@@ -621,6 +627,12 @@ const singleton = window.MTGViewerSingleton?.createController({
     }
   },
 });
+function wireLink(link, kind, binderId) {
+  window.MTGViewerSingleton?.wirePeerLink(link, kind, { project, controller: singleton,
+    browserUrl: host.browserUrl || meta('viewer-browser-url'), binderId });
+}
+wireLink($('nav-binders'), 'binders');
+wireLink($('nav-decks'), 'decks');
 const reclaim = $('singleton-reclaim');
 if (reclaim) reclaim.onclick = () => singleton?.reclaim();
 if (!singleton) {
