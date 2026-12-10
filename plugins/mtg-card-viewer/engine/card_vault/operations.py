@@ -641,7 +641,10 @@ def deck_import(conn, args):
 
     def resolve_import(aliases):
         def import_name(name):
-            return aliases.get(name.strip().casefold(), name)
+            target = aliases.get(name.strip().casefold(), name)
+            if target is None:
+                raise ValueError(f"需要唯一牌名 {name!r}：元数据别名冲突")
+            return target
 
         # Active catalog rows stay read-only, including when register would fill missing fields.
         entries = []
@@ -686,17 +689,23 @@ def deck_import(conn, args):
     active_metadata = {}
     for record in args.metadata:
         key = (record.get("name") or record["en_name"]).casefold()
-        if key in aliases:
-            active_metadata[aliases[key]] = record
+        target = aliases.get(key)
+        if target is not None:
+            fields = active_metadata.setdefault(target, {})
+            _, category = metadata_classification(record)
+            identity = normalize_color_identity(record.get("color_identity"))
+            if category:
+                fields.setdefault("primary_category", category)
+            if identity:
+                fields.setdefault("color_identity", identity)
+    commander_colors = {}
     for name, q in quantities.items():
         role = "commander" if name in commanders else "main"
         c = card(conn, name)
-        if name in active_metadata:
-            record = active_metadata[name]
-            _, category = metadata_classification(record)
-            c["primary_category"] = c["primary_category"] or category
-            identity = normalize_color_identity(record.get("color_identity"))
-            c["color_identity"] = c["color_identity"] or identity
+        for field, value in active_metadata.get(name, {}).items():
+            c[field] = c[field] or value
+        if role == "commander":
+            commander_colors[name] = c["color_identity"]
         if hasattr(args, "metadata_snapshot") and (not c["primary_category"] or not c["color_identity"]):
             raise ValueError(f"{name} 尚缺分类或标识色，请检查元数据快照")
         cat = "主将" if role == "commander" else category_for(conn, c)
@@ -711,7 +720,7 @@ def deck_import(conn, args):
         result["metadata_snapshot"] = args.metadata_snapshot
     if not args.colors:
         result["color_hint"] = "色组未填，可用 deck meta --colors 补充"
-        result["commander_color_identity"] = {n: card(conn, n)["color_identity"] for n in commanders}
+        result["commander_color_identity"] = commander_colors
     return result
 
 
@@ -745,6 +754,8 @@ def mutate(conn, args, command):
     if command == "deck meta":
         return deck_meta(conn, args)
     if command == "deck set-slot":
+        if args.slot_note is not None:
+            normalize_slot_note(args.slot_note)
         src = args.source or {"genuine": "binder", "proxy": "idle_proxy",
                               "in_transit": "in_transit", "unowned": "unowned"}[args.status]
         if args.consume_binder and src != "binder":

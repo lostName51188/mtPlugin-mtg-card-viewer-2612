@@ -709,8 +709,110 @@ class VaultTest(unittest.TestCase):
         self.assertEqual({s["en_name"]: s["physical_status"] for s in slots},
                          {"Alpha": "unowned", "Forest": "unowned", "New Plan Card": "unowned"})
 
+    def import_with_snapshot(self, did, listing, records, sources=None, *, ok=True):
+        deckfile, metadata, overrides = (self.root/f for f in ("plan.txt", "metadata.json", "sources.json"))
+        write(deckfile, listing)
+        write(metadata, json.dumps([*records, {"name": "Forest", "type_line": "Basic Land", "color_identity": ["G"]}]))
+        write(overrides, json.dumps(sources or {}))
+        return self.call("deck", "import", did, str(deckfile), "--owner", "--default-source", "unowned",
+                         "--metadata-json", str(metadata), "--source-json", str(overrides), ok=ok)
+
+    def test_snapshot_chinese_source_alias_on_protected_card(self):
+        with closing(connect(self.db)) as conn:
+            conn.execute("UPDATE cards SET zh_name='' WHERE en_name='Alpha'")
+            before = snapshot(conn)["cards"]
+        full = "Alpha // Omega"
+        record = {"name": full, "type_line": "Creature", "color_identity": ["U"]}
+        for did, source, translation in (("25", "unowned", {"printed_name": "测试正面", "lang": "zhs"}),
+                                          ("26", "new", {"zh_name": "测试正面"})):
+            self.import_with_snapshot(did, "99 Forest\n1 Alpha", [{**record, **translation}], {"测试正面": source})
+            with closing(connect(self.db)) as conn:
+                if source == "unowned":
+                    self.assertEqual(snapshot(conn)["cards"], before)
+                slot = conn.execute("SELECT en_name, physical_status FROM deck_cards WHERE deck_id=? AND role='commander'",
+                                    (did,)).fetchone()
+                self.assertEqual(tuple(slot), ("Alpha", "unowned") if source == "unowned" else (full, "genuine"))
+
+    def test_mixed_snapshot_alias_keeps_existing_translation(self):
+        full = "Alpha // Omega"
+        records = [{"name": n, "zh_name": "测试正面", "color_identity": ["U"]} for n in ("Alpha", full)]
+        self.import_with_snapshot("26", "99 Forest\n1 Alpha", records, {"测试正面": "new"})
+        self.import_with_snapshot("27", "99 Forest\n1 Alpha", records[::-1], {"测试正面": "new"})
+        data = self.lookup(full)
+        self.assertEqual(data["card"]["zh_name"], "Alpha*")
+        self.assertEqual({s["deck_id"] for s in data["deck_cards"]}, {"01", "26", "27"})
+
+    def test_duplicate_casefolded_catalog_names_reject_snapshot(self):
+        from card_vault.deck_input import apply_metadata
+        from card_vault.catalog import catalog
+
+        full = "Alpha // Omega"
+        with closing(connect(self.db)) as conn:
+            for conflict in ("alpha", full.lower()):
+                with self.subTest(conflict=conflict):
+                    conn.execute("BEGIN")
+                    catalog(conn, conflict)
+                    for protect in (True, False):
+                        with self.assertRaisesRegex(ValueError, "需要唯一牌名"):
+                            apply_metadata(conn, [{"name": full}], [full], preserve_existing_decks=protect)
+                    conn.rollback()
+            conn.execute("BEGIN")
+            rename_card(conn, "Alpha", full.lower())
+            apply_metadata(conn, [{"name": full, "color_identity": ["U"]}], [full])
+            found = conn.execute("SELECT en_name,color_identity FROM cards WHERE casefold(en_name)=?", (full.lower(),))
+            self.assertEqual([tuple(row) for row in found], [(full.lower(), "U")])
+            conn.rollback()
+
+    def test_conflicting_chinese_snapshot_source_is_rejected(self):
+        records = [{"name": n, "type_line": "Creature", "color_identity": ["U"], "zh_name": "重名"}
+                   for n in ("Alpha // Omega", "Captain")]
+        listing = "98 Forest\n1 Captain\n1 Alpha"
+        for batch in (records, records[::-1]):
+            error = self.import_with_snapshot("26", listing, batch, {"重名": "unowned"}, ok=False)
+            self.assertIn("需要唯一牌名", error)
+        with closing(connect(self.db)) as conn:
+            conn.execute("UPDATE cards SET zh_name='重名' WHERE en_name='Captain'")
+        error = self.import_with_snapshot("26", listing, records[:1], {"重名": "unowned"}, ok=False)
+        self.assertIn("需要唯一牌名", error)
+
+    def test_shared_active_front_rejects_front_only_metadata(self):
+        with closing(connect(self.db)) as conn, conn:
+            conn.execute("BEGIN")
+            rename_card(conn, "Alpha", "Alpha // Omega")
+            rename_card(conn, "Captain", "Alpha // Zeta")
+        error = self.import_with_snapshot("26", "99 Forest\n1 Alpha", [
+            {"name": "Alpha", "type_line": "Creature", "color_identity": ["U"]}], ok=False)
+        self.assertIn("需要唯一牌名", error)
+        self.assertIn("Alpha // Omega", error)
+        self.assertIn("Alpha // Zeta", error)
+        with closing(connect(self.db)) as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM cards WHERE en_name='Alpha'").fetchone())
+
+    def test_planned_snapshot_merge_and_commander_receipt_in_both_orders(self):
+        with closing(connect(self.db)) as conn:
+            conn.execute("UPDATE cards SET primary_category='',color_identity='' WHERE en_name='Alpha'")
+            before = snapshot(conn)["cards"]
+        records = [{"name": "Alpha // Omega", "type_line": "Creature", "color_identity": ["U"]}, {"name": "Alpha"}]
+        for did, batch in (("25", records), ("26", records[::-1])):
+            with self.subTest(deck=did):
+                result = self.import_with_snapshot(did, "99 Forest\n1 Alpha", batch)
+                self.assertEqual(result["commander_color_identity"], {"Alpha": "U"})
+        with closing(connect(self.db)) as conn:
+            self.assertEqual(snapshot(conn)["cards"], before)
+
+    def test_invalid_note_precedes_incomplete_printing(self):
+        before = tree(self.root)
+        error = self.call("deck", "set-slot", "01", "Alpha", "--status", "unowned",
+                          "--set", "cmm", "--note", "坏备注\n", ok=False)
+        self.assertIn("槽位备注必须为单行文本", error)
+        self.assertEqual(tree(self.root), before)
+
     def test_mixed_source_import_still_registers_official_name(self):
         self.seed_active_printings()
+        with closing(connect(self.db)) as conn, conn:
+            conn.execute("BEGIN")
+            rename_card(conn, "Alpha", "alpha")
+            rename_card(conn, "Beta", "beta")
         deckfile = self.root/"26_mixed.txt"
         write(deckfile, "98 Forest\n1 Beta\n1 Alpha\n")
         metadata, sources = self.root/"metadata.json", self.root/"sources.json"
@@ -729,7 +831,7 @@ class VaultTest(unittest.TestCase):
                          {"01": "genuine", "26": "genuine"})
         with closing(connect(self.db)) as conn:
             for table in ("cards", *RENAME_TABLES):
-                self.assertFalse(conn.execute(f"SELECT 1 FROM {table} WHERE en_name IN ('Alpha','Beta')").fetchone(), table)
+                self.assertFalse(conn.execute(f"SELECT 1 FROM {table} WHERE casefold(en_name) IN ('alpha','beta')").fetchone(), table)
             conn.row_factory = None
             self.assertEqual(set(conn.execute("SELECT en_name,set_code,collector_number FROM card_printings")),
                              {(full, "cmm", "7"), (binder_full, "cmm", "8")})

@@ -5,6 +5,7 @@ import time
 import tempfile
 import urllib.error
 import urllib.request
+from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlencode
@@ -166,39 +167,48 @@ def metadata_classification(record):
 
 
 def apply_metadata(conn, records, names, *, preserve_existing_decks=False):
-    active = {}
-    if preserve_existing_decks:
-        active = {name.casefold(): name for name, in conn.execute("SELECT DISTINCT en_name FROM deck_cards")}
-    # Identity aliases mark read-only catalog rows; full DFC names can also point to these rows.
-    aliases = active.copy()
-    active_fronts = {n.partition(" // ")[0].casefold(): n for n in active.values() if " // " in n}
+    active = {n for n, in conn.execute("SELECT DISTINCT en_name FROM deck_cards")}
+    aliases = {n.casefold(): n for n in active} if preserve_existing_decks else {}
+    active_fronts = defaultdict(set)
+    for n in active:
+        if " // " in n:
+            active_fronts[n.partition(" // ")[0].casefold()].add(n)
+    translations = defaultdict(set)
+    renamed = {}
     requested = {n.casefold() for n in names}
     for r in records:
         name = r.get("name") or r["en_name"]
         front, separator, _ = name.partition(" // ")
         key = name.casefold()
-        active_full = active_fronts.get(key, name)
-        if requested.isdisjoint((key, front.casefold(), active_full.casefold())):
+        active_matches = active_fronts.get(key, ())
+        if requested.isdisjoint((key, front.casefold())) and requested.isdisjoint(n.casefold() for n in active_matches):
             continue
-        if not separator and key in active_fronts and key not in active:
-            aliases[key] = active_full
-            continue
-        front = active.get(front.casefold(), front)
-        if separator and db.one(conn, "SELECT 1 FROM cards WHERE en_name=?", (front,)):
-            if key in active or db.one(conn, "SELECT 1 FROM cards WHERE en_name=?", (name,)):
-                raise ValueError(f"同一张双面牌已有两条记录 {name}")
-            if front.casefold() in active:
-                aliases[key] = front
-                continue
-            rename_card(conn, front, name)
-        elif key in active:
+        existing = [n for n, in conn.execute(
+            "SELECT en_name FROM cards WHERE casefold(en_name) IN (?,?) ORDER BY en_name", (front.casefold(), key))]
+        if len(existing) > 1:
+            raise ValueError(f"需要唯一牌名 {name!r}：{existing}")
+        if len(active_matches) > 1:
+            raise ValueError(f"需要唯一牌名 {name!r}：{sorted(active_matches)}")
+        stored = existing[0] if existing else None
+        target = stored or next(iter(active_matches), None)
+        zh = r.get("zh_name") or (r.get("printed_name") if r.get("lang") == "zhs" else "") or ""
+        protected = preserve_existing_decks and target in active
+        if not protected and separator and stored and stored.casefold() != key:
+            rename_card(conn, stored, name)
+            renamed[stored] = name
+            active_fronts[front.casefold()].add(name)
+        else:
+            name = target or name
+        if zh.strip() and zh != "—":
+            translations[zh.strip().casefold()].add(name)
+        if protected:
+            aliases[key] = name
             continue
         faces = r.get("card_faces") or [r]
         types, category = metadata_classification(r)
         mana = r.get("mana_cost") or faces[0].get("mana_cost", "")
         ci = normalize_color_identity(r.get("color_identity"))
         bucket = r.get("binder_bucket") or infer_bucket(category, ci or mana)
-        zh = r.get("zh_name", "") or (r.get("printed_name", "") if r.get("lang") == "zhs" else "")
         catalog(conn, name, zh, mana, category, bucket, "Saga" in types,
                 r.get("scryfall_uri", ""), color_identity=ci)
         for field, present in (("is_mdfc", r.get("layout") == "modal_dfc"),
@@ -206,4 +216,11 @@ def apply_metadata(conn, records, names, *, preserve_existing_decks=False):
                                ("is_saga", "Saga" in types), ("is_enchantment", "Enchantment" in types)):
             if present or r.get(field):
                 conn.execute(f"UPDATE cards SET {field}=1 WHERE en_name=? AND {field}=0", (name,))
+    # Check after all writes so a later catalog entry cannot shadow a snapshot translation.
+    for key, names_seen in translations.items():
+        targets = {renamed.get(n, n) for n in names_seen}
+        targets.update(row["en_name"] for row in exact_cards(conn, key))
+        if key in aliases:
+            targets.add(aliases[key])
+        aliases[key] = next(iter(targets)) if len(targets) == 1 else None
     return aliases
