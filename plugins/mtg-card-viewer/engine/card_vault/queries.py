@@ -213,6 +213,56 @@ def inventory(conn, term, *, bucket=None, gc=False, unverified=False, source=Non
     return matches
 
 
+HINT_PRIORITY = ("none", "friend_deck_only", "precon_maybe", "proxy_or_transit", "owned")
+
+
+def _viewer_hint(row, owner):
+    location = row["location"]
+    if location == "binder_items":
+        return "owned" if row["qty"] >= 1 else "none"
+    if location == "idle_proxies":
+        return "proxy_or_transit"
+    if location == "precon_maybe_items":
+        return "precon_maybe"
+    if location == "in_transit_items" and row["status"] == "ordered":
+        return "proxy_or_transit"
+    if location == "deck_cards" and row["physical_status"] != "unowned":
+        if owner == 0:
+            return "friend_deck_only"
+        if owner == 1:
+            if row["physical_status"] == "genuine":
+                return "owned"
+            if row["physical_status"] in ("proxy", "in_transit"):
+                return "proxy_or_transit"
+    return "none"
+
+
+def viewer_snapshot(conn):
+    decks = deck_list(conn)
+    owners = {deck["deck_id"]: deck["is_owner_deck"] for deck in decks}
+    items = inventory(conn, "", include_unowned=True)
+    game_changers = {row["en_name"] for row in inventory(conn, "", include_unowned=True, gc=True)}
+    cards = {}
+    own_slots = set()
+    for row in items:
+        name = row["en_name"]
+        if name not in cards:
+            cards[name] = dict(en_name=name, zh_name=(row["zh_name"] or "").rstrip("*"),
+                               color_identity=row["color_identity"] or "",
+                               is_game_changer=name in game_changers, in_vault_hint="none")
+        owner = owners.get(row.get("deck_id"))
+        if row["location"] == "deck_cards" and row["physical_status"] != "unowned" and owner == 1:
+            own_slots.add(name)
+        card = cards[name]
+        hint = _viewer_hint(row, owner)
+        if HINT_PRIORITY.index(hint) > HINT_PRIORITY.index(card["in_vault_hint"]):
+            card["in_vault_hint"] = hint
+    for name in own_slots:
+        if cards[name]["in_vault_hint"] == "friend_deck_only":
+            cards[name]["in_vault_hint"] = "none"
+    return {"cards": list(cards.values()), "decks": decks}
+
+
 def history(conn, tx_id, deck_ref, card_ref, limit):
     clauses = []
     params = {"limit": limit}

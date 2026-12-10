@@ -204,10 +204,14 @@ def save_pending(pending, conn, p, tx, changes):
 
 
 def checkpoint(conn, pending, result):
-    if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-        result.setdefault("warnings", []).append("WAL_NOT_CHECKPOINTED")
-    else:
+    checkpointed = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    delete_mode = db.switch_to_delete(conn)
+    if checkpointed:
         pending.unlink()
+    if not (checkpointed and delete_mode):
+        warnings = result.setdefault("warnings", [])
+        if "WAL_NOT_CHECKPOINTED" not in warnings:
+            warnings.append("WAL_NOT_CHECKPOINTED")
 
 
 def recover_pending(pending, conn, p, result):
@@ -324,7 +328,7 @@ def run(p, args):
             source = stack.enter_context(closing(db.raw_read_connection(p, tmp)))
             info = db.raw_schema_info(source)
             current = info["schema_version"] == db.SCHEMA_VERSION
-            result = dict(info, migration_required=not current, blocking_issues=[])
+            result.update(info, migration_required=not current, blocking_issues=[])
             origin(source)
             if status:
                 return None, result
@@ -345,8 +349,9 @@ def run(p, args):
                 result["skipped_collector_numbers"] = preflight(source, p)
                 if not write:
                     return None, dict(result, dry_run=True)
-                with closing(db.connect(p.db.as_uri() + "?mode=ro")) as original:
-                    result.update(backup(original, p))
+                result.update(backup(source, p))
+            # Release the source before apply opens the live database for writing.
+            stack.close()
             return apply(p, args, current, result, pending)
     except (sqlite3.Error, ValueError, OSError, KeyError, TypeError) as exc:
         return failure(exc, result)
