@@ -4,6 +4,7 @@ import re
 import secrets
 from pathlib import Path
 
+from . import printings
 from .colors import normalize_color_identity
 from .config import VaultError, BUCKETS, CATEGORIES, GC, filename, safe_stem, DECK_ID_RE, DECK_PREFIX_RE
 from .db import meta, set_meta, now, one, put, rows
@@ -41,7 +42,7 @@ def item(conn, table, name):
 
 
 def add_binder(conn, name, qty=1, bucket="", source="", notes="", verified=None, at_least=False,
-               merge_mode="add", cost="", replace=False, collector_number=None):
+               merge_mode="add", cost="", replace=False, collector_number=None, warnings=None):
     qty = positive(qty)
     if verified is not None and verified not in (True, False):
         raise ValueError("核验状态须为布尔值")
@@ -84,6 +85,8 @@ def add_binder(conn, name, qty=1, bucket="", source="", notes="", verified=None,
         order = conn.execute(
             "SELECT coalesce(max(sort_order),-1)+1 FROM binder_items WHERE bucket=?", (bucket,)).fetchone()[0]
         put(conn, "binder_items", dict(en_name=name, sort_order=order, **values))
+    if replace:
+        printings.trim_to_cap(conn, "binder", name, qty, warnings if warnings is not None else [])
     conn.execute("DELETE FROM precon_maybe_items WHERE en_name=?", (name,))
 
 
@@ -92,7 +95,7 @@ def update(conn, table, values, where, params):
                  " WHERE "+where, (*values.values(), *params))
 
 
-def consume(conn, table, name, qty):
+def consume(conn, table, name, qty, warnings):
     qty = positive(qty)
     old = item(conn, table, name)
     avail = old.get("qty", 0)
@@ -105,6 +108,9 @@ def consume(conn, table, name, qty):
         conn.execute(f"DELETE FROM {table} WHERE en_name=?", (name,))
     else:
         update(conn, table, dict(qty=avail-qty, updated_at=now()), "en_name=?", (name,))
+
+    ref = "binder" if table == "binder_items" else "proxy"
+    printings.trim_to_cap(conn, ref, name, avail - qty, warnings)
 
 
 def add_proxy(conn, name, qty, notes=""):
@@ -121,6 +127,7 @@ def add_proxy(conn, name, qty, notes=""):
 
 def order(conn, name, qty, did=None, note=""):
     qty = positive(qty)
+    taken = 0
     origin = dict(created_at=now())
     if did is not None:
         existing = one(conn, "SELECT * FROM in_transit_items WHERE en_name=? AND target_deck_id=? AND status='ordered' ORDER BY id",
@@ -139,16 +146,17 @@ def order(conn, name, qty, did=None, note=""):
                 target_id = source["id"]
             else:
                 conn.execute("DELETE FROM in_transit_items WHERE id=?", (source["id"],))
+            taken += take
             remaining -= take
             if not remaining:
                 break
         if target_id is not None:
             update(conn, "in_transit_items", dict(target_deck_id=did, qty=qty,
                    note=merge_text(existing.get("note", ""), note), updated_at=now()), "id=?", (target_id,))
-            return target_id
+            return taken
     put(conn, "in_transit_items", dict(en_name=name, qty=qty, target_deck_id=did, note=note,
         updated_at=now(), **origin))
-    return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    return taken
 
 
 def slot(conn, did, name):
@@ -158,12 +166,25 @@ def slot(conn, did, name):
     return found
 
 
-def release(conn, d, s, q, dest, reason):
+def release(conn, d, s, q, dest, reason, warnings, explicit=None):
     name, status = s["en_name"], s["physical_status"]
     if not d["is_owner_deck"]:
         return
     if status == "genuine" and dest == "remove" and not reason.strip():
         raise ValueError("移除正版槽位需要 --reason")
+    ref = (d["deck_id"], s["role"])
+    target = {"genuine": "binder", "proxy": "proxy", "in_transit": "transit"}[status]
+    if dest == "remove" or (status == "in_transit" and dest is None):
+        if q == s["qty"]:
+            printings.clear(conn, ref, name)
+        elif explicit:
+            printings.take_allocation(conn, ref, name, q, s["qty"], warnings, explicit)
+        else:
+            printings.trim_to_cap(conn, ref, name, s["qty"] - q, warnings)
+    else:
+        moved = printings.take_allocation(conn, ref, name, q, s["qty"], warnings, explicit)
+        if moved:
+            printings.assign(conn, target, name, moved, q)
     if status == "in_transit":
         if dest not in (None, "remove", "binder"):
             raise ValueError("在途牌只能取消或解除绑定")
@@ -193,20 +214,44 @@ def release(conn, d, s, q, dest, reason):
         raise ValueError(f"{status} 不能流向 {dest}")
 
 
-def acquire(conn, d, name, q, source, note=""):
+def acquire(conn, d, name, q, source, warnings, note="", explicit=None):
     if source.startswith("deck:"):
         raise ValueError("跨套牌移出需为另一套牌配对换牌以保持 100 张")
     if not d["is_owner_deck"]:
-        return "untracked"
-    if source == "binder":
-        consume(conn, "binder_items", name, q)
-    elif source == "idle_proxy":
-        consume(conn, "idle_proxies", name, q)
+        if explicit:
+            raise VaultError("FRIEND_DECK_PRINTING", "牌友套牌不能分配版本")
+        return "untracked", None
+    moved, amount = explicit, q
+    if source in ("binder", "idle_proxy"):
+        ref, table = ("binder", "binder_items") if source == "binder" else ("proxy", "idle_proxies")
+        before = printings.capacity(conn, ref, name)
+        if before >= q:
+            moved = printings.take_allocation(conn, ref, name, q, before, warnings, explicit)
+        consume(conn, table, name, q, warnings)
     elif source == "in_transit":
-        order(conn, name, q, d["deck_id"], note)
+        before = printings.capacity(conn, "transit", name)
+        taken = order(conn, name, q, d["deck_id"], note)
+        if taken:
+            moved = printings.take_allocation(conn, "transit", name, taken, before, warnings, explicit)
+        amount = q if explicit else taken
     elif source not in ("new", "proxy_new"):
         raise ValueError("未知换入来源 "+source)
-    return {"idle_proxy": "proxy", "proxy_new": "proxy", "in_transit": "in_transit"}.get(source, "genuine")
+    status = {"idle_proxy": "proxy", "proxy_new": "proxy", "in_transit": "in_transit"}.get(source, "genuine")
+    return status, (moved, amount) if moved else None
+
+
+def credit(conn, did, name, role, allocation):
+    if allocation:
+        spec, qty = allocation
+        printings.assign(conn, (did, role), name, spec, qty)
+
+
+def printing_spec(fields):
+    if fields.get("set_code") is not None:
+        return printings.attributes(fields)
+    if fields.get("lang") or fields.get("finish"):
+        raise ValueError("指定语言或工艺需要 --set 与 --collector-number")
+    return None
 
 
 def parse_card_spec(value):
@@ -264,7 +309,7 @@ def swap(conn, args):
         s = slot(conn, d["deck_id"], name)
         if q > s["qty"]:
             raise ValueError(f"槽位张数不足 {name}")
-        release(conn, d, s, q, args.out_dest, args.reason)
+        release(conn, d, s, q, args.out_dest, args.reason, args._warnings, printing_spec(vars(args)))
         if q == s["qty"]:
             conn.execute("DELETE FROM deck_cards WHERE deck_id=? AND en_name=? AND role=?",
                          (d["deck_id"], name, s["role"]))
@@ -280,52 +325,64 @@ def swap(conn, args):
         role = spec.get("role", "main")
         cat = "主将" if role == "commander" else category_for(conn, c, spec.get("category"))
         group = binder_group(conn, d, c, cat)
-        status = acquire(conn, d, name, q, spec.get("source", args.source), spec.get("note", ""))
+        explicit = printing_spec(spec)
+        status, pending = acquire(conn, d, name, q, spec.get("source", args.source), args._warnings,
+                                  spec.get("note", ""), explicit)
+        free_text = "" if explicit else (spec.get("collector_number") or "").strip()
         old = one(conn, "SELECT * FROM deck_cards WHERE deck_id=? AND en_name=? AND role=?",
                   (d["deck_id"], name, role))
         if old:
             if old["physical_status"] != status:
                 raise ValueError("同一槽位不能混存不同实体状态")
-            cn = merge_text(old.get("collector_number", ""), (spec.get("collector_number") or "").strip())
+            cn = merge_text(old.get("collector_number", ""), free_text)
             conn.execute("UPDATE deck_cards SET qty=qty+?,collector_number=? WHERE deck_id=? AND en_name=? AND role=?",
                          (q, cn, d["deck_id"], name, role))
         else:
             put(conn, "deck_cards", dict(deck_id=d["deck_id"], en_name=name, qty=q, role=role, physical_status=status,
                 binder_section_label=group, note_section_label=cat,
-                collector_number=(spec.get("collector_number") or "").strip(), note=spec.get("note", "")))
+                collector_number=free_text, note=spec.get("note", "")))
+        credit(conn, d["deck_id"], name, role, pending)
     update(conn, "decks", dict(updated_at=now()), "deck_id=?", (d["deck_id"],))
 
 
-def set_slot(conn, did, name, status, source, reason="", note="", collector_number=None):
+def set_slot(conn, did, name, status, source, warnings, reason="", note="", collector_number=None, explicit=None):
     d = deck(conn, did)
     did = d["deck_id"]
     if not d["is_owner_deck"]:
         raise ValueError("牌友套牌不管理实体状态")
     s = slot(conn, did, name)
-    if s["physical_status"] == status and collector_number is None:
+    if s["physical_status"] == status and collector_number is None and not explicit:
         raise ValueError("槽位已是目标状态")
+    pending = None
     if s["physical_status"] != status:
         if source not in {"genuine": ("binder", "new"), "proxy": ("idle_proxy", "proxy_new"), "in_transit": ("in_transit",)}[status]:
             raise ValueError("来源与槽位状态不符")
-        release(conn, d, s, s["qty"], None, reason)
-        acquire(conn, d, name, s["qty"], source, note)
+        release(conn, d, s, s["qty"], None, reason, warnings)
+        _, pending = acquire(conn, d, name, s["qty"], source, warnings, note, explicit)
+    elif explicit:
+        printings.clear(conn, (did, s["role"]), name)
+        pending = (explicit, s["qty"])
     changes = {"physical_status": status}
-    if collector_number is not None:
+    if collector_number is not None and not explicit:
         changes["collector_number"] = collector_number.strip()
     update(conn, "deck_cards", changes, "deck_id=? AND en_name=?", (did, name))
+    credit(conn, did, name, s["role"], pending)
     update(conn, "decks", dict(updated_at=now()), "deck_id=?", (did,))
 
 
 def transit(conn, args, command):
     if command == "add":
         name = resolve(conn, args.card) if args.deck_id else register(conn, args.card)
+        explicit = printing_spec(vars(args))
         if args.deck_id:
             did = deck(conn, args.deck_id)["deck_id"]
             if slot(conn, did, name)["qty"] != positive(args.qty):
                 raise ValueError("在途数量须覆盖整个槽位")
-            set_slot(conn, did, name, "in_transit", "in_transit", note=args.notes)
+            set_slot(conn, did, name, "in_transit", "in_transit", args._warnings, note=args.notes, explicit=explicit)
         else:
             order(conn, name, args.qty, note=args.notes)
+            if explicit:
+                printings.assign(conn, "transit", name, explicit, positive(args.qty))
         return
     ref = args.card
     cond, key = ("id", int(ref)) if ref.isdecimal() else ("en_name", resolve(conn, ref))
@@ -342,13 +399,22 @@ def transit(conn, args, command):
         else:
             if not args.source:
                 raise ValueError("取消已绑定订单需要 --source 指明替换实体来源")
-            status = acquire(conn, deck(conn, did), name, q, args.source)
+            role = slot(conn, did, name)["role"]
+            printings.clear(conn, (did, role), name)
+            status, pending = acquire(conn, deck(conn, did), name, q, args.source, args._warnings)
+            credit(conn, did, name, role, pending)
         update(conn, "deck_cards", dict(physical_status=status), "deck_id=? AND en_name=?", (did, name))
         update(conn, "decks", dict(updated_at=now()), "deck_id=?", (did,))
     elif command == "arrive":
+        before = printings.capacity(conn, "transit", name)
+        moved = printings.take_allocation(conn, "transit", name, q, before, args._warnings)
+        if moved:
+            printings.assign(conn, "binder", name, moved, q)
         add_binder(conn, name, q, source="在途到货", notes=r["note"])
     update(conn, "in_transit_items", dict(status="arrived" if command == "arrive" else "cancelled", updated_at=now()),
            "id=?", (r["id"],))
+    if not did and command == "cancel":
+        printings.trim_to_cap(conn, "transit", name, printings.capacity(conn, "transit", name), args._warnings)
 
 
 IMPORT_SOURCES = ("new", "binder", "proxy_new", "idle_proxy", "in_transit")
@@ -430,8 +496,9 @@ def deck_copy(conn, args):
     target = deck(conn, did)
     for s in slots:
         name = s["en_name"]
-        status = acquire(conn, target, name, s["qty"], sources[name]) if owner else "untracked"
+        status, pending = acquire(conn, target, name, s["qty"], sources.get(name, "new"), args._warnings)
         put(conn, "deck_cards", {**s, "deck_id": did, "physical_status": status})
+        credit(conn, did, name, s["role"], pending)
     if src["deck_id"] not in args.reason:
         args.reason = (args.reason + f" [copy from {src['deck_id']}]").strip()
     args.preserve_binder_date = not owner
@@ -470,7 +537,7 @@ def deck_meta(conn, args):
             raise ValueError("将本人套牌转为牌友且移除正版槽位需要提供 --reason")
         for s in slots:
             dest = "idle_proxy" if args.release_to == "binder" and s["physical_status"] == "proxy" else args.release_to
-            release(conn, d, s, s["qty"], dest, args.reason)
+            release(conn, d, s, s["qty"], dest, args.reason, args._warnings)
         update(conn, "deck_cards", dict(physical_status="untracked"), "deck_id=?", (did,))
         fields.update(is_owner_deck=0, binder_section_order=None)
     if taking:
@@ -484,9 +551,10 @@ def deck_meta(conn, args):
         conn.execute("DELETE FROM meta WHERE key=?", ("binder_order:"+did,))
     if taking:
         for s in slots:
-            status = acquire(conn, target, s["en_name"], s["qty"], sources[s["en_name"]])
+            status, pending = acquire(conn, target, s["en_name"], s["qty"], sources[s["en_name"]], args._warnings)
             update(conn, "deck_cards", dict(physical_status=status), "deck_id=? AND en_name=? AND role=?",
                    (did, s["en_name"], s["role"]))
+            credit(conn, did, s["en_name"], s["role"], pending)
     args.preserve_binder_date = not (was_owner or owner)
     return {k: target[k] for k in ("deck_id", "title", "author", "is_owner_deck")}
 
@@ -507,6 +575,13 @@ def deck_import(conn, args):
         raise ValueError("套牌文件名必须含相同编号")
     owner = args.author == "本人"
     apply_metadata(conn, args.metadata, [name for name, _, _ in args.list_entries])
+    # Metadata import can expand a front-face name to the official full card name.
+    for record in args.metadata:
+        full = record.get("name") or record["en_name"]
+        front, separator, _ = full.partition(" // ")
+        if separator and not item(conn, "cards", front) and item(conn, "cards", full):
+            for table in ("card_printings", "deck_card_printings", "item_printings"):
+                conn.execute(f"UPDATE {table} SET en_name=? WHERE en_name=?", (full, front))
     entries = [(register(conn, name), q, head) for name, q, head in args.list_entries]
     commanders = [resolve(conn, name) for name in args.commander] or [n for n, _, head in entries if head]
     if not commanders:
@@ -531,8 +606,10 @@ def deck_import(conn, args):
         if hasattr(args, "metadata_snapshot") and (not c["primary_category"] or not c["color_identity"]):
             raise ValueError(f"{name} 尚缺分类或标识色，请检查元数据快照")
         cat = "主将" if role == "commander" else category_for(conn, c)
+        status, pending = acquire(conn, d, name, q, sources[name], args._warnings)
         put(conn, "deck_cards", dict(deck_id=did, en_name=name, qty=q, role=role, note_section_label=cat,
-            binder_section_label=cat, physical_status=acquire(conn, d, name, q, sources.get(name, args.default_source or "new"))))
+            binder_section_label=cat, physical_status=status))
+        credit(conn, did, name, role, pending)
     result = {"deck_id": did}
     if auto and args.dry_run:
         result["preview_deck_id_ephemeral"] = True
@@ -578,8 +655,8 @@ def mutate(conn, args, command):
                               "in_transit": "in_transit"}[args.status]
         if args.consume_binder and src != "binder":
             raise ValueError("--consume-binder 与来源冲突")
-        return set_slot(conn, args.deck_id, resolve(conn, args.card), args.status, src, args.reason,
-                        collector_number=args.collector_number)
+        return set_slot(conn, args.deck_id, resolve(conn, args.card), args.status, src, args._warnings, args.reason,
+                        collector_number=args.collector_number, explicit=printing_spec(vars(args)))
     if command.startswith("transit "):
         return transit(conn, args, command.split()[1])
     if command == "catalog sync-colors":
@@ -611,23 +688,48 @@ def mutate(conn, args, command):
                 color_identity=s.get("color_identity", args.color_identity))
             qty = str(s.get("qty", 1))
             verified = s.get("qty_verified", s.get("verified", args.verified))
+            spec = {**vars(args), **s}
+            explicit = printing_spec(spec)
+            groups = s.get("printings", [])
+            if not isinstance(groups, list):
+                raise ValueError("printings 需要数组")
+            if command == "binder set" and (explicit or groups):
+                printings.clear(conn, "binder", name)
             add_binder(conn, name, qty.rstrip("+"), s.get("bucket", args.bucket), s.get("source", args.source),
                        s.get("notes", args.notes), verified, s.get(
                            "qty_at_least", qty.endswith("+")), args.merge_mode,
                        s.get("cost_or_color", args.cost), replace=command == "binder set",
-                       collector_number=s.get("collector_number", args.collector_number))
+                       collector_number=None if explicit else spec.get("collector_number"), warnings=args._warnings)
+            if explicit:
+                printings.assign(conn, "binder", name, explicit, positive(qty.rstrip("+")))
+            for group in groups:
+                printings.assign(conn, "binder", name, group, positive(group.get("qty", 1)))
         return
     if command in ("precon add", "proxy add"):
         name = register(conn, args.card, bucket=getattr(args, "bucket", ""),
                         color_identity=getattr(args, "color_identity", None))
     else:
         name = resolve(conn, args.card)
+    if command.startswith("printing "):
+        ref = args.location
+        if ref.startswith("deck:"):
+            ref = (deck(conn, ref[5:])["deck_id"], args.role)
+        qty = positive(args.qty)
+        if command == "printing remove":
+            return printings.deduct(conn, ref, name, vars(args), qty)
+        if getattr(args, "replace", False):
+            printings.clear(conn, ref, name)
+        return printings.assign(conn, ref, name, vars(args), qty)
     if command == "binder remove":
-        return consume(conn, "binder_items", name, args.qty)
+        return consume(conn, "binder_items", name, args.qty, args._warnings)
     if command == "proxy add":
-        return add_proxy(conn, name, args.qty, args.notes)
+        add_proxy(conn, name, args.qty, args.notes)
+        explicit = printing_spec(vars(args))
+        if explicit:
+            printings.assign(conn, "proxy", name, explicit, positive(args.qty))
+        return
     if command == "proxy remove":
-        return consume(conn, "idle_proxies", name, args.qty)
+        return consume(conn, "idle_proxies", name, args.qty, args._warnings)
     if command == "precon add":
         if item(conn, "binder_items", name):
             raise ValueError("已入卡本，不能登记为可能存在")
@@ -639,9 +741,13 @@ def mutate(conn, args, command):
     if not p:
         raise ValueError("预组可能清单无此卡")
     if command == "precon promote":
-        return add_binder(conn, name, args.qty, p["bucket"], merge_text(p["precon_sources"], args.source),
+        explicit = printing_spec(vars(args))
+        add_binder(conn, name, args.qty, p["bucket"], merge_text(p["precon_sources"], args.source),
                           merge_text(p["notes"], args.notes), args.verified, cost=p["cost_or_color"],
-                          collector_number=args.collector_number)
+                          collector_number=None if explicit else args.collector_number)
+        if explicit:
+            printings.assign(conn, "binder", name, explicit, positive(args.qty))
+        return
     if command == "precon remove":
         conn.execute("DELETE FROM precon_maybe_items WHERE en_name=?", (name,))
         return

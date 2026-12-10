@@ -12,7 +12,7 @@ from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import db, operations as ops, projections as proj, queries
+from . import db, doctor, migrate, printings, operations as ops, projections as proj, queries
 from .colors import fetch_scryfall_colors, parse_color_snapshot
 from .config import BUCKETS, CATEGORIES, CONFIG_NAME, DEFAULT_CONFIG, Paths, VaultError
 from .db import read_connection
@@ -20,6 +20,12 @@ from .invariants import validate_all
 
 COMMANDS = """init
 checkpoint
+doctor
+schema status
+schema migrate
+printing list
+printing set
+printing remove
 status
 card lookup
 deck list
@@ -52,7 +58,7 @@ backup list
 backup create
 rollback""".splitlines()
 
-READ = {"status", "card lookup", "deck list", "deck show",
+READ = {"status", "doctor", "schema status", "printing list", "card lookup", "deck list", "deck show",
         "deck diff", "inventory search", "history", "audit", "backup list"}
 
 
@@ -88,6 +94,20 @@ def parser():
         for command in commands.split("|"):
             parsers[command].add_argument(*flags, **kwargs)
 
+    arg("schema migrate", "--apply", action="store_true")
+    arg("printing list|printing set|printing remove", "card")
+    arg("printing set|printing remove", "--location", required=True)
+    arg("printing set|printing remove", "--role", choices=("commander", "main"), default="main")
+    arg("printing set|printing remove", "--qty", default="1")
+    arg("printing set|printing remove", "--set", dest="set_code", required=True)
+    arg("printing set|printing remove", "--collector-number", required=True)
+    arg("printing set", "--replace", action="store_true")
+    for flag in ("--set-name", "--released-at", "--scryfall-id", "--rarity"):
+        arg("printing set", flag)
+    versioned = "binder add|binder set|precon promote|deck set-slot|proxy add|transit add|deck swap"
+    arg(versioned, "--set", dest="set_code")
+    for flag in ("--lang", "--finish"):
+        arg(versioned + "|printing set|printing remove", flag, default="")
     arg("deck show|deck diff|deck swap|deck set-slot|deck meta|deck copy", "deck_id")
     arg("card lookup|deck set-slot|binder remove|transit add|transit arrive|transit cancel|proxy add|proxy remove|precon add|precon promote|precon remove|catalog upsert", "card")
     arg("binder add|binder set", "card", nargs="?")
@@ -152,7 +172,7 @@ def parser():
         group = parsers[cmd].add_mutually_exclusive_group()
         group.add_argument("--verified", dest="verified", action="store_true", default=None)
         group.add_argument("--unverified", dest="verified", action="store_false")
-    arg("binder add|binder set|precon promote|deck set-slot", "--collector-number", "--card-no", "--code",
+    arg(versioned, "--collector-number", "--card-no", "--code",
         dest="collector_number", default=None)
     arg("binder add|binder set", "--merge-mode", choices=["add", "keep-verified", "max"], default="add")
     arg("binder add|binder set|transit add|proxy add|precon add|precon promote|deck import", "--notes", "--note", default="")
@@ -181,7 +201,9 @@ def parser():
 def inspect(conn, a, p):
     cmd = a.command
     if cmd == "status":
-        return queries.status(conn)
+        return queries.status(conn, a.disk_info)
+    if cmd == "printing list":
+        return queries.lookup(conn, queries.resolve(conn, a.card))
     if cmd == "card lookup":
         return queries.lookup(conn, a.card)
     if cmd == "deck list":
@@ -203,7 +225,7 @@ def inspect(conn, a, p):
             _, file_issues = proj.changes(conn, p, outputs, check=True)
             issues.extend(file_issues)
         link_errors, warnings = proj.audit_links(conn, p, outputs)
-        return {"errors": issues + link_errors, "warnings": warnings, "counts": queries.status(conn)}
+        return {"errors": issues + link_errors, "warnings": warnings, "counts": queries.status(conn, a.disk_info)}
     raise ValueError(cmd)
 
 
@@ -226,34 +248,19 @@ def restore(conn, folder):
         raise ValueError("备份数据库路径重定向")
     conn.execute("ATTACH DATABASE ? AS saved", (snapshot.as_uri()+"?mode=ro",))
     version = db.assert_schema_lineage(conn, schema="saved")
-    if version is None:
-        raise VaultError("SCHEMA_COLLISION", "备份数据库缺少版本表")
-    # The transaction upgrades the destination before restore.
-    if db.assert_schema_lineage(conn) != db.SCHEMA_VERSION:
-        raise VaultError("SCHEMA_COLLISION", "目标数据库尚未升级到当前版本")
+    if db.assert_schema_lineage(conn) != version:
+        raise VaultError("SCHEMA_VERSION_MISMATCH", "不能跨版本回滚，请使用迁移前备份手工还原")
     saved_id = conn.execute("SELECT value FROM saved.meta WHERE key='vault_id'").fetchone()
     if not saved_id or saved_id[0] != db.meta(conn, "vault_id"):
         raise ValueError("备份数据库身份不匹配")
     saved_init = conn.execute("SELECT value FROM saved.meta WHERE key IN ('initialized_at','bootstrapped_at') LIMIT 1").fetchone()
     if not saved_init or not saved_init[0]:
         raise ValueError("不能回滚到初始化前的空快照")
-    columns = {}
-    for table in db.TABLE_KEYS:
-        if version == db.SCHEMA_VERSION:
-            # Both schemas match the same v3 column sets. Select by name so
-            # migrated databases can have a different physical column order.
-            src = dst = sorted(db.V3_TABLE_COLUMNS[table])
-        else:
-            src = sorted(db._table_columns(conn, table, "saved"))
-            aliases = db.LEGACY_COLUMN_ALIASES.get(table, {})
-            dst = [aliases.get(col, col) for col in src]
-            if not src or len(set(dst)) != len(src):
-                raise VaultError("SCHEMA_COLLISION", "旧版备份缺表或列映射冲突", table=table)
-        columns[table] = (", ".join(src), ", ".join(dst))
     for table in reversed(db.TABLE_KEYS):
         conn.execute(f"DELETE FROM main.{table}")
-    for table, (src, dst) in columns.items():
-        conn.execute(f"INSERT INTO main.{table} ({dst}) SELECT {src} FROM saved.{table}")
+    for table in db.TABLE_KEYS:
+        columns = ", ".join(sorted(db.V4_TABLE_COLUMNS[table]))
+        conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM saved.{table}")
     db.ensure_schema(conn)
 
 
@@ -300,12 +307,14 @@ def prepare_color_sync(a, p):
         payload = json.loads(a.from_json.read_text(encoding="utf-8"))
     else:
         with db.lock(p, write=False), tempfile.TemporaryDirectory() as tmp:
-            with closing(read_connection(p, tmp)) as conn:
+            with closing(read_connection(p, tmp, allow_memory_upgrade=False)) as conn:
+                db.ensure_schema(conn)
                 db.validate_database(conn, p)
                 if a.save_json is not None:
                     destination = a.save_json.resolve()
                     reserved = {Path(str(p.db) + suffix) for suffix in ("", ".lock", "-wal", "-shm", "-journal")}
                     if (destination in reserved or destination.is_relative_to(p.backups)
+                            or destination.is_relative_to(p.db.parent / "migrations")
                             or db.is_tracked_state(conn, p, destination)):
                         raise ValueError("--save-json 不能覆盖牌册数据库、备份、锁文件或已登记投影")
                 condition = "" if a.all else " WHERE color_identity=''"
@@ -332,6 +341,8 @@ def check_init_destination(a, p):
 
 def run(a):
     cmd = a.command
+    if cmd == "doctor":
+        return doctor.run(a)
     p = Paths.from_args(a)
     for suffix in (".lock", "-wal", "-shm", "-journal"):
         if Path(str(p.db) + suffix).is_symlink():
@@ -340,6 +351,24 @@ def run(a):
     write = cmd not in READ and not a.dry_run and not checking
     if cmd != "init" and not p.db.is_file():
         raise VaultError("PROJECT_VAULT_NOT_INITIALIZED", "数据库尚未初始化")
+    if cmd.startswith("schema "):
+        return migrate.run(p, a)
+    a.disk_info = {}
+    mutation = cmd not in READ and cmd != "init" and not checking
+    if mutation and not (cmd == "catalog sync-colors" and a.from_scryfall):
+        with db.lock(p, False), tempfile.TemporaryDirectory() as tmp:
+            with closing(read_connection(p, tmp, allow_memory_upgrade=False)) as source:
+                if cmd == "rollback" and db.meta(source, "schema_version") != db.SCHEMA_VERSION:
+                    folder = next((f for f in proj.backups(p, db.meta(source, "vault_id")) if f.name == a.backup_id), None)
+                    if folder:
+                        saved = folder / "vault.sqlite3"
+                        if saved.resolve() != saved:
+                            raise ValueError("备份数据库路径重定向")
+                        with tempfile.TemporaryDirectory() as saved_tmp:
+                            saved_paths = Paths(saved, p.docs, p.repo)
+                            with closing(read_connection(saved_paths, saved_tmp, allow_memory_upgrade=False)):
+                                pass
+                db.ensure_schema(source)
     if cmd == "catalog sync-colors":
         prepare_color_sync(a, p)
     if cmd == "deck import":
@@ -356,14 +385,18 @@ def run(a):
         with tempfile.TemporaryDirectory(prefix="mtg-vault-", dir=p.db.parent if creating else None) as tmp, ExitStack() as publication:
             stage = Path(tmp)/"new.sqlite3"
             if write and not creating:
-                with closing(read_connection(p, tmp)) as check:
+                with closing(read_connection(p, tmp, allow_memory_upgrade=False)) as check:
+                    db.ensure_schema(check)
                     db.validate_database(check, p)
             if write:
                 conn = db.connect(stage if creating else p.db)
             elif not p.db.exists():
                 conn = db.connect(":memory:")
             else:
-                conn = read_connection(p, tmp, writable_copy=a.dry_run and cmd not in READ)
+                conn = read_connection(p, tmp, writable_copy=a.dry_run and cmd not in READ,
+                                       allow_memory_upgrade=not mutation, disk_info=a.disk_info)
+                if mutation:
+                    db.ensure_schema(conn)
             with closing(conn):
                 if not db.one(conn, "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'"):
                     if cmd != "init":
@@ -438,25 +471,15 @@ def transaction(conn, prior, p, a, write, publication=None):
         if folder:
             (folder/"pending").unlink(missing_ok=True)
     try:
-        migrated = db.ensure_schema(conn)
-        if migrated["v2"]:
-            for t in ("binder_items", "deck_cards"):
-                for row in before[t].values():
-                    row.setdefault("collector_number", "")
-        if migrated["v3"]:
-            for row in before["decks"].values():
-                if db.LEGACY_NOTE_COL in row:
-                    row["note_filename"] = row.pop(db.LEGACY_NOTE_COL)
-        if migrated["meta_updated"]:
-            before["meta"] = {tuple(row[k] for k in db.TABLE_KEYS["meta"]): row
-                              for row in db.rows(conn, "SELECT * FROM meta")}
+        db.ensure_schema(conn)
+        a._warnings = []
         if cmd == "init":
             for key, value in {"initialized_at": db.now(), "binder_yaml": 'title: "我的牌册"',
                     "overview_yaml": 'title: "套牌总览"', "precon_intro": "",
                     "overview_links": "- [我的牌册](我的牌册.md)",
                     "registry_source": "DECK_REGISTRY = [\n]\n"}.items():
                 db.set_meta(conn, key, value)
-            result["gitignore_recommended"] = [".mtg-vault/backups/", ".mtg-vault/*.lock",
+            result["gitignore_recommended"] = [".mtg-vault/migrations/", ".mtg-vault/backups/", ".mtg-vault/*.lock",
                                                ".mtg-vault/*-wal", ".mtg-vault/*-shm"]
         elif cmd == "rollback":
             folder_to_restore = next((f for f in proj.backups(p, db.meta(conn, "vault_id")) if f.name == a.backup_id), None)
@@ -469,6 +492,7 @@ def transaction(conn, prior, p, a, write, publication=None):
             result = {"restored": a.backup_id}
         elif cmd not in ("sync", "backup create"):
             stats = ops.mutate(conn, a, cmd)
+            printings.prune_unused_printings(conn)
             if isinstance(stats, dict):
                 result.update(stats)
             today = datetime.now().astimezone().date().isoformat()
@@ -477,7 +501,11 @@ def transaction(conn, prior, p, a, write, publication=None):
                 binder_date = db.meta(conn, "binder_updated_date") or db.meta(conn, "updated_date") or db.initialized_at(conn)[:10]
             db.set_meta(conn, "binder_updated_date", binder_date)
             db.set_meta(conn, "updated_date", today)
+        if a._warnings:
+            result.setdefault("warnings", []).extend(a._warnings)
         errors = validate_all(conn)
+        if errors and errors[0]["code"] in ("PRINTING_OVERFLOW", "FRIEND_DECK_PRINTING"):
+            raise VaultError(errors[0]["code"], "版本分配不符合库存或套牌归属", issues=errors)
         if errors:
             raise ValueError(json.dumps(errors, ensure_ascii=False))
         outputs = {}
@@ -560,6 +588,8 @@ def main(argv=None):
         response.update(summary="操作失败", errors=[str(exc)])
     if a.json or "--json" in argv:
         print(json.dumps(response, ensure_ascii=False))
+    elif getattr(a, "command", None) == "doctor" and "report" in response["data"]:
+        print(response["data"]["report"])
     else:
         print(response["summary"])
         print(json.dumps(response["data"] if response["ok"]

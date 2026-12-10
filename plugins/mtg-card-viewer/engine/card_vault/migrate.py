@@ -1,0 +1,263 @@
+"""Explicit project schema migration and protected pre-migration snapshots."""
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import uuid
+from contextlib import closing
+from copy import copy
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import db, printings, projections as proj
+from .config import CONFIG_NAME, VaultError
+from .invariants import validate_all
+
+LOCAL_COLUMNS = {
+    "card_printings": set("en_name printing_id oracle_id set_code set_name set_name_zh collector_number "
+                          "rarity released_at finishes has_zhs_image image_en image_zh fetched_at".split()),
+    "deck_card_printings": set("deck_id en_name role printing_id lang finish qty".split()),
+    "item_printings": set("location en_name printing_id lang finish qty".split()),
+}
+BACKFILL = re.compile(r"^(?=[A-Za-z0-9]*[A-Za-z])([A-Za-z0-9]{2,10})[\s#:/-]+([A-Za-z0-9★☆†‡._-]+)$")
+
+
+def origin(conn):
+    info = db.raw_schema_info(conn)
+    if info["schema_version"] != "3-local":
+        db.assert_schema_lineage(conn)
+        return info
+    if info["objects"] or set(info["tables"]) != db.V3_TABLES | LOCAL_COLUMNS.keys():
+        raise VaultError("SCHEMA_COLLISION", "3-local 对象集合不符", objects=info["objects"])
+    for table, expected in {**db.V3_TABLE_COLUMNS, **LOCAL_COLUMNS}.items():
+        actual = db._table_columns(conn, table)
+        if table == "decks" and db.LEGACY_NOTE_COL in actual and "note_filename" not in actual:
+            actual = actual - {db.LEGACY_NOTE_COL} | {"note_filename"}
+        if actual != expected:
+            raise VaultError("SCHEMA_COLLISION", "3-local 列集合不符", table=table,
+                             missing_columns=sorted(expected - actual), extra_columns=sorted(actual - expected))
+    return info
+
+
+def convert_local(conn):
+    for table in LOCAL_COLUMNS:
+        conn.execute(f"ALTER TABLE {table} RENAME TO _legacy_{table}")
+    db.upgrade_in_memory(conn, defer_indexes=True)
+    for table in ("deck_card_printings", "item_printings"):
+        for allocation in db.rows(conn, f"SELECT * FROM _legacy_{table} ORDER BY en_name,printing_id"):
+            name = allocation["en_name"]
+            parents = db.rows(conn, "SELECT * FROM _legacy_card_printings WHERE en_name=? AND printing_id=?",
+                              (name, allocation["printing_id"]))
+            if len(parents) != 1:
+                raise ValueError(f"{name} 旧版本引用缺失或不唯一")
+            parent = parents[0]
+            qty = allocation["qty"]
+            if type(qty) is not int or qty < 1:
+                raise VaultError("INVALID_PRINTING_QTY", "旧分配张数无效")
+            spec = dict(parent, lang=allocation["lang"], finish=allocation["finish"],
+                        scryfall_id=parent["printing_id"])
+            ref = ((allocation["deck_id"], allocation["role"]) if table == "deck_card_printings"
+                   else allocation["location"])
+            printings.assign(conn, ref, name, spec, qty)
+    for table in reversed(LOCAL_COLUMNS):
+        conn.execute(f"DROP TABLE _legacy_{table}")
+    for ddl in db.ddl_statements(db.V4_ADDITIONS_DDL):
+        if ddl.startswith("CREATE INDEX"):
+            conn.execute(ddl.replace(" IF NOT EXISTS", ""))
+
+
+def convert(conn):
+    info = origin(conn)
+    if info["schema_version"] == "3-local":
+        convert_local(conn)
+    else:
+        db.upgrade_in_memory(conn)
+    skipped = []
+    for table in ("binder_items", "deck_cards"):
+        for row in db.rows(conn, f"SELECT * FROM {table} WHERE collector_number!=''"):
+            name, value = row["en_name"], row["collector_number"]
+            ref = "binder" if table == "binder_items" else (row["deck_id"], row["role"])
+            match = BACKFILL.fullmatch(value)
+            if (not match or len(match[2]) > 32 or row.get("physical_status") == "untracked"
+                    or printings.allocations(conn, ref, name)):
+                skipped.append(dict(location=ref, en_name=name, collector_number=value))
+                continue
+            printings.assign(conn, ref, name, dict(set_code=match[1], collector_number=match[2]), row["qty"])
+    return skipped
+
+
+def check(conn, p):
+    db.validate_database(conn, p)
+    issues = validate_all(conn)
+    if issues:
+        raise VaultError(issues[0]["code"], "数据未通过迁移校验", issues=issues)
+    if conn.execute("PRAGMA foreign_key_check").fetchone():
+        raise ValueError("外键校验失败")
+
+
+def preflight(source, p):
+    with closing(db.connect(":memory:")) as trial:
+        source.backup(trial)
+        trial.execute("PRAGMA foreign_keys=OFF")
+        trial.execute("BEGIN")
+        skipped = convert(trial)
+        check(trial, p)
+        projection_changes(trial, p)
+    return skipped
+
+
+def projection_changes(conn, p):
+    # Update tracked projections whose rendering changes with the printing schema.
+    tracked = db.load_state(conn, p)
+    if not any(path.suffix in (".md", ".txt", ".py") for path in tracked):
+        return {}
+    outputs = {path: data for path, data in proj.render(conn, p).items() if path in tracked}
+    changes, _ = proj.changes(conn, p, outputs)
+    return changes
+
+
+def backup(source, p):
+    folder = p.db.parent / "migrations"
+    if folder.is_symlink():
+        raise ValueError("迁移备份目录不能重定向")
+    folder.mkdir(exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path = folder / f"pre-v4-{stamp}.sqlite3"
+    tmp = path.with_suffix(".sqlite3.tmp")
+    try:
+        with closing(db.connect(tmp)) as dest:
+            source.backup(dest)
+            if dest.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or origin(dest) != origin(source):
+                raise ValueError("迁移备份校验失败")
+        with tmp.open("rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    config = p.repo / CONFIG_NAME
+    sha = proj.digest(path.read_bytes())
+    instructions = ["停止使用项目牌库的面板与命令。",
+                    f"清除 {p.db}-wal 与 {p.db}-shm（如存在）。",
+                    f"核对 SHA-256 {sha} 后，将 {path} 复制至 {p.db}。"]
+    if config.exists():
+        saved_config = path.with_suffix(".mtg-vault.json")
+        proj.atomic(saved_config, config.read_bytes())
+        instructions.append(f"将 {saved_config} 复制至 {config}。")
+    return dict(backup_path=str(path), backup_sha256=sha, restore_steps=instructions)
+
+
+def config_change(conn, p):
+    path = p.repo / CONFIG_NAME
+    if not path.exists():
+        return {}
+    old = path.read_bytes()
+    data = json.loads(old)
+    new = old
+    if int(data["engine_min_version"]) < 4:
+        data["engine_min_version"] = "4"
+        new = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
+    if new == old and db.load_state(conn, p).get(path) == proj.digest(old):
+        return {}
+    return {path: (old, new)}
+
+
+def apply(p, args, current, result):
+    tx = uuid.uuid4().hex
+    applied = []
+    with closing(db.connect(p.db)) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            changes = {}
+            if current:
+                db.ensure_schema(conn)
+            else:
+                result["skipped_collector_numbers"] = convert(conn)
+                changes.update(projection_changes(conn, p))
+                saved = Path(result["backup_path"]).with_suffix(".projections")
+                for path, (old, _) in changes.items():
+                    prefix, relative = db.state_key(path, p).split(":", 1)
+                    copy = saved / prefix / relative
+                    if old is not None:
+                        proj.atomic(copy, old)
+                        result["restore_steps"].append(f"将 {copy} 复制至 {path}。")
+            changes.update(config_change(conn, p))
+            check(conn, p)
+            conn.execute("INSERT INTO audit_log(tx_id,timestamp,agent,command,reason,entity_type,entity_key,action) "
+                         "VALUES (?,?,?,?,?,?,?,?)",
+                         (tx, db.now(), args.agent, "schema migrate", args.reason, "meta", "schema_version", "update"))
+            for path, (old, new) in changes.items():
+                if proj.disk(path) != old:
+                    raise ValueError(f"EXTERNAL_DRIFT {path}")
+                if old != new:
+                    proj.atomic(path, new)
+                    applied.append((path, old))
+                db.save_state(conn, p, path, proj.digest(new), tx)
+            assert conn.in_transaction
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            for path, old in reversed(applied):
+                proj.atomic(path, old)
+            raise
+        conn.execute("PRAGMA foreign_keys=ON")
+        if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            result.setdefault("warnings", []).append("WAL_NOT_CHECKPOINTED")
+    result.update(from_schema_version=result["schema_version"], schema_version=db.SCHEMA_VERSION,
+                  schema_family=db.SCHEMA_FAMILY, migration_required=False, tables=sorted(db.V4_TABLES))
+    return tx, result
+
+
+def failure(exc, result):
+    issue = str(exc)
+    data = dict(result, blocking_issues=[issue], errors=[issue])
+    if isinstance(exc, VaultError):
+        data.update(error_code=exc.code, **exc.details)
+    return None, data
+
+
+def run(p, args):
+    status = args.command == "schema status"
+    if not status:
+        if args.dry_run == args.apply:
+            raise ValueError("请选择 --dry-run 或 --apply")
+        if args.apply and not args.reason.strip():
+            raise ValueError("迁移需要 --reason")
+    write = not status and args.apply
+    if write and not Path(str(p.db) + ".lock").exists():
+        # Keep a rejected preflight byte-for-byte read-only even in a project without a lock file.
+        preview = copy(args)
+        preview.apply, preview.dry_run = False, True
+        _, report = run(p, preview)
+        if report["blocking_issues"]:
+            return None, report
+    result = {}
+    try:
+        with db.lock(p, write), tempfile.TemporaryDirectory() as tmp, closing(db.raw_read_connection(p, tmp)) as source:
+            info = db.raw_schema_info(source)
+            current = info["schema_version"] == db.SCHEMA_VERSION
+            result = dict(info, migration_required=not current, blocking_issues=[])
+            origin(source)
+            if status:
+                return None, result
+            if any((f / "pending").exists() for f in proj.backups(p, db.meta(source, "vault_id"))):
+                raise ValueError("存在未完成的 pending 事务")
+            if current:
+                check(source, p)
+                reconcile = bool(config_change(source, p))
+                if reconcile:
+                    result["reconciled_config" if write else "would_reconcile_config"] = True
+                else:
+                    result["already_migrated"] = True
+                if not write or not reconcile:
+                    return None, result
+            else:
+                result["skipped_collector_numbers"] = preflight(source, p)
+                if not write:
+                    return None, dict(result, dry_run=True)
+                with closing(db.connect(p.db.as_uri() + "?mode=ro")) as original:
+                    result.update(backup(original, p))
+            return apply(p, args, current, result)
+    except (sqlite3.Error, ValueError, OSError, KeyError, TypeError) as exc:
+        return failure(exc, result)

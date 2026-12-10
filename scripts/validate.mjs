@@ -49,7 +49,7 @@ const REQUIRED_PLUGIN_FILES = [
   ...['app.js', 'index.html', 'styles.css', 'decks.html', 'decks.css', 'decks.js'].map(n => `core/public/${n}`),
   ...['http_server', 'mcp_server', 'mcp_transport', 'session_mentions'].map(n => `server/${n}.mjs`),
   ...['mtg_cards.py', 'sync_spellbook_tactics.py', 'spellbook_api.py', 'tactics_lists.py'].map(n => `engine/${n}`),
-  ...['__init__', 'catalog', 'cli', 'colors', 'config', 'db', 'deck_input', 'formats', 'invariants', 'operations', 'projections', 'queries'].map(n => `engine/card_vault/${n}.py`),
+  ...['__init__', 'catalog', 'cli', 'colors', 'config', 'db', 'deck_input', 'formats', 'invariants', 'operations', 'printings', 'migrate', 'doctor', 'projections', 'queries'].map(n => `engine/card_vault/${n}.py`),
   'engine/card_vault/data/game_changers.json',
 ];
 

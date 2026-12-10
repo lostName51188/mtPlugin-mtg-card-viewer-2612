@@ -21,7 +21,7 @@ from unittest.mock import patch
 ENGINE_ROOT = Path(__file__).resolve().parents[2] / "plugins/mtg-card-viewer/engine"
 sys.path.insert(0, str(ENGINE_ROOT))
 
-from card_vault import cli, projections
+from card_vault import cli, db, projections
 from card_vault.colors import fetch_scryfall_colors, normalize_color_identity
 from card_vault.config import GC, Paths, USER_AGENT
 from card_vault.db import connect, initialize, now, put, save_state, set_meta, snapshot
@@ -104,6 +104,21 @@ def fixture(obs, repo):
 def tree(root):
     return {str(f.relative_to(root)): hashlib.sha256(f.read_bytes()).hexdigest() for f in root.rglob("*") if f.is_file()}
 
+
+
+def seed_v3_vault(path):
+    """Rebuild fixture data on the historical DDL, including its audit and state tables."""
+    temp = path.with_suffix(".v3.tmp")
+    with closing(connect(temp)) as conn:
+        conn.executescript(db.V3_SCHEMA)
+        conn.execute("ATTACH DATABASE ? AS fixture", (str(path),))
+        for table in db.V3_TABLES:
+            columns = ",".join(sorted(db.V3_TABLE_COLUMNS[table]))
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM fixture.{table}")
+        conn.execute("DELETE FROM meta WHERE key='schema_family'")
+        set_meta(conn, "schema_version", "3")
+    os.replace(temp, path)
 
 
 def seed_vault(db_path, docs_dir, repo_dir):
@@ -280,6 +295,114 @@ class VaultTest(unittest.TestCase):
 
     def lookup(self, name):
         return self.call("card", "lookup", name)
+
+    def test_audit_detects_invalid_and_orphan_printings(self):
+        with closing(connect(self.db)) as conn:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("PRAGMA ignore_check_constraints=ON")
+            from card_vault import printings
+            printings.assign(conn, "binder", "Beta", dict(set_code="abc", collector_number="10"), 1)
+            conn.execute("UPDATE item_printings SET qty=1.5,lang='english'")
+            put(conn, "card_printings", dict(en_name="Beta", set_code="abc", collector_number="99", updated_at=now()))
+            errors = {r["code"] for r in validate_all(conn)}
+            self.assertTrue({"INVALID_PRINTING_QTY", "INVALID_PRINTING_ATTR", "ORPHAN_CARD_PRINTING"} <= errors)
+            conn.execute("DELETE FROM binder_items WHERE en_name='Beta'")
+            self.assertIn("PRINTING_OVERFLOW", {r["code"] for r in validate_all(conn)})
+            printings.assign(conn, ("14", "main"), "Forest", dict(set_code="tst", collector_number="1"), 1)
+            self.assertIn("FRIEND_DECK_PRINTING", {r["code"] for r in validate_all(conn)})
+
+    def test_printing_set_remove_batch_and_markdown(self):
+        self.call("binder", "set", "Beta", "--qty", "4", "--collector-number", "old note")
+        flags = ["--location", "binder", "--set", " CMM ", "--collector-number", "410★", "--lang", "EN"]
+        first = self.call("printing", "set", "Beta", *flags, "--set-name", "Masters", "--qty", "2")
+        self.call("printing", "set", "Beta", "--location", "binder", "--set", "cmm", "--collector-number", "410★",
+                  "--lang", "zhs", "--finish", "foil")
+        row = self.lookup("Beta")["binder_items"][0]
+        self.assertEqual([(r["lang"], r["qty"], r["set_name"]) for r in row["printings"]],
+                         [("en", 2, "Masters"), ("zhs", 1, "Masters")])
+        md = (self.obs/"我的牌册.md").read_text()
+        for label in ("CMM #410★", "简中·闪", "(2×EN)", "old note"):
+            self.assertIn(label, md)
+        before = tree(self.root)
+        self.assertIn("PRINTING_OVERFLOW", self.call("printing", "set", "Beta", *flags, "--qty", "2", ok=False))
+        self.assertEqual(tree(self.root), before)
+        self.call("printing", "remove", "Beta", *flags)
+        self.assertEqual(self.lookup("Beta")["binder_items"][0]["printings"][0]["qty"], 1)
+        self.call("printing", "set", "Beta", *flags, "--replace", "--qty", "4")
+        self.assertEqual(len(self.lookup("Beta")["binder_items"][0]["printings"]), 1)
+        self.call("rollback", first["backup_id"], "--sync")
+        self.assertFalse(self.lookup("Beta")["binder_items"][0]["printings"])
+        groups = [dict(set_code="tst", collector_number="01", qty=1),
+                  dict(set_code="tst", collector_number="★", lang="ja", finish="etched", qty=2)]
+        self.call("binder", "set", "--batch-json", json.dumps([dict(en_name="Beta", qty=3, printings=groups)]))
+        result = self.call("binder", "remove", "Beta", "--qty", "2", "--dry-run")
+        self.assertIn("★", str(result["warnings"]))
+        self.call("binder", "set", "Beta", "--qty", "1")
+        remaining = self.lookup("Beta")["binder_items"][0]["printings"]
+        self.assertEqual([(r["collector_number"], r["qty"]) for r in remaining], [("01", 1)])
+        self.call("binder", "remove", "Beta")
+        with closing(connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM card_printings").fetchone()[0], 0)
+
+    def test_swap_moves_before_cascade_and_explicit_selection(self):
+        version = ["--set", "tst", "--collector-number", "7", "--lang", "zhs", "--finish", "foil"]
+        self.call("printing", "set", "Alpha", "--location", "deck:01", *version)
+        self.call("printing", "set", "Beta", "--location", "binder", "--qty", "2", *version)
+        self.call("deck", "swap", "01", "--out", "Alpha", "--in", "Beta")
+        self.assertEqual(self.lookup("Alpha")["binder_items"][0]["printings"][0]["qty"], 1)
+        self.assertEqual(self.lookup("Beta")["deck_cards"][0]["printings"][0]["lang"], "zhs")
+        self.assertEqual(self.lookup("Beta")["binder_items"][0]["printings"][0]["qty"], 1)
+        explicit = json.dumps([dict(name="Alpha", set_code="cmm", collector_number="410", source="binder")])
+        result = self.call("deck", "swap", "01", "--out", "Beta", "--in-spec", explicit)
+        self.assertTrue(result["warnings"])
+        self.assertEqual(self.lookup("Alpha")["deck_cards"][0]["printings"][0]["collector_number"], "410")
+        self.call("printing", "set", "Forest", "--location", "deck:01", *version)
+        self.call("deck", "swap", "01", "--out", "Forest", "--in", "Forest", "--source", "new")
+        forest = self.lookup("Forest")
+        self.assertEqual(forest["binder_items"][0]["printings"], [])
+        self.assertEqual(forest["deck_cards"][0]["printings"][0]["qty"], 1)
+        self.assertEqual(self.call("audit", "--check-projections")["errors"], [])
+
+    def test_transit_and_proxy_printings(self):
+        spec = ["--set", "abc", "--collector-number", "12†", "--lang", "ja"]
+        self.call("transit", "add", "Alpha", *spec)
+        self.assertEqual(self.lookup("Alpha")["unbound_transit_printings"][0]["qty"], 1)
+        self.assertIn("未绑定合计", (self.obs/"我的牌册.md").read_text())
+        self.call("transit", "add", "Alpha", "--deck-id", "01")
+        row = self.lookup("Alpha")
+        self.assertEqual(row["unbound_transit_printings"], [])
+        self.assertEqual(row["deck_cards"][0]["printings"][0]["collector_number"], "12†")
+        self.call("transit", "arrive", "Alpha")
+        self.assertEqual(self.lookup("Alpha")["deck_cards"][0]["printings"][0]["qty"], 1)
+        self.call("transit", "add", "Alpha", "--deck-id", "01", *spec)
+        self.call("proxy", "add", "Alpha", "--set", "proxy", "--collector-number", "22")
+        self.call("transit", "cancel", "Alpha", "--source", "idle_proxy")
+        self.assertEqual(self.lookup("Alpha")["deck_cards"][0]["printings"][0]["set_code"], "proxy")
+        self.call("deck", "set-slot", "01", "Alpha", "--status", "in_transit", *spec)
+        self.call("deck", "swap", "01", "--out", "Alpha", "--out-dest", "binder", "--in", "Beta")
+        row = self.lookup("Alpha")
+        self.assertEqual(row["idle_proxies"][0]["printings"][0]["qty"], 1)
+        self.assertEqual(row["unbound_transit_printings"][0]["qty"], 1)
+        self.call("transit", "arrive", "Alpha")
+        self.assertEqual(self.lookup("Alpha")["binder_items"][0]["printings"][0]["lang"], "ja")
+        self.call("transit", "add", "Alpha", *spec)
+        self.assertTrue(self.call("transit", "cancel", "Alpha")["warnings"])
+        self.call("proxy", "remove", "Alpha")
+        self.assertEqual(self.lookup("Alpha")["unbound_transit_printings"], [])
+        self.assertEqual(self.call("audit", "--check-projections")["errors"], [])
+
+    def test_printing_validation_and_friend_limit(self):
+        flags = ["--location", "binder", "--set", "cmm", "--collector-number", "123"]
+        for extra in (["--set", "x"], ["--lang", "toolong"], ["--finish", "other"],
+                      ["--collector-number", "a/b"], ["--collector-number", "1 2"],
+                      ["--collector-number", "a\\b"], ["--collector-number", "a|b"]):
+            self.assertIn("INVALID_PRINTING_ATTR", self.call("printing", "set", "Beta", *flags, *extra, ok=False))
+        self.assertIn("INVALID_PRINTING_ATTR", self.call("binder", "add", "Beta", "--set", "cmm", ok=False))
+        self.assertIn("FRIEND_DECK_PRINTING", self.call("printing", "set", "Forest", *flags,
+                                                        "--location", "deck:14", ok=False))
+        self.call("precon", "promote", "Maybe", "--set", "abc", "--collector-number", "A☆")
+        row = self.lookup("Maybe")["binder_items"][0]
+        self.assertEqual((row["collector_number"], row["printings"][0]["collector_number"]), ("", "A☆"))
 
     def test_path_precedence_and_environment_init(self):
         from argparse import Namespace
@@ -851,16 +974,18 @@ class VaultTest(unittest.TestCase):
         self.call("catalog", "sync-colors", ok=False)
         self.call("catalog", "sync-colors", "--from-json", str(saved), "--from-scryfall", ok=False)
 
-    def test_color_sync_upgrades_v1_schema_to_v3(self):
+    def test_color_sync_after_explicit_v1_migration(self):
+        seed_v3_vault(self.db)
         with closing(connect(self.db)) as conn:
             conn.execute("ALTER TABLE binder_items DROP COLUMN collector_number")
             conn.execute("ALTER TABLE deck_cards DROP COLUMN collector_number")
             conn.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
         path = self.root/"colors.json"
         write(path, json.dumps({"Beta": ["G"]}))
+        self.call("schema", "migrate", "--apply", "--reason", "旧库升级")
         self.call("catalog", "sync-colors", "--from-json", str(path), "--agent", "test-agent", "--reason", "旧库回填")
         with closing(connect(self.db)) as conn:
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "3")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "4")
         self.assertEqual(self.lookup("Beta")["card"]["color_identity"], "G")
         self.assertEqual(self.call("audit", "--check-projections")["errors"], [])
 

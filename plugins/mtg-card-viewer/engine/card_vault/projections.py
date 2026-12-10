@@ -15,7 +15,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import db
+from . import db, printings
 from .config import CONFIG_NAME, ROOT, guard_location, BUCKETS, CATEGORIES, filename
 from .db import initialized_at, meta, rows
 from .formats import frontmatter, read_registry, sections, table
@@ -42,6 +42,30 @@ def md_table(headers, records):
 
 def code_cell(value):
     return f"`{value}`" if value else ""
+
+
+LANG_LABELS = {"en": "EN", "zhs": "简中", "zht": "繁中", "ja": "日文", "ko": "韩文",
+               "de": "德文", "fr": "法文", "it": "意文", "pt": "葡文", "es": "西文",
+               "ru": "俄文", "ph": "非瑞克西亚"}
+FINISH_LABELS = {"nonfoil": "平", "foil": "闪", "etched": "蚀刻闪", "glossy": "亮面"}
+
+
+def format_printings_cell(groups, total_qty, fallback_cn=""):
+    if not groups:
+        return code_cell(fallback_cn)
+    cells = []
+    numbers = set()
+    for r in sorted(groups, key=lambda r: tuple(r[k] for k in ("created_at", *printings.ATTRS))):
+        number = f"{r['set_code'].upper()} #{r['collector_number']}"
+        numbers.add(number.casefold())
+        label = "·".join(filter(None, (LANG_LABELS.get(r["lang"], r["lang"].upper()),
+                                      FINISH_LABELS.get(r["finish"], ""))))
+        if r["qty"] > 1:
+            label = f"({r['qty']}×{label})" if label else f"(×{r['qty']})"
+        cells.append(" ".join(filter(None, (code_cell(number), label))))
+    if fallback_cn and fallback_cn.casefold() not in numbers and sum(r["qty"] for r in groups) < total_qty:
+        cells.append(code_cell(fallback_cn))
+    return " / ".join(cells)
 
 
 def document(parts):
@@ -93,7 +117,7 @@ def deck_groups(d, cards, binder=True):
         yield f"### {group}（{sum(r['qty'] for r in group_rows)}）"
         records = []
         for r in group_rows:
-            code = code_cell(r.get("collector_number"))
+            code = format_printings_cell(r.get("printings"), r["qty"], r.get("collector_number"))
             row = [r["qty"], r["zh_name"] or "—", f"`{r['en_name']}`", code, code_cell(r["color_identity"]),
                    f"`{r['mana_cost'] or '—'}`",
                    "GC" if r["is_game_changer"] else "—"]
@@ -180,7 +204,8 @@ def inventory_sections(conn, offset):
                 records = []
                 for r in found:
                     zh, en, ci, cost, gc = display(r)
-                    code = code_cell(r.get("collector_number"))
+                    code = format_printings_cell(printings.allocations(conn, "binder", r["en_name"]),
+                                                 r["qty"], r["collector_number"])
                     record = [str(r["qty"])+("+" if r["qty_at_least"] else ""),
                               zh, en, code, ci, cost, gc, r["source"], r["notes"]]
                     if explicit:
@@ -195,17 +220,36 @@ def inventory_sections(conn, offset):
     yield f"## {number(offset+2)}、在途备忘"
     orders = rows(
         conn, "SELECT i.*,c.zh_name,c.color_identity FROM in_transit_items i JOIN cards c USING(en_name) WHERE status='ordered' ORDER BY id")
-    yield md_table(["数量", "中文名", "英文名", "标识色", "目标套牌", "状态", "备注"], [
-        [r["qty"], r["zh_name"] or "—", f"`{r['en_name']}`", code_cell(r["color_identity"]),
-         r["target_deck_id"] or "", f"**{r['status_label']}**", r["note"]] for r in orders
-    ]) if orders else "当前无在途单卡"
+    headers = ["数量", "中文名", "英文名", "标识色", "目标套牌", "状态", "备注"]
+    transit_versions = dict(conn.execute("SELECT en_name,sum(qty) FROM item_printings WHERE location='transit' GROUP BY en_name"))
+    show_versions = bool(transit_versions)
+    if show_versions:
+        headers.append("版本")
+    records = []
+    for r in orders:
+        name = r["en_name"]
+        record = [r["qty"], r["zh_name"] or "—", f"`{r['en_name']}`", code_cell(r["color_identity"]),
+                  r["target_deck_id"] or "", f"**{r['status_label']}**", r["note"]]
+        if show_versions:
+            cell = ""
+            if not r["target_deck_id"] and transit_versions.pop(name, None):
+                cell = "未绑定合计 " + format_printings_cell(printings.allocations(conn, "transit", name),
+                                                     printings.capacity(conn, "transit", name))
+            record.append(cell)
+        records.append(record)
+    yield md_table(headers, records) if orders else "当前无在途单卡"
     yield f"## {number(offset+3)}、预组「可能存在」清单（共 {len(precon)} 种）"
     yield meta(conn, "precon_intro")
     yield from bucket_tables(precon, False)
     proxies = load("idle_proxies", "sort_order,i.en_name")
     yield f"## {number(offset+4)}、闲置代牌清单（共 {sum(r['qty'] for r in proxies)} 张｜与正版现货分列）"
-    yield md_table(["数量", "中文名", "英文名", "标识色", "费用/色组", "GC", "状态", "备注"],
-                   [[r["qty"], *display(r), r["status_label"], r["notes"]] for r in proxies])
+    headers = ["数量", "中文名", "英文名", "标识色", "费用/色组", "GC", "状态", "备注"]
+    records = [[r["qty"], *display(r), r["status_label"], r["notes"]] for r in proxies]
+    if conn.execute("SELECT 1 FROM item_printings WHERE location='proxy' LIMIT 1").fetchone():
+        headers.append("版本")
+        for record, r in zip(records, proxies):
+            record.append(format_printings_cell(printings.allocations(conn, "proxy", r["en_name"]), r["qty"]))
+    yield md_table(headers, records)
 
 
 def number(n):

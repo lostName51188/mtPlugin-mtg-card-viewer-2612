@@ -15,9 +15,60 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_card_vault import ROOT, tree
+from test_card_vault import ROOT, tree, seed_v3_vault
 from card_vault import cli, db, deck_input, projections
 from card_vault.config import CONFIG_NAME, DEFAULT_CONFIG, Paths
+
+
+# The three source tables from the contributor's DDL in issue 1.
+LOCAL_DDL = """
+CREATE TABLE card_printings (
+    en_name TEXT NOT NULL,
+    printing_id TEXT NOT NULL,
+    oracle_id TEXT NOT NULL DEFAULT '',
+    set_code TEXT NOT NULL DEFAULT '',
+    set_name TEXT NOT NULL DEFAULT '',
+    set_name_zh TEXT NOT NULL DEFAULT '',
+    collector_number TEXT NOT NULL DEFAULT '',
+    rarity TEXT NOT NULL DEFAULT '',
+    released_at TEXT NOT NULL DEFAULT '',
+    finishes TEXT NOT NULL DEFAULT '',
+    has_zhs_image INTEGER NOT NULL DEFAULT 0 CHECK(has_zhs_image IN (0,1)),
+    image_en TEXT NOT NULL DEFAULT '',
+    image_zh TEXT NOT NULL DEFAULT '',
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (en_name, printing_id),
+    FOREIGN KEY (en_name) REFERENCES cards(en_name)
+);
+
+CREATE TABLE deck_card_printings (
+    deck_id TEXT NOT NULL,
+    en_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    printing_id TEXT NOT NULL,
+    lang TEXT NOT NULL DEFAULT '',
+    finish TEXT NOT NULL DEFAULT '',
+    qty INTEGER NOT NULL CHECK(qty >= 1),
+    PRIMARY KEY (deck_id, en_name, role, printing_id, lang, finish),
+    FOREIGN KEY (deck_id, en_name, role)
+        REFERENCES deck_cards(deck_id, en_name, role) ON DELETE CASCADE,
+    FOREIGN KEY (en_name, printing_id)
+        REFERENCES card_printings(en_name, printing_id)
+);
+
+CREATE TABLE item_printings (
+    location TEXT NOT NULL CHECK(location IN ('binder','proxy','transit')),
+    en_name TEXT NOT NULL,
+    printing_id TEXT NOT NULL,
+    lang TEXT NOT NULL DEFAULT '',
+    finish TEXT NOT NULL DEFAULT '',
+    qty INTEGER NOT NULL CHECK(qty >= 1),
+    PRIMARY KEY (location, en_name, printing_id, lang, finish),
+    FOREIGN KEY (en_name) REFERENCES cards(en_name),
+    FOREIGN KEY (en_name, printing_id)
+        REFERENCES card_printings(en_name, printing_id)
+);
+"""
 
 
 class ProjectTest(unittest.TestCase):
@@ -62,6 +113,301 @@ class ProjectTest(unittest.TestCase):
     def ordered_total(self):
         with closing(db.connect(self.database)) as conn:
             return conn.execute("SELECT coalesce(sum(qty),0) FROM in_transit_items WHERE status='ordered'").fetchone()[0]
+
+    def old_project(self):
+        self.call("init")
+        self.call("binder", "add", "Forest", "--qty", "3", "--collector-number", "CMM #410")
+        self.call("binder", "add", "Island", "--collector-number", "12-34")
+        seed_v3_vault(self.database)
+        path = self.repo / CONFIG_NAME
+        path.write_text(json.dumps(dict(DEFAULT_CONFIG, engine_min_version="3")))
+        paths = Paths(self.database, self.repo/"vault", self.repo)
+        with closing(db.connect(self.database)) as conn:
+            db.save_state(conn, paths, path, projections.digest(path.read_bytes()), "fixture")
+
+    def local_project(self):
+        self.old_project()
+        with closing(db.connect(self.database)) as conn:
+            db.set_meta(conn, "schema_version", "3-local")
+            conn.execute(f"ALTER TABLE decks RENAME COLUMN note_filename TO {db.LEGACY_NOTE_COL}")
+            conn.executescript(LOCAL_DDL)
+            for table in ("deck_card_printings", "item_printings"):
+                conn.execute(f"CREATE INDEX idx_{table}_printing ON {table}(en_name,printing_id)")
+            # Include a stale, unreferenced cache row left by a legacy writer with FK checks disabled.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            for name, pid, code in (("Forest", "p1", " CMM "), ("Forest", "p2", "cmm"),
+                                    ("Unknown", "cache", "xxx")):
+                db.put(conn, "card_printings", dict(en_name=name, printing_id=pid, set_code=code,
+                       collector_number="410★", set_name="Masters", fetched_at=db.now()))
+            for pid in ("p1", "p2"):
+                db.put(conn, "item_printings", dict(location="binder", en_name="Forest", printing_id=pid,
+                                                    lang=" ZHS ", finish="Foil", qty=1))
+
+    def test_local_deck_allocations_require_owner_and_matching_slot_quantity(self):
+        self.call("init")
+        did = self.import_deck("--owner")["data"]["deck_id"]
+        other = self.import_deck("--friend", "朋友")["data"]["deck_id"]
+        seed_v3_vault(self.database)
+        with closing(db.connect(self.database)) as conn:
+            conn.executescript(LOCAL_DDL)
+            db.set_meta(conn, "schema_version", "3-local")
+            db.put(conn, "card_printings", dict(en_name="Sol Ring", printing_id="p", set_code="abc",
+                                                collector_number="42", rarity="rare", fetched_at=db.now()))
+            db.put(conn, "deck_card_printings", dict(deck_id=other, en_name="Sol Ring", role="main",
+                                                     qty=1, printing_id="p", lang="en", finish="etched"))
+        for owner, qty, expected in ((other, 1, "FRIEND_DECK_PRINTING"), (did, 2, "PRINTING_OVERFLOW")):
+            with closing(db.connect(self.database)) as conn:
+                conn.execute("UPDATE deck_card_printings SET deck_id=?,qty=?", (owner, qty))
+            snapshot = tree(self.repo)
+            for flag in ("--dry-run", "--apply"):
+                self.assertEqual(self.call("schema", "migrate", flag, ok=False)["data"]["error_code"], expected)
+            self.assertEqual(tree(self.repo), snapshot)
+        with closing(db.connect(self.database)) as conn:
+            conn.execute("UPDATE deck_card_printings SET qty=1")
+        self.call("schema", "migrate", "--apply")
+        data = self.call("card", "lookup", "Sol Ring")["data"]
+        owned = next(r for r in data["deck_cards"] if r["deck_id"] == did)
+        self.assertEqual([(r["qty"], r["finish"], r["rarity"]) for r in owned["printings"]], [(1, "etched", "rare")])
+        self.audit()
+
+    def test_owner_import_copy_and_transfer_printings(self):
+        self.call("init")
+        version = ["--set", "lea", "--collector-number", "42", "--lang", "en"]
+        self.call("binder", "add", "Front", "--qty", "2", *version)
+        sources = self.base/"sources.json"
+        sources.write_text(json.dumps({"Front": "binder"}))
+        did = self.import_deck("--owner", "--default-source", "new", "--source-json", sources)["data"]["deck_id"]
+        def commander(deck_id):
+            cards = self.call("deck", "show", deck_id)["data"]["cards"]
+            return next(c for c in cards if c["role"] == "commander")
+        self.assertEqual(commander(did)["printings"][0]["en_name"], "Front // Back")
+        friend = self.call("deck", "copy", did, "--friend", "朋友")["data"]["deck_id"]
+        self.assertEqual(commander(friend)["printings"], [])
+        clone = self.call("deck", "copy", did, "--owner", "--default-source", "new", "--source-json", sources)["data"]["deck_id"]
+        self.assertEqual(commander(clone)["printings"][0]["qty"], 1)
+        self.call("deck", "meta", clone, "--friend", "朋友", "--release-to", "binder")
+        self.assertEqual(commander(clone)["printings"], [])
+        self.call("deck", "meta", clone, "--owner", "--default-source", "new", "--source-json", sources)
+        self.assertEqual(commander(clone)["printings"][0]["set_code"], "lea")
+        self.audit()
+
+    def test_migration_rejects_pending_and_missing_lock_without_publication(self):
+        self.old_project()
+        backup = next((self.database.parent/"backups").iterdir())
+        (backup/"pending").touch()
+        Path(str(self.database) + ".lock").unlink()
+        before = tree(self.repo)
+        self.assertIn("pending", str(self.call("schema", "migrate", "--apply", ok=False)["data"]["blocking_issues"]))
+        self.assertEqual(tree(self.repo), before)
+        self.call("schema", "migrate", "--apply", "--dry-run", ok=False)
+        self.call("schema", "migrate", ok=False)
+        self.call("schema", "migrate", "--apply", "--reason", "", ok=False)
+        self.assertEqual(tree(self.repo), before)
+
+    def test_doctor_identity_and_path_errors(self):
+        self.call("init")
+        before = self.database.read_bytes()
+        for key, value in (("vault_id", "bad"), ("state_key_mode", "other"), ("initialized_at", "")):
+            self.database.write_bytes(before)
+            with closing(db.connect(self.database)) as conn:
+                db.set_meta(conn, key, value)
+            snapshot = tree(self.repo)
+            self.assertIn("FAIL meta_identity", self.call("doctor", ok=False)["data"]["report"])
+            self.assertEqual(tree(self.repo), snapshot)
+        self.database.write_bytes(before)
+        with closing(db.connect(self.database)) as conn:
+            conn.execute("UPDATE sync_state SET target_path='../outside' WHERE target_path=?", ("repo:" + CONFIG_NAME,))
+        self.assertIn("FAIL sync_state", self.call("doctor", ok=False)["data"]["report"])
+        for name in ("backups", "migrations", self.database.name):
+            path = self.database.parent/name
+            saved = self.base/(name + ".saved")
+            if path.exists():
+                path.rename(saved)
+            path.symlink_to(self.file)
+            snapshot = tree(self.repo)
+            self.assertGreater(self.call("doctor", ok=False)["data"]["counts"]["FAIL"], 0)
+            self.assertEqual(tree(self.repo), snapshot)
+            path.unlink()
+            if saved.exists():
+                saved.rename(path)
+
+    def test_migration_wal_backup_restore_and_config_repair(self):
+        self.old_project()
+        path = self.repo / CONFIG_NAME
+        old_markdown = (self.repo / "vault" / "我的牌册.md").read_bytes()
+        old_config = path.read_bytes()
+        with closing(db.connect(self.database)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            db.set_meta(writer, "wal_marker", "committed")
+            before = tree(self.repo)
+            info = self.call("status")["data"]
+            self.assertEqual((info["schema_version"], info["schema_family"], info["migration_required"]),
+                             ("3", None, True))
+            self.call("sync", "--check")
+            for flags in ([], ["--dry-run"]):
+                error = self.call("binder", "add", "Island", *flags, ok=False)
+                self.assertEqual(error["data"]["error_code"], "SCHEMA_MIGRATION_REQUIRED")
+            preview = self.call("schema", "migrate", "--dry-run")["data"]
+            self.assertEqual(preview["blocking_issues"], [])
+            self.assertEqual([r["collector_number"] for r in preview["skipped_collector_numbers"]], ["12-34"])
+            self.assertEqual(tree(self.repo), before)
+            migrated = self.call("schema", "migrate", "--apply")["data"]
+        saved = Path(migrated["backup_path"])
+        self.assertEqual(projections.digest(saved.read_bytes()), migrated["backup_sha256"])
+        with closing(db.connect(saved.as_uri() + "?mode=ro")) as conn:
+            self.assertEqual(db.meta(conn, "wal_marker"), "committed")
+            self.assertEqual(db.assert_schema_lineage(conn), "3")
+        self.assertEqual(self.call("sync", "--check")["data"]["changed_files"], [])
+        self.audit()
+        self.assertTrue(self.call("schema", "migrate", "--apply")["data"]["already_migrated"])
+        path.write_bytes(old_config)
+        with closing(db.connect(self.database)) as conn:
+            conn.execute("UPDATE sync_state SET sha256='' WHERE target_path=?", ("repo:" + CONFIG_NAME,))
+        self.assertTrue(self.call("schema", "migrate", "--apply")["data"]["reconciled_config"])
+        self.audit()
+        with patch("card_vault.config.ENGINE_VERSION", 3):
+            self.assertIn("升级", str(self.call("status", ok=False)["errors"]))
+        with patch.object(db, "SUPPORTED_SCHEMA_VERSIONS", ("1", "2", "3")):
+            self.assertEqual(self.call("status", ok=False)["data"]["error_code"], "UNSUPPORTED_SCHEMA")
+        shutil.copyfile(saved, self.database)
+        shutil.copyfile(saved.with_suffix(".mtg-vault.json"), path)
+        old_projection = saved.with_suffix(".projections") / "docs" / "我的牌册.md"
+        self.assertEqual(old_projection.read_bytes(), old_markdown)
+        shutil.copyfile(old_projection, self.repo / "vault" / "我的牌册.md")
+        self.assertTrue(any(str(old_projection) in step for step in migrated["restore_steps"]))
+        self.assertEqual(path.read_bytes(), old_config)
+        self.audit()
+        self.assertEqual(self.call("schema", "status")["data"]["schema_version"], "3")
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(db.load_state(conn, Paths(self.database, self.repo/"vault", self.repo))[path],
+                             projections.digest(old_config))
+
+    def test_local_conversion_and_index_recreation(self):
+        self.local_project()
+        before = tree(self.repo)
+        self.assertEqual(self.call("schema", "status")["data"]["schema_version"], "3-local")
+        self.call("schema", "migrate", "--dry-run")
+        self.assertEqual(tree(self.repo), before)
+        self.call("schema", "migrate", "--apply")
+        groups = self.call("printing", "list", "Forest")["data"]["binder_items"][0]["printings"]
+        self.assertEqual([(r["set_code"], r["collector_number"], r["lang"], r["finish"], r["qty"])
+                          for r in groups], [("cmm", "410★", "zhs", "foil", 2)])
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM card_printings").fetchone()[0], 1)
+            for table in ("item_printings", "deck_card_printings"):
+                self.assertIn("idx_" + table + "_printing", [r[1] for r in conn.execute(f"PRAGMA index_list({table})")])
+            self.assertFalse(conn.execute("PRAGMA foreign_key_check").fetchall())
+        self.audit()
+
+    def test_local_preflight_failures_leave_project_intact(self):
+        self.local_project()
+        pristine = self.database.read_bytes()
+        statements = ("CREATE TRIGGER t AFTER INSERT ON cards BEGIN SELECT 1; END",
+                      "CREATE VIEW v AS SELECT 1", "CREATE TABLE extra(x)", "ALTER TABLE decks ADD COLUMN x",
+                      "ALTER TABLE item_printings DROP COLUMN qty",
+                      "UPDATE item_printings SET printing_id='missing' WHERE printing_id='p1'",
+                      "UPDATE card_printings SET set_code='' WHERE printing_id='p1'",
+                      "UPDATE item_printings SET qty=4", "UPDATE item_printings SET location='transit'")
+        for sql in statements:
+            with self.subTest(sql=sql):
+                self.database.write_bytes(pristine)
+                with closing(db.connect(self.database)) as conn:
+                    conn.execute("PRAGMA foreign_keys=OFF")
+                    conn.execute(sql)
+                before = tree(self.repo)
+                for flag in ("--dry-run", "--apply"):
+                    result = self.call("schema", "migrate", flag, ok=False)["data"]
+                    self.assertTrue(result["blocking_issues"])
+                    self.assertEqual(tree(self.repo), before)
+                self.assertFalse((self.database.parent / "migrations").exists())
+
+    def test_migration_rolls_back_ddl_and_files_on_commit_error(self):
+        self.local_project()
+        path = self.repo / CONFIG_NAME
+        before = tree(self.repo)
+        connect = db.connect
+        class RejectCommit(sqlite3.Connection):
+            def commit(self):
+                raise sqlite3.OperationalError("simulated commit failure")
+        def failing(database):
+            if database != self.database:
+                return connect(database)
+            conn = sqlite3.connect(database, factory=RejectCommit, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.create_function("casefold", 1, str.casefold)
+            return conn
+        with patch.object(db, "connect", failing):
+            self.assertIn("simulated commit failure", str(self.call("schema", "migrate", "--apply", ok=False)))
+        self.assertEqual({k: v for k, v in tree(self.repo).items() if "/migrations/" not in k}, before)
+        self.assertEqual(json.loads(path.read_bytes())["engine_min_version"], "3")
+        self.assertEqual(self.call("schema", "status")["data"]["schema_version"], "3-local")
+
+    def test_v4_collision_and_cross_version_restore(self):
+        self.call("init")
+        saved = self.call("binder", "add", "Forest")["data"]["backup_id"]
+        saved_db = self.database.parent / "backups" / saved / "vault.sqlite3"
+        original = self.database.read_bytes()
+        for sql in ("CREATE TABLE extra(x)", "DROP TABLE item_printings",
+                    "ALTER TABLE cards ADD COLUMN extra", "ALTER TABLE card_printings DROP COLUMN rarity",
+                    "DELETE FROM meta WHERE key='schema_family'",
+                    "UPDATE meta SET value='fork' WHERE key='schema_family'"):
+            with self.subTest(sql=sql):
+                self.database.write_bytes(original)
+                with closing(db.connect(self.database)) as conn:
+                    conn.execute(sql)
+                before = tree(self.repo)
+                for cmd in (("status",), ("binder", "add", "Forest"), ("binder", "add", "Forest", "--dry-run"),
+                            ("rollback", saved), ("rollback", saved, "--dry-run"), ("schema", "migrate", "--apply")):
+                    self.assertEqual(self.call(*cmd, ok=False)["data"]["error_code"], "SCHEMA_COLLISION")
+                self.assertGreater(self.call("doctor", ok=False)["data"]["counts"]["FAIL"], 0)
+                self.assertEqual(tree(self.repo), before)
+        self.database.write_bytes(original)
+        seed_v3_vault(saved_db)
+        before = tree(self.repo)
+        for flags in ([], ["--dry-run"]):
+            self.assertEqual(self.call("rollback", saved, *flags, ok=False)["data"]["error_code"],
+                             "SCHEMA_VERSION_MISMATCH")
+        self.assertEqual(tree(self.repo), before)
+
+    def test_doctor_reports_without_writes(self):
+        self.local_project()
+        before = tree(self.repo)
+        report = self.call("doctor", ok=False)["data"]["report"]
+        self.assertIn("3-local", report)
+        self.assertIn("WARN read_path", report)
+        self.assertEqual(tree(self.repo), before)
+        self.call("schema", "migrate", "--apply")
+        lock = Path(str(self.database) + ".lock")
+        lock.unlink()
+        before = tree(self.repo)
+        report = self.call("doctor")["data"]["report"]
+        self.assertIn("PASS migrations  1 份", report)
+        self.assertNotIn("backup prune", report)
+        self.assertNotIn("engine_version", report)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cli.main(["doctor", "--repo-dir", str(self.repo)]), 0)
+        self.assertIn(report, output.getvalue())
+        self.assertEqual(tree(self.repo), before)
+        for suffix in (".lock", "-shm", "-wal", "-journal"):
+            link = Path(str(self.database) + suffix)
+            link.symlink_to(self.file)
+            self.assertIn("符号链接", self.call("doctor", ok=False)["data"]["report"])
+            link.unlink()
+        seed_v3_vault(self.database)
+        before = tree(self.repo)
+        self.assertIn("WARN schema_version", self.call("doctor")["data"]["report"])
+        self.assertEqual(tree(self.repo), before)
+        with closing(db.connect(self.database)) as conn:
+            conn.execute("CREATE TABLE extra(x)")
+        self.assertIn("FAIL schema_tables", self.call("doctor", ok=False)["data"]["report"])
+        self.database.write_bytes(b"not sqlite")
+        before = tree(self.repo)
+        self.assertIn("database", self.call("doctor", ok=False)["data"]["report"])
+        self.assertEqual(tree(self.repo), before)
+        config = self.repo/CONFIG_NAME
+        config.write_text("{")
+        self.assertIn("Expecting", self.call("doctor", ok=False)["data"]["report"])
 
     def test_static_contract(self):
         for path in ROOT.rglob("*"):
@@ -118,7 +464,7 @@ class ProjectTest(unittest.TestCase):
         for key in ("db", "docs_dir"):
             config.write_text(json.dumps(dict(DEFAULT_CONFIG, **{key: "escape/outside"})))
             self.assertIn("逃出", str(self.call("sync", ok=False)["errors"]))
-        config.write_text(json.dumps(dict(DEFAULT_CONFIG, engine_min_version="4")))
+        config.write_text(json.dumps(dict(DEFAULT_CONFIG, engine_min_version="5")))
         self.assertIn("升级", str(self.call("sync", ok=False)["errors"]))
         config.write_text(json.dumps(DEFAULT_CONFIG))
         for key, value in (("schema_version", "99"), ("state_key_mode", "absolute")):
@@ -129,7 +475,7 @@ class ProjectTest(unittest.TestCase):
             self.call("backup", "list", ok=False)
             self.assertEqual(self.database.read_bytes(), before)
             with closing(db.connect(self.database)) as conn:
-                db.set_meta(conn, key, "3" if key == "schema_version" else "logical")
+                db.set_meta(conn, key, "4" if key == "schema_version" else "logical")
 
     def test_init_conflicts_and_empty_vault(self):
         for name in ("deck_lists.py", "vault", "01_x.txt", "dk_abcdef12_x.txt"):
@@ -144,7 +490,7 @@ class ProjectTest(unittest.TestCase):
             path.rmdir() if path.is_dir() else path.unlink()
         ignore = self.repo/".gitignore"
         ignore.write_text("user\n")
-        self.assertEqual(len(self.call("init")["data"]["gitignore_recommended"]), 4)
+        self.assertEqual(len(self.call("init")["data"]["gitignore_recommended"]), 5)
         self.assertEqual(ignore.read_text(), "user\n")
         self.assertEqual(json.loads((self.repo/CONFIG_NAME).read_text()), DEFAULT_CONFIG)
         self.assertTrue((self.repo/"vault/套牌").is_dir())
@@ -456,10 +802,11 @@ sys.exit(cli.main(sys.argv[1:]))
         self.assertFalse(wal.exists() and wal.stat().st_size)
         self.audit()
 
-    def test_schema_v2_to_v3_migration_readonly_and_rollback(self):
+    def test_schema_v2_to_v4_migration_readonly_and_rollback(self):
         self.call("init")
         did = self.import_deck("--owner", "--title", "测试 (森)")["data"]["deck_id"]
         # Simulate a legacy schema v2 database on disk with the old column name and bootstrapped_at
+        seed_v3_vault(self.database)
         legacy_col = db.LEGACY_NOTE_COL
         with closing(db.connect(self.database)) as conn:
             conn.execute(f"ALTER TABLE decks RENAME COLUMN note_filename TO {legacy_col}")
@@ -478,12 +825,13 @@ sys.exit(cli.main(sys.argv[1:]))
         self.audit()
         self.assertEqual(self.database.read_bytes(), disk_before)
 
-        # First write command upgrades disk DB to v3 with zero phantom deck updates in audit_log
+        self.call("schema", "migrate", "--apply")
+        # Subsequent writes do not record phantom deck updates.
         write_res = self.call("binder", "add", "Forest", "--qty", "1")
         tx_id = write_res["tx_id"]
         backup_id = write_res["data"]["backup_id"]
         with closing(db.connect(self.database)) as conn:
-            self.assertEqual(db.meta(conn, "schema_version"), "3")
+            self.assertEqual(db.meta(conn, "schema_version"), "4")
             self.assertTrue(db.meta(conn, "initialized_at"))
             cols = {r["name"] for r in db.rows(conn, "PRAGMA table_info(decks)")}
             self.assertIn("note_filename", cols)
@@ -491,10 +839,10 @@ sys.exit(cli.main(sys.argv[1:]))
             deck_logs = db.rows(conn, "SELECT * FROM audit_log WHERE tx_id=? AND entity_type='decks'", (tx_id,))
             self.assertEqual(deck_logs, [])
 
-        # Rollback to the pre-upgrade v2 backup must map legacy column and re-ensure schema v3
+        # Same-version rollback retains the migrated note filename.
         self.call("rollback", backup_id, "--sync")
         with closing(db.connect(self.database)) as conn:
-            self.assertEqual(db.meta(conn, "schema_version"), "3")
+            self.assertEqual(db.meta(conn, "schema_version"), "4")
             self.assertEqual(db.rows(conn, "SELECT note_filename FROM decks")[0]["note_filename"], f"{did}_测试 (森).md")
         self.assertFalse(self.call("inventory", "search", "--scope", "binder")["data"])
         self.audit()
@@ -641,6 +989,7 @@ sys.exit(cli.main(sys.argv[1:]))
         db_path = self.database
         folder = db_path.parent/"backups"/backup_id
         saved = folder/"vault.sqlite3"
+        seed_v3_vault(saved)
         with closing(db.connect(saved)) as backup:
             backup.execute("ALTER TABLE deck_cards ADD COLUMN edition TEXT")
             count = backup.execute("UPDATE deck_cards SET edition='archived'").rowcount
@@ -670,7 +1019,8 @@ sys.exit(cli.main(sys.argv[1:]))
 
     def test_v3_missing_column_in_sync_state_is_rejected(self):
         with closing(cli.db.connect(":memory:")) as conn:
-            cli.db.initialize(conn)
+            conn.executescript(db.V3_SCHEMA)
+            db.set_meta(conn, "schema_version", "3")
             conn.execute("ALTER TABLE sync_state DROP COLUMN tx_id")
             with self.assertRaises(cli.db.VaultError) as error:
                 cli.db.assert_schema_lineage(conn)
@@ -682,6 +1032,7 @@ sys.exit(cli.main(sys.argv[1:]))
         did = self.import_deck("--owner", "--title", "测试 (森)")["data"]["deck_id"]
         valid_backup = self.call("binder", "add", "Forest")["data"]["backup_id"]
 
+        seed_v3_vault(self.database)
         # Authentic v3 with sqlite_sequence and sqlite_stat1 must remain valid.
         with closing(db.connect(self.database)) as conn:
             conn.execute("ANALYZE")
@@ -738,6 +1089,10 @@ sys.exit(cli.main(sys.argv[1:]))
             self.assertEqual(ctx.exception.code, "SCHEMA_COLLISION")
             self.assertIn(db.LEGACY_NOTE_COL, db._table_columns(mem, "decks"))
 
+        for flag in ("--dry-run", "--apply"):
+            result = self.call("schema", "migrate", flag, ok=False)
+            self.assertEqual(result["data"]["error_code"], "SCHEMA_COLLISION")
+
         # Case 2: Hybrid v3 (note_filename already renamed, extra printings tables still present)
         with closing(db.connect(self.database)) as conn:
             conn.execute(f"ALTER TABLE decks RENAME COLUMN {db.LEGACY_NOTE_COL} TO note_filename")
@@ -759,6 +1114,7 @@ sys.exit(cli.main(sys.argv[1:]))
         self.assertEqual(self.call("status")["data"]["decks"], 1)
         bad_backup = backups_dir / ("99999999T000000Z_" + valid_backup.split("_", 1)[1])
         shutil.copytree(backups_dir / valid_backup, bad_backup)
+        seed_v3_vault(bad_backup / "vault.sqlite3")
         with closing(db.connect(bad_backup / "vault.sqlite3")) as saved_conn:
             saved_conn.execute(extra_ddl[0])
         err = self.call("rollback", bad_backup.name, ok=False)

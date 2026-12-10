@@ -2,6 +2,7 @@
 import json
 from collections import Counter
 from pathlib import Path
+from . import db, printings
 from .colors import normalize_color_identity
 from .config import VaultError
 from .db import one, rows
@@ -46,6 +47,11 @@ def lookup(conn, value):
     data = {"card": one(conn, "SELECT * FROM cards WHERE en_name=?", (name,))}
     for table in ("binder_items", "idle_proxies", "precon_maybe_items", "in_transit_items", "deck_cards"):
         data[table] = rows(conn, f"SELECT * FROM {table} WHERE en_name=? ORDER BY rowid", (name,))
+    for table, ref in (("binder_items", "binder"), ("idle_proxies", "proxy")):
+        for row in data[table]:
+            row["printings"] = printings.allocations(conn, ref, name)
+    attach_slot_printings(conn, data["deck_cards"])
+    data["unbound_transit_printings"] = printings.allocations(conn, "transit", name)
     data["owned"] = bool(data["binder_items"]) or any(r["physical_status"] == "genuine" for r in data["deck_cards"])
     return data
 
@@ -89,9 +95,17 @@ def deck(conn, ref):
     return matches[0]
 
 
+def attach_slot_printings(conn, cards):
+    for row in cards:
+        row["printings"] = ([] if row["physical_status"] == "untracked" else
+                            printings.allocations(conn, (row["deck_id"], row["role"]), row["en_name"]))
+    return cards
+
+
 def slots(conn, did):
-    return rows(conn, "SELECT dc.*, c.primary_category,c.zh_name,c.mana_cost,c.color_identity,c.is_game_changer,c.is_mdfc,c.is_saga,c.is_enchantment "
+    cards = rows(conn, "SELECT dc.*, c.primary_category,c.zh_name,c.mana_cost,c.color_identity,c.is_game_changer,c.is_mdfc,c.is_saga,c.is_enchantment "
                 "FROM deck_cards dc JOIN cards c USING(en_name) WHERE deck_id=? ORDER BY dc.rowid", (did,))
+    return attach_slot_printings(conn, cards)
 
 
 def deck_diff(conn, did, file, other, paths):
@@ -133,9 +147,12 @@ def availability(conn, name, did):
                 status=next((state for present, state in states if present), "need_to_buy"))
 
 
-def status(conn):
-    return {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in
+def status(conn, disk_info=None):
+    info = disk_info or db.raw_schema_info(conn)
+    counts = {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in
             ("cards", "decks", "deck_cards", "binder_items", "precon_maybe_items", "idle_proxies", "in_transit_items")}
+    return dict(counts, schema_version=info["schema_version"], schema_family=info["schema_family"],
+                migration_required=info["schema_version"] != db.SCHEMA_VERSION)
 
 
 INVENTORY_TABLES = {"binder": "binder_items", "precon": "precon_maybe_items", "proxy": "idle_proxies",

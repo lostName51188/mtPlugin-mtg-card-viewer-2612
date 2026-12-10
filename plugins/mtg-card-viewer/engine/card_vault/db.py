@@ -1,4 +1,4 @@
-"""SQLite schema, safe v3 migrations, and transaction support."""
+"""SQLite schema, schema lineage, and transaction support."""
 import json
 import os
 import shutil
@@ -11,9 +11,10 @@ from pathlib import Path, PureWindowsPath
 
 from .config import VaultError, guard_location
 
+STATE_TABLE = "sync_state"
 LEGACY_NOTE_COL = "obsi" + "dian_note_name"
 
-SCHEMA = """
+V3_SCHEMA = """
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -137,16 +138,84 @@ CREATE TABLE sync_state (
 );
 """
 
+V4_ADDITIONS_DDL = """
+CREATE TABLE IF NOT EXISTS card_printings (
+    en_name          TEXT NOT NULL,
+    set_code         TEXT NOT NULL,
+    collector_number TEXT NOT NULL,
+    set_name         TEXT NOT NULL DEFAULT '',
+    rarity           TEXT NOT NULL DEFAULT '',
+    released_at      TEXT NOT NULL DEFAULT '',
+    scryfall_id      TEXT NOT NULL DEFAULT '', -- 可选：英文或默认基准印刷 UUID（不代表特定语言）
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (en_name, set_code, collector_number),
+    CHECK (set_code != '' AND set_code = lower(trim(set_code))),
+    CHECK (collector_number != '' AND collector_number = trim(collector_number)),
+    FOREIGN KEY (en_name) REFERENCES cards(en_name)
+);
+
+CREATE TABLE IF NOT EXISTS deck_card_printings (
+    deck_id          TEXT NOT NULL,
+    en_name          TEXT NOT NULL,
+    role             TEXT NOT NULL CHECK (role IN ('commander', 'main')),
+    set_code         TEXT NOT NULL,
+    collector_number TEXT NOT NULL,
+    lang             TEXT NOT NULL DEFAULT '',
+    finish           TEXT NOT NULL DEFAULT '',
+    qty              INTEGER NOT NULL CHECK (qty >= 1),
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (deck_id, en_name, role, set_code, collector_number, lang, finish),
+    CHECK (lang = lower(trim(lang))),
+    CHECK (finish = lower(trim(finish))),
+    FOREIGN KEY (deck_id, en_name, role)
+        REFERENCES deck_cards(deck_id, en_name, role) ON DELETE CASCADE,
+    FOREIGN KEY (en_name, set_code, collector_number)
+        REFERENCES card_printings(en_name, set_code, collector_number)
+);
+
+CREATE TABLE IF NOT EXISTS item_printings (
+    location         TEXT NOT NULL CHECK (location IN ('binder', 'proxy', 'transit')),
+    en_name          TEXT NOT NULL,
+    set_code         TEXT NOT NULL,
+    collector_number TEXT NOT NULL,
+    lang             TEXT NOT NULL DEFAULT '',
+    finish           TEXT NOT NULL DEFAULT '',
+    qty              INTEGER NOT NULL CHECK (qty >= 1),
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (location, en_name, set_code, collector_number, lang, finish),
+    CHECK (lang = lower(trim(lang))),
+    CHECK (finish = lower(trim(finish))),
+    FOREIGN KEY (en_name) REFERENCES cards(en_name),
+    FOREIGN KEY (en_name, set_code, collector_number)
+        REFERENCES card_printings(en_name, set_code, collector_number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_deck_card_printings_printing
+    ON deck_card_printings(en_name, set_code, collector_number);
+CREATE INDEX IF NOT EXISTS idx_item_printings_printing
+    ON item_printings(en_name, set_code, collector_number);
+"""
+SCHEMA = V3_SCHEMA + V4_ADDITIONS_DDL
+
 TABLE_KEYS = {
     "cards": ("en_name",), "decks": ("deck_id",), "deck_cards": ("deck_id", "en_name", "role"),
     "binder_items": ("en_name",), "in_transit_items": ("id",), "precon_maybe_items": ("en_name",),
-    "idle_proxies": ("en_name",), "meta": ("key",),
+    "idle_proxies": ("en_name",),
+    "card_printings": ("en_name", "set_code", "collector_number"),
+    "deck_card_printings": ("deck_id", "en_name", "role", "set_code", "collector_number", "lang", "finish"),
+    "item_printings": ("location", "en_name", "set_code", "collector_number", "lang", "finish"),
+    "meta": ("key",),
 }
 
-SCHEMA_VERSION = "3"
-SUPPORTED_SCHEMA_VERSIONS = ("1", "2", SCHEMA_VERSION)
+SCHEMA_FAMILY = "upstream"
+SCHEMA_VERSION = "4"
+SUPPORTED_SCHEMA_VERSIONS = ("1", "2", "3", SCHEMA_VERSION)
 LEGACY_COLUMN_ALIASES = {"decks": {LEGACY_NOTE_COL: "note_filename"}}
-V3_TABLES = frozenset(TABLE_KEYS) | {"audit_log", "sync_state"}
+V3_TABLES = frozenset(("meta", "cards", "decks", "deck_cards", "binder_items", "in_transit_items",
+                       "precon_maybe_items", "idle_proxies", "audit_log", "sync_state"))
+V4_TABLES = frozenset(TABLE_KEYS) | {"audit_log", "sync_state"}
 
 
 def now():
@@ -216,7 +285,7 @@ def connect(database):
 def initialize(conn):
     conn.executescript(SCHEMA)
     for key, value in (("vault_id", str(uuid.uuid4())), ("state_key_mode", "logical"),
-                       ("schema_version", SCHEMA_VERSION), ("gc_list_date", "2026-02-09"),
+                       ("schema_version", SCHEMA_VERSION), ("schema_family", SCHEMA_FAMILY), ("gc_list_date", "2026-02-09"),
                        ("gc_list_count", "53")):
         set_meta(conn, key, value)
 
@@ -225,16 +294,17 @@ def _table_columns(conn, table, schema="main"):
     return {r[1] for r in conn.execute(f"PRAGMA {schema}.table_xinfo({table})")}
 
 
-def _v3_table_columns():
+def _reference_columns(ddl, tables):
     with closing(sqlite3.connect(":memory:")) as reference:
-        reference.executescript(SCHEMA)
-        return {table: frozenset(_table_columns(reference, table)) for table in V3_TABLES}
+        reference.executescript(ddl)
+        return {table: frozenset(_table_columns(reference, table)) for table in tables}
 
 
-V3_TABLE_COLUMNS: dict[str, frozenset[str]] = _v3_table_columns()
+V3_TABLE_COLUMNS = _reference_columns(V3_SCHEMA, V3_TABLES)
+V4_TABLE_COLUMNS = _reference_columns(SCHEMA, V4_TABLES)
 
 
-def assert_schema_lineage(conn, *, schema="main"):
+def raw_schema_info(conn, *, schema="main"):
     """Check table and column names before reading, migrating or restoring a vault."""
     if schema not in ("main", "saved"):
         raise ValueError(f"非法数据库 schema {schema!r}")
@@ -246,22 +316,38 @@ def assert_schema_lineage(conn, *, schema="main"):
             "WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
         )
     }
-    if "meta" not in tables:
-        return None
-    if not {"key", "value"} <= _table_columns(conn, "meta", schema):
-        raise VaultError("SCHEMA_COLLISION", "数据库版本表缺少必要列", table="meta")
-    version = one(conn, f"SELECT value FROM {schema}.meta WHERE key='schema_version'").get("value") or "1"
+    fields = {}
+    if "meta" in tables:
+        if not {"key", "value"} <= _table_columns(conn, "meta", schema):
+            raise VaultError("SCHEMA_COLLISION", "数据库版本表缺少必要列", table="meta")
+        fields = dict(conn.execute(f"SELECT key,value FROM {schema}.meta "
+                                   "WHERE key IN ('schema_version','schema_family')"))
+    objects = rows(conn, f"SELECT type,name FROM {schema}.sqlite_master WHERE type IN ('view','trigger') ORDER BY name")
+    version = (fields.get("schema_version") or "1") if "meta" in tables else None
+    return dict(schema_version=version,
+                schema_family=fields.get("schema_family"), tables=sorted(tables), objects=objects)
+
+
+def assert_schema_lineage(conn, *, schema="main"):
+    info = raw_schema_info(conn, schema=schema)
+    version = info["schema_version"]
+    tables = set(info["tables"])
+    if version is None:
+        raise VaultError("SCHEMA_COLLISION", "数据库缺少版本表")
     if version not in SUPPORTED_SCHEMA_VERSIONS:
         raise VaultError("UNSUPPORTED_SCHEMA", f"不支持的 schema_version {version!r}")
     legacy = version in ("1", "2")
-    extra = tables - V3_TABLES
-    missing = set() if legacy else V3_TABLES - tables
+    if version == "4" and info["schema_family"] != SCHEMA_FAMILY:
+        raise VaultError("SCHEMA_COLLISION", "schema_family 与官方版本不符")
+    columns = V4_TABLE_COLUMNS if version == "4" else V3_TABLE_COLUMNS
+    extra = tables - columns.keys()
+    missing = set() if legacy else columns.keys() - tables
     if extra or missing:
         raise VaultError("SCHEMA_COLLISION", "数据库表与声明的版本不符",
                          extra_tables=sorted(extra), missing_tables=sorted(missing))
     for table in sorted(tables):
         actual = _table_columns(conn, table, schema)
-        expected = V3_TABLE_COLUMNS[table]
+        expected = columns[table]
         allowed = expected | LEGACY_COLUMN_ALIASES.get(table, {}).keys() if legacy else expected
         extra = actual - allowed
         missing = set() if legacy else expected - actual
@@ -272,42 +358,45 @@ def assert_schema_lineage(conn, *, schema="main"):
 
 
 def ensure_schema(conn):
-    """Idempotently migrate schema v1/v2 databases to v3; reject newer or colliding schemas."""
-    raw_version = meta(conn, "schema_version") or "1"
-    try:
-        numeric = int(raw_version)
-    except ValueError as err:
-        raise VaultError("UNSUPPORTED_SCHEMA", f"不支持的 schema_version {raw_version!r}") from err
-    if numeric > int(SCHEMA_VERSION):
-        raise VaultError("UNSUPPORTED_SCHEMA", "数据库版本高于当前插件，请升级插件")
-    if raw_version not in SUPPORTED_SCHEMA_VERSIONS:
-        raise VaultError("UNSUPPORTED_SCHEMA", f"不支持的 schema_version {raw_version!r}")
-    assert_schema_lineage(conn)
+    if assert_schema_lineage(conn) != SCHEMA_VERSION:
+        raise VaultError("SCHEMA_MIGRATION_REQUIRED", "请先执行 schema migrate")
 
-    migrated = {"v2": False, "v3": False, "meta_updated": False}
-    for table in ("binder_items", "deck_cards"):
-        cols = _table_columns(conn, table)
-        if "collector_number" not in cols:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN collector_number TEXT NOT NULL DEFAULT ''")
-            migrated["v2"] = True
 
-    deck_cols = _table_columns(conn, "decks")
-    if LEGACY_NOTE_COL in deck_cols and "note_filename" not in deck_cols:
-        if sqlite3.sqlite_version_info < (3, 25, 0):
-            raise VaultError("SQLITE_TOO_OLD", "当前 Python 链接的 SQLite 低于 3.25，请升级 Python 后重试迁移")
+def ddl_statements(script):
+    for statement in script.split(";"):
+        if statement.strip():
+            yield statement.strip()
+
+
+def upgrade_in_memory(conn, *, defer_indexes=False):
+    """Build the current schema on a private copy or in a validated migration transaction."""
+    for ddl in ddl_statements(V3_SCHEMA):
+        table = ddl.split()[2]
+        if not _table_columns(conn, table):
+            conn.execute(ddl)
+    if LEGACY_NOTE_COL in _table_columns(conn, "decks"):
         conn.execute(f"ALTER TABLE decks RENAME COLUMN {LEGACY_NOTE_COL} TO note_filename")
-        migrated["v3"] = True
-
+    with closing(sqlite3.connect(":memory:")) as reference:
+        for ddl in ddl_statements(V3_SCHEMA):
+            reference.execute(ddl)
+        for table in V3_TABLES:
+            existing = _table_columns(conn, table)
+            for _, name, dtype, required, default, pk in reference.execute(f"PRAGMA table_info({table})"):
+                if name in existing:
+                    continue
+                if pk:
+                    raise VaultError("SCHEMA_COLLISION", "旧表缺少主键列", table=table, column=name)
+                definition = dtype + (" NOT NULL" if required else "")
+                if default is not None:
+                    definition += " DEFAULT " + default
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
     if not meta(conn, "initialized_at") and meta(conn, "bootstrapped_at"):
         set_meta(conn, "initialized_at", meta(conn, "bootstrapped_at"))
-        migrated["meta_updated"] = True
-
-    if raw_version != SCHEMA_VERSION:
-        set_meta(conn, "schema_version", SCHEMA_VERSION)
-        migrated["meta_updated"] = True
-
-    assert_schema_lineage(conn)
-    return migrated
+    for ddl in ddl_statements(V4_ADDITIONS_DDL):
+        if not (defer_indexes and ddl.startswith("CREATE INDEX")):
+            conn.execute(ddl)
+    set_meta(conn, "schema_version", SCHEMA_VERSION)
+    set_meta(conn, "schema_family", SCHEMA_FAMILY)
 
 
 def snapshot(conn):
@@ -434,14 +523,10 @@ def validate_database(conn, paths):
 
 
 def _needs_memory_migration(conn):
-    tables = {r["name"] for r in rows(conn, "SELECT name FROM sqlite_master WHERE type='table'")}
-    if "meta" not in tables or "decks" not in tables:
-        return False
-    version = meta(conn, "schema_version")
-    return version in ("1", "2")
+    return (meta(conn, "schema_version") or "1") in ("1", "2", "3")
 
 
-def read_connection(p, tmp, *, writable_copy=False):
+def raw_read_connection(p, tmp):
     # SQLite can create a shared-memory sidecar even in ro mode. Snapshot both
     # files under the vault lock, then open the private bytes with the WAL visible.
     path = Path(tmp) / "read.sqlite3"
@@ -458,10 +543,16 @@ def read_connection(p, tmp, *, writable_copy=False):
                 if attempt == 0:
                     continue
         break
-    source = connect(path.as_uri() + "?mode=ro")
+    return connect(path.as_uri() + "?mode=ro")
+
+
+def read_connection(p, tmp, *, writable_copy=False, allow_memory_upgrade=True, disk_info=None):
+    source = raw_read_connection(p, tmp)
     try:
         assert_schema_lineage(source)
-        migrate_in_mem = _needs_memory_migration(source)
+        if disk_info is not None:
+            disk_info.update(raw_schema_info(source))
+        migrate_in_mem = allow_memory_upgrade and _needs_memory_migration(source)
     except BaseException:
         source.close()
         raise
@@ -471,5 +562,11 @@ def read_connection(p, tmp, *, writable_copy=False):
         conn = connect(":memory:")
         source.backup(conn)
     if migrate_in_mem:
-        ensure_schema(conn)
+        try:
+            conn.execute("BEGIN")
+            upgrade_in_memory(conn)
+            conn.commit()
+        except BaseException:
+            conn.close()
+            raise
     return conn

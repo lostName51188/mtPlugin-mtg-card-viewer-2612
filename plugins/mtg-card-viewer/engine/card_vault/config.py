@@ -55,9 +55,9 @@ def safe_stem(text, fallback="deck", max_len=60):
 
 
 CONFIG_NAME = ".mtg-vault.json"
-ENGINE_VERSION = 3
+ENGINE_VERSION = 4
 DEFAULT_CONFIG = {"schema": "mtg-vault.config.v1", "mode": "project",
-                  "engine_min_version": "3", "db": ".mtg-vault/vault.sqlite3",
+                  "engine_min_version": "4", "db": ".mtg-vault/vault.sqlite3",
                   "docs_dir": "vault", "markdown_style": "standard"}
 
 
@@ -129,12 +129,14 @@ class Paths:
         elif not init and not all(values):
             raise VaultError("PROJECT_VAULT_NOT_INITIALIZED", "未找到项目配置")
         if all(values):
-            db, docs = (Path(v).expanduser().resolve() for v in values[1:])
+            db, docs = (Path(v).expanduser() for v in values[1:])
         else:
-            db, docs = ((repo / config[k]).resolve() for k in ("db", "docs_dir"))
-            if not all(p.is_relative_to(repo) for p in (db, docs)):
+            db, docs = ((repo / config[k]) for k in ("db", "docs_dir"))
+            if not all(p.resolve().is_relative_to(repo) for p in (db, docs)):
                 raise ValueError("配置路径逃出项目根目录")
-        return cls(guard_location(db), guard_location(docs), repo)
+        if db.is_symlink() and getattr(args, "command", "") == "doctor":
+            raise ValueError("数据库文件不能重定向")
+        return cls(guard_location(db.resolve()), guard_location(docs.resolve()), repo)
 
     @property
     def backups(self):
