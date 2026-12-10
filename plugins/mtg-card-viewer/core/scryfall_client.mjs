@@ -109,6 +109,12 @@ function chineseRetryDue(record) {
   return Number.isFinite(record?.zhRetryAt) && Date.now() >= record.zhRetryAt;
 }
 
+function isPoisonedShellCard(card) {
+  return Boolean(card?.has_zh_print) && (card.zh_source === 'scryfall' || !card.zh_source)
+    && !nonEmptyString(card.zh_name)
+    && !(Array.isArray(card.faces) && card.faces.some(face => nonEmptyString(face?.printed_name)));
+}
+
 function retryAfterMs(value) {
   let seconds = 15;
   if (/^\d+$/.test(value)) seconds = Number(value);
@@ -345,7 +351,8 @@ export class ScryfallClient {
     const canonical = name.toLowerCase();
     const current = this.store.readCard(name);
     if (opSeq < (this.cardCommittedSeq.get(canonical) || 0)) return current?.card || entry.card;
-    if (degraded && current?.zhChecked && !current.zhRetryAt && (current.zhCheckedVersion || 1) >= 2 && this.fresh(current))
+    if (degraded && current?.zhChecked && !current.zhRetryAt && (current.zhCheckedVersion || 1) >= 2
+        && this.fresh(current) && !isPoisonedShellCard(current.card))
       return current.card;
     if (aliases) this.store.addAliases(aliases);
     this.store.writeCard(entry);
@@ -372,7 +379,8 @@ export class ScryfallClient {
       }
       const upgrade = record.zhRetryAt == null && (record.zhCheckedVersion || 1) < 2
         && !this.mtgchDisabled && !record.card.has_zh_print;
-      if (record.zhChecked && !chineseRetryDue(record) && !upgrade) return record.card;
+      const poisonedShell = record.zhRetryAt == null && isPoisonedShellCard(record.card);
+      if (record.zhChecked && !chineseRetryDue(record) && !upgrade && !poisonedShell) return record.card;
       let lookup;
       try { lookup = await this.lookupChinese(record.card); }
       catch {

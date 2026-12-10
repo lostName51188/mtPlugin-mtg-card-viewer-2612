@@ -1161,6 +1161,38 @@ sys.exit(cli.main(sys.argv[1:]))
         ring = self.call("card", "lookup", "Sol Ring")["data"]["card"]
         self.assertEqual((ring["color_identity"], ring["zh_name"]), ("G", "已有译名"))
 
+    def test_fetch_metadata_skips_empty_shell_printings(self):
+        prints_by_name = {
+            "Dragon Tempest": [
+                {"lang": "zhs", "name": "Dragon Tempest", "printed_name": None},
+                {"lang": "zhs", "name": "Dragon Tempest", "printed_name": "   "},
+                {"lang": "zhs", "name": "Dragon Tempest", "printed_name": "龙袭风暴"},
+            ],
+            "Front // Back": [
+                {"lang": "zhs", "name": "Front // Back", "printed_name": None,
+                 "card_faces": [{"printed_name": None}, {"printed_name": ""}]},
+                {"lang": "zhs", "name": "Front // Back", "printed_name": None,
+                 "card_faces": [{"printed_name": "正面"}, {"printed_name": "背面"}]},
+            ],
+            "Talisman of Impulse": [
+                {"lang": "zhs", "name": "Talisman of Impulse", "printed_name": None},
+            ],
+        }
+        def reply(req, timeout):
+            if req.data:
+                names = [e["name"] for e in json.loads(req.data)["identifiers"]]
+                cards = [dict(name="Front // Back" if n == "Front" else n, type_line="Artifact", color_identity=[])
+                         for n in names if n != "Front // Back"]
+                return io.BytesIO(json.dumps({"data": cards}).encode())
+            matched = next((v for k, v in prints_by_name.items() if deck_input.urlencode({"q": 'lang:zhs !"' + k + '"'}) in req.full_url), [])
+            return io.BytesIO(json.dumps({"data": matched}).encode())
+        with patch.object(deck_input.urllib.request, "urlopen", reply), patch.object(deck_input.time, "sleep"):
+            result = deck_input.fetch_metadata(["Dragon Tempest", "Front // Back", "Talisman of Impulse"])
+        self.assertEqual(
+            {r["name"]: r["zh_name"] for r in result["data"]},
+            {"Dragon Tempest": "龙袭风暴", "Front // Back": "正面 // 背面", "Talisman of Impulse": ""},
+        )
+
     def test_first_publication_failure_can_retry(self):
         real_replace = os.replace
         def fail(src, dest):
