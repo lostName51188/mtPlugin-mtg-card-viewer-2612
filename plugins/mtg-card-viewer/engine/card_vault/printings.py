@@ -111,12 +111,18 @@ def trim_to_cap(conn, ref, name, cap, warnings):
         excess -= take
 
 
-def take_allocation(conn, ref, name, qty, before, warnings, explicit=None):
+def take_allocation(conn, ref, name, qty, before, warnings, explicit=None, *, preserve_allocations=False):
     """Debit the source now. Return the allocation to credit after the target exists."""
     existing = allocations(conn, ref, name)
     selected = explicit
     if selected is None and len(existing) == 1 and existing[0]["qty"] == before:
         selected = existing[0]
+    if preserve_allocations:
+        if selected is not None:
+            deduct(conn, ref, name, selected, qty)
+        elif sum(r["qty"] for r in existing) > before - qty:
+            raise VaultError("AMBIGUOUS_PRINTING", f"{name} 需要用 --set 和 --collector-number 指定转出版本")
+        return selected
     if selected is not None:
         attrs = attributes(selected)
         match = next((r for r in existing if all(r[k] == v for k, v in attrs.items())), None)

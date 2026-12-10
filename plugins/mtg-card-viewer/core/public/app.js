@@ -175,7 +175,8 @@ function assets() {
   const join = values => values.filter(Boolean).join(' · ');
   const deck = r => {
     const node = el('p', join([r.deck_id, r.deck_title || r.deck_short_name, r.deck_author,
-      r.role === 'commander' ? '指挥官' : '主牌', r.qty + ' 张', r.collector_number, r.note]), 'asset');
+      r.role === 'commander' ? '指挥官' : '主牌', r.qty + ' 张',
+      r.physical_status === 'unowned' ? '' : r.collector_number, r.note]), 'asset');
     node.append(badge(states[r.physical_status] || r.physical_status, r.physical_status));
     return node;
   };

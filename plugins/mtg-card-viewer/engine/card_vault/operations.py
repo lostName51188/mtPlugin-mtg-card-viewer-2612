@@ -222,7 +222,8 @@ def release(conn, d, s, q, dest, reason, warnings, explicit=None):
             printings.assign(conn, target, name, allocation, allocation["qty"])
         printings.clear(conn, ref, name)
     else:
-        moved = printings.take_allocation(conn, ref, name, q, s["qty"], warnings, explicit)
+        moved = printings.take_allocation(conn, ref, name, q, s["qty"], warnings, explicit,
+                                         preserve_allocations=q < s["qty"])
         if moved:
             printings.assign(conn, target, name, moved, q)
     if status == "in_transit":
@@ -402,6 +403,8 @@ def set_slot(conn, did, name, status, source, warnings, reason="", *, transit_no
                       "in_transit": ("in_transit",), "unowned": ("unowned",)}[status]:
         raise ValueError("来源与槽位状态不符")
     if s["physical_status"] == status:
+        if slot_note is not None and explicit:
+            raise ValueError("同状态修改备注时不能指定 --set，请单独登记印刷版本")
         if consume_binder or return_proxy:
             raise ValueError("同状态槽位不能使用 --consume-binder 或 --return-proxy")
         if collector_number is None and slot_note is None and not explicit:

@@ -210,6 +210,48 @@ class ProjectTest(unittest.TestCase):
                          (7, {"410": 4, "411": 1, "412": 2}))
         self.audit()
 
+    def test_same_status_note_with_printing_keeps_original_slot(self):
+        self.call("init")
+        did = self.import_deck("--owner", "--default-source", "new")["data"]["deck_id"]
+        change = ("deck", "set-slot", did, "Forest", "--status", "genuine", "--source", "new")
+        self.call(*change, "--note", "原备注")
+        self.call("printing", "set", "Forest", "--location", f"deck:{did}", "--set", "m21", "--collector-number", "12")
+        error = self.call(*change, "--note", "只改备注", "--set", "cmm", "--collector-number", "7", ok=False)
+        self.assertIn("--set", str(error["errors"]))
+        slot = self.call("card", "lookup", "Forest")["data"]["deck_cards"][0]
+        self.assertEqual((slot["qty"], slot["note"]), (97, "原备注"))
+        self.assertEqual([(r["set_code"], r["collector_number"], r["qty"]) for r in slot["printings"]],
+                         [("m21", "12", 1)])
+
+    def test_partial_swap_preserves_mixed_printings(self):
+        self.call("init")
+        did = self.import_deck("--owner", "--default-source", "new")["data"]["deck_id"]
+        assign = ("printing", "set", "Forest", "--location", f"deck:{did}")
+        cmm = ("--set", "cmm", "--collector-number", "7")
+        self.call(*assign, "--set", "m21", "--collector-number", "12", "--qty", "96")
+        self.call(*assign, *cmm)
+        def swap(qty, *flags, ok=True):
+            incoming = [dict(name="Island", qty=qty, source="unowned", category="地牌")]
+            return self.call("deck", "swap", did, "--out", f"{qty} Forest", "--out-dest", "binder",
+                             "--in-spec", json.dumps(incoming), *flags, ok=ok)
+
+        before = tree(self.repo)
+        error = swap(1, ok=False)
+        self.assertEqual(error["data"]["error_code"], "AMBIGUOUS_PRINTING")
+        self.assertIn("--collector-number", str(error["errors"]))
+        self.assertEqual(tree(self.repo), before)
+        self.assertIn("该版本可用张数不足", str(swap(2, *cmm, ok=False)["errors"]))
+        self.assertEqual(tree(self.repo), before)
+
+        swap(1, *cmm)
+        forest = self.call("card", "lookup", "Forest")["data"]
+        for location, qty, code, number in (("deck_cards", 96, "m21", "12"), ("binder_items", 1, "cmm", "7")):
+            [row] = forest[location]
+            self.assertEqual(row["qty"], qty)
+            self.assertEqual([(r["set_code"], r["collector_number"], r["qty"]) for r in row["printings"]],
+                             [(code, number, qty)])
+        self.audit()
+
     def test_owner_import_copy_and_transfer_printings(self):
         self.call("init")
         version = ["--set", "lea", "--collector-number", "42", "--lang", "en"]

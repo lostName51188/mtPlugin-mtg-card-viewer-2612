@@ -593,11 +593,12 @@ test('粘贴提牌静默更新计数且全部请求带项目与令牌', async ()
   assert.ok(ui.requests.every(r=>r.query.project === 'project-a' && r.init.headers['X-Viewer-Token'] === 'test-token'));
 });
 test('侧边栏显示未持有徽章与槽位备注', async () => {
-  const vault = {found:true,owned:false,own_deck_cards:[{deck_id:'01',physical_status:'unowned',note:'等待划拨'}],
+  const vault = {found:true,owned:false,own_deck_cards:[{deck_id:'01',qty:1,physical_status:'unowned',collector_number:'CMM 123',note:'待购'}],
     friend_deck_cards:[],binder_items:[],idle_proxies:[],in_transit_items:[],precon_maybe_items:[]};
   const ui = await viewer(balaGed,vault);
   const row = ui.byId('assets').children[0].children[1];
-  assert.match(row.textContent,/等待划拨/);
+  assert.match(row.textContent,/待购/);
+  assert.doesNotMatch(row.textContent,/CMM 123/);
   assert.equal(row.children[0].textContent,'未持有');
   assert.equal(row.children[0].className,'badge unowned');
   assert.equal(ui.byId('ownership').children.length,0);

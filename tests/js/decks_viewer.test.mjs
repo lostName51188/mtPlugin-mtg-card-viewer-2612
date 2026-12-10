@@ -164,7 +164,7 @@ async function startPanel(detail, { imageResponse, urlClass = URL, host, search 
 }
 
 test('未持有按张数统计、筛选和分组，两种卡表视图均显示槽位备注', async () => {
-  const cards = [slot('Planned','地牌',0,{qty:3,physical_status:'unowned',note:'待划拨'}),slot('Owned','神器',1)];
+  const cards = [slot('Planned','地牌',0,{qty:3,physical_status:'unowned',collector_number:'CMM 123',note:'待购'}),slot('Owned','神器',1)];
   const stats = deckStats(cards);
   assert.equal(stats.unowned_count,3);
   assert.equal(stats.proxy_count,0);
@@ -182,7 +182,9 @@ test('未持有按张数统计、筛选和分组，两种卡表视图均显示�
     const [group] = get('groups').children;
     assert.equal(group.children[0].textContent,'未持有');
     assert.equal(group.querySelector('.unowned').textContent,'未持有');
-    assert.match(group.querySelector('.meta').textContent,/待划拨/);
+    const meta = group.querySelector('.meta').textContent;
+    assert.match(meta,/待购/);
+    assert.doesNotMatch(meta,/CMM 123/);
     assert.ok(!group.querySelector('.printing-badge'));
   }
   assert.match(asset('decks.css'),/\.badge\.unowned\s*\{[^}]*var\(--dv-muted\)[^}]*dashed/);
@@ -213,13 +215,14 @@ test('实际面板脚本：文本/卡图切换、曲线筛选、增量补图、�
   const details = (name, uri) => reply({card:{id,en_name:name,scryfall_uri:uri,layout:'modal_dfc',separate_images:true,has_zh_print:true,
     faces:[{name,oracle_text:'Test rule.',printed_text:'测试规则。\n地\n{T}：加{G}。',printed_type_line:'法术'},
       {name:'Back',printed_type_line:'地',oracle_text:'Back.'}]},
-    vault:{found:true,own_deck_cards:[{physical_status:'unowned',note:'待购',qty:1}],friend_deck_cards:[],binder_items:[],idle_proxies:[],in_transit_items:[],precon_maybe_items:[]}});
+    vault:{found:true,own_deck_cards:[{physical_status:'unowned',collector_number:'CMM 123',note:'待购',qty:1}],friend_deck_cards:[],binder_items:[],idle_proxies:[],in_transit_items:[],precon_maybe_items:[]}});
   pending[1](details('A','https://SCRYFALL.com/card/a')); await newer; pending[0](details('Front')); await opening;
   assert.equal(get('external').hidden,false);
   assert.equal(get('external').href,'https://scryfall.com/card/a');
   assert.equal(get('title').textContent,'A'); assert.equal(get('assets').children.length,6);
   const planned = get('assets').children[0].children[1];
   assert.match(planned.textContent,/待购/);
+  assert.doesNotMatch(planned.textContent,/CMM 123/);
   assert.equal(planned.children[0].textContent,'未持有');
   assert.equal(get('rule-text').children.at(-1).textContent,'测试规则。');
   modes[0].onclick(); assert.equal(get('rule-text').children.at(-1).textContent,'Test rule.');
