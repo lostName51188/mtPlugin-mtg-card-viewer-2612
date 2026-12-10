@@ -11,18 +11,28 @@ const image = uris => uris?.normal || uris?.border_crop || null;
 const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 // 中文来源规则的版本号。写进缓存记录，来源判定或优先级一变就加一，
 // 旧缓存按新规则重查一次；否则「官方优先」的修正对老缓存永远不生效。
-const ZH_SCHEMA = 2;
+// v2：官方优先、mtgch 只补缺失；v3：官方命中必须真的带中文文本（空壳印次不算）。
+const ZH_SCHEMA = 3;
 // 上一次没拿到中文资料的牌，这个间隔内不再向 mtgch 重试。
 const MTGCH_RETRY = 10 * 60 * 1000;
 // /cards/search 的查询串长度有限：实测 20 个 oracleid 可用、30 个返回 400
 // "unclosed parentheses"。取 20 留出余量，超限时再对半拆。
 const CHINESE_BATCH = 20;
-// 同一 oracle 可能落在多个印次上，取最新发行的那个（与 chinese() 的 order=released desc 一致）。
+// 印次是否真的带中文文本。有简中印次但没有中文牌名/文本的情况真实存在
+// （实测 pl24 的 Dragon Tempest、mrd 的 Talisman of Impulse：lang=zhs 而 printed_name 为空），
+// 拿它当「官方中文命中」会得到一条空壳记录，还会挡住 mtgch 的规范中文。
+const zhText = print => {
+  if (!print) return false;
+  if (print.printed_name || print.printed_type_line || print.printed_text) return true;
+  return (print.card_faces || []).some(face => face?.printed_name || face?.printed_text || face?.printed_type_line);
+};
+// 同一 oracle 可能落在多个印次上，取最新发行、且真的带中文文本的那个
+// （与 chinese() 的 order=released desc 一致）。
 const latestByOracle = prints => {
   const out = new Map();
   for (const print of prints) {
     const id = print?.oracle_id;
-    if (!id) continue;
+    if (!id || !zhText(print)) continue;
     const old = out.get(id);
     if (!old || String(print.released_at || '') > String(old.released_at || '')) out.set(id, print);
   }
@@ -216,12 +226,13 @@ export class ScryfallClient {
   /**
    * 官方简体中文印次（ACR 及以前）。只查 zhs：繁中印次不是我们展示的中文，
    * 查它只会多一次请求；没有 zhs 的牌交给 mtgch 的规范中文。
+   * 返回的是「真的带中文文本」的最新印次，空壳印次（有 lang:zhs 但没有中文牌名）不算命中。
    */
   async chinese(oracle) {
     if (!UUID.test(String(oracle || ''))) return null;
     const params = new URLSearchParams({ q: 'oracleid:' + oracle + ' lang:zhs', unique: 'prints', order: 'released', dir: 'desc' });
     const data = await this.json('/cards/search?' + params);
-    return data?.data?.[0] || null;
+    return (data?.data || []).find(zhText) || null;
   }
 
   /**

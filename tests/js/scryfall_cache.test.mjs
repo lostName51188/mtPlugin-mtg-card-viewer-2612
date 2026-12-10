@@ -123,7 +123,7 @@ test('批量预热：官方中文齐全时完全不请求 mtgch', async t => {
   assert.deepEqual(mtgchCalls,[]);
   const saved = store.readCard(names[0]);
   assert.equal(saved.card.zh_text_kind,'official');
-  assert.equal(saved.zhSchema,2);
+  assert.equal(saved.zhSchema,3);
 });
 test('旧来源规则的缓存按新规则重查一次，之后不再联网', async t => {
   const calls = [];
@@ -143,9 +143,49 @@ test('旧来源规则的缓存按新规则重查一次，之后不再联网', as
   const card = await client.getCardDetails('Sol Ring');
   assert.equal(card.zh_text_kind,'official');
   assert.equal(card.faces[0].printed_name,'阳光戒');
-  assert.equal(store.readCard('Sol Ring').zhSchema,2);
+  assert.equal(store.readCard('Sol Ring').zhSchema,3);
   const cold = new ScryfallClient(new CacheStore(dir),{fetchImpl:async() => { throw Error('offline'); }});
   assert.equal((await cold.getCardDetails('Sol Ring')).zh_text_kind,'official');
+});
+test('带 lang:zhs 却没有中文牌名的空壳印次不算官方命中，继续取后面的真中文印次', async t => {
+  // 实测：pl24 的 Dragon Tempest、mrd 的 Talisman of Impulse 都是 lang=zhs 而 printed_name 为空。
+  const shell = {set:'pl24',released_at:'2024-01-01',image_uris:uris('shell')};
+  const real = {...translated,printed_name:'龙袭风暴',set:'dtk',set_name:'Dragons of Tarkir',released_at:'2015-03-27'};
+  const mtgchCalls = [];
+  const mtgch = new MtgchClient({minInterval:0,fetchImpl:async input => {
+    mtgchCalls.push(new URL(input)); return Response.json({items:[]});
+  }});
+  const {client} = setup(t,url => {
+    if (url.searchParams.has('exact')) return {...base,name:'Dragon Tempest'};
+    if (url.pathname === '/cards/search') return {data:[shell,real]};
+    return null;
+  }, undefined, {mtgch});
+  const card = await client.getCardDetails('Dragon Tempest');
+  assert.equal(card.zh_text_kind,'official');
+  assert.equal(card.zh_name,'龙袭风暴');
+  assert.equal(card.zh_print_set,'dtk');
+  assert.equal(card.faces[0].printed_text,'加{C}{C}。');
+  // 命中真官方中文后不该再问 mtgch。
+  assert.deepEqual(mtgchCalls,[]);
+});
+test('官方只有空壳印次时落到规范中文，不留空白官方记录', async t => {
+  const shell = {set:'mrd',released_at:'2003-10-02',image_uris:uris('shell')};
+  const mtgchCalls = [];
+  const mtgch = new MtgchClient({minInterval:0,fetchImpl:async input => {
+    mtgchCalls.push(new URL(input));
+    return Response.json({items:[{name:'Talisman of Impulse',oracle_id:base.oracle_id,
+      zhs_oracle:{name:'冲动护符',oracle_text:'{T}：加{C}。',type_line:'神器',name_source:'MTGZH',text_source:'MTGZH'}}]});
+  }});
+  const {client} = setup(t,url => {
+    if (url.searchParams.has('exact')) return {...base,name:'Talisman of Impulse'};
+    if (url.pathname === '/cards/search') return {data:[shell]};
+    return null;
+  }, undefined, {mtgch});
+  const card = await client.getCardDetails('Talisman of Impulse');
+  assert.equal(mtgchCalls.length,1);
+  assert.equal(card.zh_text_kind,'normalized');
+  assert.equal(card.zh_name,'冲动护符');
+  assert.equal(card.has_zh_print,false);
 });
 test('split 两面规则共用一个图源，无中文时仅展示英文，30 天后断网保留旧缓存', async t => {
   const split = {...base,name:'Fire // Ice',layout:'split',card_faces:[

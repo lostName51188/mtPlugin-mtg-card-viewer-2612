@@ -46,6 +46,17 @@ def parse_list(text):
     return entries
 
 
+def zh_ready(print_):
+    """印次是否真的带中文文本。
+
+    有 lang=zhs 而没有中文牌名/文本的印次确实存在（实测 pl24 的 Dragon Tempest、
+    mrd 的 Talisman of Impulse），拿它当第一条命中会把本来有中文的牌判成无中文。
+    """
+    if print_.get("printed_name") or print_.get("printed_type_line") or print_.get("printed_text"):
+        return True
+    return any(f.get("printed_name") or f.get("printed_text") for f in print_.get("card_faces") or [])
+
+
 def fetch_metadata(names):
     last = None
 
@@ -76,7 +87,9 @@ def fetch_metadata(names):
             if exc.code != 404:
                 raise
             prints = []
-        chinese = next((r for r in prints if r.get("lang") == "zhs" and r["name"] == name), {})
+        # 取「真的带中文文本」的最新印次；只有空壳筒中印次时宁可为空，交给查牌页的规范中文。
+        candidates = [r for r in prints if r.get("lang") == "zhs" and r.get("name") == name and zh_ready(r)]
+        chinese = max(candidates, key=lambda r: r.get("released_at") or "", default={})
         faces = [f.get("printed_name", "") for f in chinese.get("card_faces", [])]
         card["zh_name"] = chinese.get("printed_name") or (" // ".join(faces) if faces and all(faces) else "")
     return {"data": list(cards.values())}

@@ -1137,14 +1137,18 @@ sys.exit(cli.main(sys.argv[1:]))
             else:
                 self.assertIn("lang%3Azhs", req.full_url)
                 cards = [{"lang": "zht", "name": "First // Last", "printed_name": "不可用"},
-                         {"lang": "zhs", "name": "Test0", "printed_name": "简体牌名"}]
+                         {"lang": "zhs", "name": "Test0", "printed_name": "简体牌名"},
+                         # 空壳中文印次（lang=zhs 却没有中文牌名）不能挡住真正带中文的旧印次。
+                         {"lang": "zhs", "name": "Test1", "released_at": "2024-01-01"},
+                         {"lang": "zhs", "name": "Test1", "printed_name": "简体牌名2", "released_at": "2015-03-27"}]
             return io.BytesIO(json.dumps({"data": cards}).encode())
         with patch.object(deck_input.urllib.request, "urlopen", reply), patch.object(deck_input.time, "sleep"):
             names = ["Test"+str(i) for i in range(75)] + ["First // Last"]
             result = deck_input.fetch_metadata(names)
             self.assertEqual(requests, [names[:75], names[75:], ["First"]])
             self.assertEqual(len(result["data"]), 76)
-            self.assertEqual({r["name"]: r["zh_name"] for r in result["data"] if r["zh_name"]}, {"Test0": "简体牌名"})
+            self.assertEqual({r["name"]: r["zh_name"] for r in result["data"] if r["zh_name"]},
+                             {"Test0": "简体牌名", "Test1": "简体牌名2"})
         self.call("init")
         def fetch(names):
             self.assertEqual(set(names), {"Forest", "Chrome Mox", "Sol Ring", "Front"})
