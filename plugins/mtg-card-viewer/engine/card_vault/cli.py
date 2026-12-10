@@ -37,6 +37,7 @@ deck import
 deck copy
 deck meta
 inventory search
+viewer snapshot
 binder add
 binder remove
 binder set
@@ -59,7 +60,7 @@ backup create
 rollback""".splitlines()
 
 READ = {"status", "doctor", "schema status", "printing list", "card lookup", "deck list", "deck show",
-        "deck diff", "inventory search", "history", "audit", "backup list"}
+        "deck diff", "inventory search", "viewer snapshot", "history", "audit", "backup list"}
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -219,6 +220,9 @@ def inspect(conn, a, p):
     if cmd == "inventory search":
         return queries.inventory(conn, a.term, scope=a.scope, include_unowned=a.include_unowned, gc=a.gc, unverified=a.unverified,
                                  source=a.source, bucket=a.bucket, color=a.color, within_colors=a.within_colors)
+    if cmd == "viewer snapshot":
+        conn.execute("BEGIN")
+        return queries.viewer_snapshot(conn)
     if cmd == "history":
         return queries.history(conn, a.tx_id, a.deck, a.card, a.limit)
     if cmd == "audit":
@@ -447,13 +451,17 @@ def run(a):
                 db.validate_database(conn, p)
                 if write:
                     recover(conn, p)
-                    conn.execute("PRAGMA journal_mode=WAL")
                 if cmd == "backup list":
                     return None, [f.name for f in proj.backups(p, db.meta(conn, "vault_id"))]
                 if cmd == "checkpoint":
-                    if not a.dry_run and not checkpoint(conn, p.db):
-                        raise ValueError("WAL_NOT_CHECKPOINTED")
-                    return None, {"checkpointed": not a.dry_run}
+                    if a.dry_run:
+                        return None, {"checkpointed": False}
+                    if conn.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                        checkpointed = checkpoint(conn, p.db)
+                        delete_mode = db.switch_to_delete(conn)
+                        if not (checkpointed and delete_mode):
+                            raise ValueError("WAL_NOT_CHECKPOINTED")
+                    return None, {"checkpointed": True}
                 if checking:
                     outputs, _ = sync_outputs(conn, p, a, generate=True)
                     changes, issues = proj.changes(conn, p, outputs, check=True, check_unrendered=a.target == "all")
@@ -465,10 +473,15 @@ def run(a):
                 with closing(db.connect(":memory:")) as prior:
                     conn.backup(prior)
                     result = transaction(conn, prior, p, a, write, publication if creating else None)
-                if write and not checkpoint(conn, stage if creating else p.db):
-                    if creating:
+                if write:
+                    checkpointed = checkpoint(conn, stage if creating else p.db)
+                    delete_mode = db.switch_to_delete(conn)
+                    if creating and not checkpointed:
                         raise ValueError("首次建库 WAL checkpoint 未完成")
-                    result[1].setdefault("warnings", []).append("WAL_NOT_CHECKPOINTED")
+                    if not (checkpointed and delete_mode):
+                        warnings = result[1].setdefault("warnings", [])
+                        if "WAL_NOT_CHECKPOINTED" not in warnings:
+                            warnings.append("WAL_NOT_CHECKPOINTED")
             if creating:
                 os.replace(stage, p.db)
                 publication.pop_all()
@@ -520,7 +533,7 @@ def transaction(conn, prior, p, a, write, publication=None):
                     "registry_source": "DECK_REGISTRY = [\n]\n"}.items():
                 db.set_meta(conn, key, value)
             result["gitignore_recommended"] = [".mtg-vault/migrations/", ".mtg-vault/backups/", ".mtg-vault/*.lock",
-                                               ".mtg-vault/*-wal", ".mtg-vault/*-shm"]
+                                               ".mtg-vault/*-wal", ".mtg-vault/*-shm", ".mtg-vault/*-journal"]
         elif cmd == "rollback":
             folder_to_restore = next((f for f in proj.backups(p, db.meta(conn, "vault_id")) if f.name == a.backup_id), None)
             if not folder_to_restore:

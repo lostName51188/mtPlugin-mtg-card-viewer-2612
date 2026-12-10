@@ -5,7 +5,8 @@ import shutil
 import sqlite3
 import unicodedata
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
@@ -253,17 +254,13 @@ def set_meta(conn, key, value):
                  (key, value))
 
 
+_delayed_read_locks = ContextVar("delayed_read_locks", default={})
+
+
 @contextmanager
-def lock(paths, write):
-    path = paths.db.with_name(paths.db.name + ".lock")
-    guard_location(path)
+def _file_lock(path, write):
     if path.is_symlink():
         raise ValueError("锁文件不能重定向")
-    if write:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    if not write and not path.exists():
-        yield
-        return
     mode = "a+b" if write else "rb"
     with path.open(mode) as handle:
         if os.name == "nt":
@@ -276,6 +273,41 @@ def lock(paths, write):
         yield
 
 
+@contextmanager
+def lock(paths, write):
+    path = paths.db.with_name(paths.db.name + ".lock")
+    guard_location(path)
+    if write:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if write or path.is_symlink() or path.exists():
+        with _file_lock(path, write):
+            yield
+        return
+    with ExitStack() as stack:
+        acquired = False
+
+        def acquire():
+            nonlocal acquired
+            if acquired or not (path.is_symlink() or path.exists()):
+                return False
+            stack.enter_context(_file_lock(path, write=False))
+            acquired = True
+            return True
+
+        token = _delayed_read_locks.set({**_delayed_read_locks.get(), path: acquire})
+        try:
+            yield
+        finally:
+            _delayed_read_locks.reset(token)
+
+
+def ensure_read_lock(paths):
+    """Return true if this call acquires the shared lock for the current read."""
+    path = paths.db.with_name(paths.db.name + ".lock")
+    acquire = _delayed_read_locks.get().get(path)
+    return acquire() if acquire else False
+
+
 def connect(database):
     conn = sqlite3.connect(database, uri=True, isolation_level=None)
     conn.create_function("casefold", 1, str.casefold, deterministic=True)
@@ -283,6 +315,15 @@ def connect(database):
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def switch_to_delete(conn) -> bool:
+    try:
+        if conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete":
+            return True
+        return conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    except sqlite3.OperationalError:
+        return False
 
 
 def initialize(conn):
@@ -543,24 +584,50 @@ def _needs_memory_migration(conn):
     return (meta(conn, "schema_version") or "1") in ("1", "2", "3")
 
 
+def _copy_read_database(source, dest, sidecars):
+    for _ in range(2):
+        shutil.copyfile(source, dest)
+        retry = False
+        for sidecar, copy in sidecars:
+            copy.unlink(missing_ok=True)
+            if sidecar.exists():
+                try:
+                    shutil.copyfile(sidecar, copy)
+                except FileNotFoundError:
+                    retry = True
+        if not retry:
+            break
+
+
 def raw_read_connection(p, tmp):
-    # SQLite can create a shared-memory sidecar even in ro mode. Snapshot both
-    # files under the vault lock, then open the private bytes with the WAL visible.
-    path = Path(tmp) / "read.sqlite3"
+    ensure_read_lock(p)
     wal = Path(str(p.db) + "-wal")
-    dst_wal = Path(str(path) + "-wal")
-    for attempt in range(2):
-        shutil.copyfile(p.db, path)
-        if dst_wal.exists():
-            dst_wal.unlink()
-        if wal.exists():
-            try:
-                shutil.copyfile(wal, dst_wal)
-            except FileNotFoundError:
-                if attempt == 0:
-                    continue
-        break
-    return connect(path.as_uri() + "?mode=ro")
+    journal = Path(str(p.db) + "-journal")
+    with p.db.open("rb") as handle:
+        handle.seek(18)
+        header_modes = handle.read(2)
+    recover_journal = False
+    path = p.db
+    if header_modes != b"\x01\x01" or wal.exists() or journal.exists():
+        # SQLite can create shared memory in read-only WAL mode. Keep sidecars private.
+        path = Path(tmp) / "read.sqlite3"
+        copy_journal = Path(str(path) + "-journal")
+        sidecars = ((wal, Path(str(path) + "-wal")), (journal, copy_journal))
+        Path(str(path) + "-shm").unlink(missing_ok=True)
+        _copy_read_database(p.db, path, sidecars)
+        if ensure_read_lock(p):
+            # The first writer may have modified the files during the first copy.
+            _copy_read_database(p.db, path, sidecars)
+        recover_journal = copy_journal.exists()
+    conn = connect(path.as_uri() + ("" if recover_journal else "?mode=ro"))
+    try:
+        if recover_journal:
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        conn.execute("PRAGMA query_only=ON")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 def read_connection(p, tmp, *, writable_copy=False, allow_memory_upgrade=True, disk_info=None):

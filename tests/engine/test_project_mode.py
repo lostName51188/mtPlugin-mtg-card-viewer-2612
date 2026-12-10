@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -350,6 +350,7 @@ class ProjectTest(unittest.TestCase):
         for key in ("backup_path", "backup_sha256", "restore_steps"):
             self.assertEqual(repaired[key], migrated[key])
         self.audit()
+
         with patch("card_vault.config.ENGINE_VERSION", 3):
             self.assertIn("升级", str(self.call("status", ok=False)["errors"]))
         with patch.object(db, "SUPPORTED_SCHEMA_VERSIONS", ("1", "2", "3")):
@@ -366,6 +367,16 @@ class ProjectTest(unittest.TestCase):
         with closing(db.connect(self.database)) as conn:
             self.assertEqual(db.load_state(conn, Paths(self.database, self.repo/"vault", self.repo))[path],
                              projections.digest(old_config))
+
+    def test_migration_switches_uncontended_wal_to_delete(self):
+        self.old_project()
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        migrated = self.call("schema", "migrate", "--apply")
+        self.assertEqual(migrated["data"]["from_schema_version"], "3")
+        self.assertNotIn("WAL_NOT_CHECKPOINTED", migrated["warnings"])
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
 
     def test_local_conversion_and_index_recreation(self):
         self.local_project()
@@ -649,7 +660,10 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
             path.rmdir() if path.is_dir() else path.unlink()
         ignore = self.repo/".gitignore"
         ignore.write_text("user\n")
-        self.assertEqual(len(self.call("init")["data"]["gitignore_recommended"]), 5)
+        self.assertEqual(self.call("init")["data"]["gitignore_recommended"], [
+            ".mtg-vault/migrations/", ".mtg-vault/backups/", ".mtg-vault/*.lock",
+            ".mtg-vault/*-wal", ".mtg-vault/*-shm", ".mtg-vault/*-journal",
+        ])
         self.assertEqual(ignore.read_text(), "user\n")
         self.assertEqual(json.loads((self.repo/CONFIG_NAME).read_text()), DEFAULT_CONFIG)
         self.assertTrue((self.repo/"vault/套牌").is_dir())
@@ -963,6 +977,8 @@ sys.exit(cli.main(sys.argv[1:]))
 
     def test_wal_busy_then_checkpoint(self):
         self.call("init")
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
         with closing(sqlite3.connect(self.database)) as reader:
             reader.execute("BEGIN")
             reader.execute("SELECT COUNT(*) FROM cards").fetchone()
@@ -973,7 +989,36 @@ sys.exit(cli.main(sys.argv[1:]))
         self.assertTrue(self.call("checkpoint")["data"]["checkpointed"])
         wal = Path(str(self.database)+"-wal")
         self.assertFalse(wal.exists() and wal.stat().st_size)
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
         self.audit()
+
+    def test_wal_checkpoint_succeeds_but_open_connection_blocks_mode_switch(self):
+        self.call("init")
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            conn.execute("SELECT count(*) FROM cards").fetchone()
+            result = self.call("binder", "add", "Forest")
+            self.assertEqual(result["warnings"], ["WAL_NOT_CHECKPOINTED"])
+            self.assertEqual(conn.execute("SELECT qty FROM binder_items").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(Path(str(self.database) + "-wal").stat().st_size, 0)
+            self.assertEqual(self.call("checkpoint", ok=False)["errors"], ["WAL_NOT_CHECKPOINTED"])
+
+    def test_legacy_wal_read_write_read_switches_to_delete(self):
+        self.call("init")
+        self.call("binder", "add", "Forest")
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 1)
+        result = self.call("binder", "add", "Forest")
+        self.assertNotIn("WAL_NOT_CHECKPOINTED", result["warnings"])
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 2)
+        with patch.object(cli, "checkpoint") as checkpoint:
+            self.assertEqual(self.call("checkpoint")["data"], {"checkpointed": True})
+            checkpoint.assert_not_called()
 
     def test_planned_deck_import_notes_and_inventory(self):
         self.call("init")
@@ -1354,6 +1399,161 @@ sys.exit(cli.main(sys.argv[2:]))
         self.assertIn("初始化前", str(err["errors"]))
         # Vault remains writable after rejected pre-init rollback
         self.call("binder", "add", "Forest")
+
+    def test_delete_read_opens_live_database_without_copy_or_sidecars(self):
+        self.call("init")
+        self.call("binder", "add", "Forest")
+        before = tree(self.database.parent)
+        with patch.object(shutil, "copyfile") as copy, patch.object(db, "connect", wraps=db.connect) as connect:
+            self.assertEqual(self.call("status")["data"]["binder_items"], 1)
+            self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 1)
+        copy.assert_not_called()
+        self.assertEqual([call.args for call in connect.call_args_list], [(self.database.as_uri() + "?mode=ro",)] * 2)
+        self.assertEqual(tree(self.database.parent), before)
+
+    def test_read_copies_uncheckpointed_wal_without_changing_workspace(self):
+        self.call("init")
+        self.call("binder", "add", "Forest")
+        wal = Path(str(self.database) + "-wal")
+        with closing(db.connect(self.database)) as writer:
+            self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            writer.execute("UPDATE binder_items SET qty=4 WHERE en_name='Forest'")
+            self.assertGreater(wal.stat().st_size, 0)
+            before = tree(self.repo)
+            with patch.object(shutil, "copyfile", wraps=shutil.copyfile) as copy:
+                self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 4)
+            self.assertEqual([call.args[0] for call in copy.call_args_list], [self.database, wal])
+            self.assertEqual(tree(self.repo), before)
+
+    def test_read_recovers_hot_journal_only_in_copy(self):
+        self.call("init")
+        with closing(db.connect(self.database)) as conn:
+            conn.executemany("INSERT INTO cards(en_name,zh_name,updated_at) VALUES (?,?,?)",
+                             [(f"Fixture {index}", "旧" * 800, db.now()) for index in range(60)])
+        committed = self.database.read_bytes()
+        crash = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute('PRAGMA cache_size=1')
+conn.execute('BEGIN IMMEDIATE')
+conn.execute('UPDATE cards SET zh_name=?', ('新' * 800,))
+os._exit(0)
+"""
+        subprocess.run([sys.executable, "-B", "-c", crash, str(self.database)], check=True)
+        journal = Path(str(self.database) + "-journal")
+        self.assertEqual(journal.read_bytes()[:8], bytes.fromhex("d9d505f920a163d7"))
+        self.assertNotEqual(self.database.read_bytes(), committed)
+        before = tree(self.repo)
+        result = self.call("card", "lookup", "Fixture 0")["data"]
+        self.assertEqual(result["card"]["zh_name"], "旧" * 800)
+        self.assertEqual(tree(self.repo), before)
+
+    def test_read_acquires_lock_created_before_or_during_copy(self):
+        self.call("init")
+        self.call("binder", "add", "Forest")
+        lock_file = Path(str(self.database) + ".lock")
+        paths = Paths(self.database, self.repo / "vault", self.repo)
+        real_raw_read = db.raw_read_connection
+        real_lock = db._file_lock
+        real_copy = shutil.copyfile
+
+        for create_before_copy in (True, False):
+            with self.subTest(create_before_copy=create_before_copy):
+                with closing(db.connect(self.database)) as conn:
+                    conn.execute("UPDATE binder_items SET qty=1 WHERE en_name='Forest'")
+                    self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                lock_file.unlink()
+                events = []
+
+                def start_read(p, tmp):
+                    self.assertFalse(lock_file.exists())
+                    if create_before_copy:
+                        lock_file.touch()
+                    return real_raw_read(p, tmp)
+
+                @contextmanager
+                def observed_lock(path, write):
+                    with real_lock(path, write):
+                        if not write:
+                            events.append("shared lock acquired")
+                        yield
+                    if not write:
+                        events.append("shared lock released")
+
+                def observed_copy(src, dest):
+                    result = real_copy(src, dest)
+                    if src == self.database:
+                        if not create_before_copy and not events:
+                            with db.lock(paths, write=True), closing(db.connect(self.database)) as writer:
+                                self.assertTrue(db.switch_to_delete(writer))
+                                writer.execute("UPDATE binder_items SET qty=2 WHERE en_name='Forest'")
+                        events.append("copied database")
+                    return result
+
+                with (patch.object(db, "raw_read_connection", start_read),
+                      patch.object(db, "_file_lock", observed_lock),
+                      patch.object(shutil, "copyfile", observed_copy)):
+                    rows = self.call("card", "lookup", "Forest")["data"]["binder_items"]
+                self.assertEqual(rows[0]["qty"], 1 if create_before_copy else 2)
+                expected = ["shared lock acquired", "copied database", "shared lock released"]
+                if not create_before_copy:
+                    expected.insert(0, "copied database")
+                self.assertEqual(events, expected)
+
+    def test_viewer_snapshot_matches_dictionary_hints_order_and_decks(self):
+        self.call("init")
+        expected_hints = [
+            ("Binder", "owned"), ("Zero Binder", "none"),
+            ("Precon", "precon_maybe"), ("Prize", "proxy_or_transit"),
+            ("Idle Proxy", "proxy_or_transit"),
+            ("Arrived", "none"), ("Cancelled", "none"), ("Ordered", "proxy_or_transit"),
+            ("Friend", "friend_deck_only"), ("Friend And Owner", "owned"),
+            ("Friend And Owner Unowned", "friend_deck_only"), ("Friend And Owner Untracked", "none"),
+            ("Friend Unowned", "none"), ("Own Genuine", "owned"),
+            ("Own Proxy", "proxy_or_transit"), ("Own Transit", "proxy_or_transit"), ("Own Unowned", "none"),
+        ]
+        now = db.now()
+        with closing(db.connect(self.database)) as conn:
+            conn.executemany("INSERT INTO cards(en_name,updated_at) VALUES (?,?)",
+                             [(name, now) for name, _ in expected_hints])
+            conn.execute("UPDATE cards SET zh_name='卡*名**', color_identity='GU', is_game_changer=1 WHERE en_name='Binder'")
+            db.put(conn, "cards", dict(en_name="Catalog Only", is_game_changer=1, updated_at=now))
+            # Production writes remove zero-quantity binder rows. Exercise the dictionary's zero branch with fixture data.
+            conn.execute("PRAGMA ignore_check_constraints=ON")
+            conn.executemany("INSERT INTO binder_items(en_name,bucket,qty,updated_at) VALUES (?,'蓝色',?,?)",
+                             [("Binder", 1, now), ("Zero Binder", 0, now)])
+            conn.execute("PRAGMA ignore_check_constraints=OFF")
+            conn.executemany("INSERT INTO precon_maybe_items(en_name,bucket,precon_sources,updated_at) "
+                             "VALUES (?,'蓝色','Fixture Precon',?)", [(name, now) for name in ("Binder", "Precon", "Prize")])
+            conn.executemany("INSERT INTO idle_proxies(en_name,qty,updated_at) VALUES (?,1,?)",
+                             [(name, now) for name in ("Idle Proxy", "Prize")])
+            conn.executemany("INSERT INTO in_transit_items(en_name,status,created_at,updated_at) VALUES (?,?,?,?)",
+                             [("Arrived", "arrived", now, now), ("Cancelled", "cancelled", now, now),
+                              ("Ordered", "ordered", now, now)])
+            for deck_id, author, owner in [("friend", "牌友", 0), ("own", "本人", 1)]:
+                db.put(conn, "decks", dict(deck_id=deck_id, title=deck_id, short_name=deck_id, author=author,
+                                          is_owner_deck=owner, note_filename=f"{deck_id}.md",
+                                          repo_txt_file=f"{deck_id}.txt", updated_at=now))
+            conn.executemany("INSERT INTO deck_cards(deck_id,en_name,physical_status,role,qty) VALUES (?,?,?,?,1)", [
+                ("friend", "Friend", "untracked", "commander"), ("own", "Own Genuine", "genuine", "commander"),
+                ("friend", "Friend And Owner", "untracked", "main"), ("own", "Friend And Owner", "genuine", "main"),
+                ("friend", "Friend And Owner Unowned", "untracked", "main"),
+                ("own", "Friend And Owner Unowned", "unowned", "main"),
+                ("friend", "Friend And Owner Untracked", "untracked", "main"),
+                ("own", "Friend And Owner Untracked", "untracked", "main"),
+                ("friend", "Friend Unowned", "unowned", "main"), ("friend", "Precon", "untracked", "main"),
+                ("own", "Own Proxy", "proxy", "main"), ("friend", "Own Proxy", "untracked", "main"),
+                ("own", "Own Transit", "in_transit", "main"), ("own", "Own Unowned", "unowned", "main"),
+            ])
+        expected_cards = [dict(en_name=name, zh_name="", color_identity="", is_game_changer=False, in_vault_hint=hint)
+                          for name, hint in expected_hints]
+        expected_cards[0].update(zh_name="卡*名", color_identity="GU", is_game_changer=True)
+        with patch.object(db, "connect", wraps=db.connect) as connect:
+            result = self.call("viewer", "snapshot")["data"]
+        connect.assert_called_once_with(self.database.as_uri() + "?mode=ro")
+        self.assertEqual(result, {"cards": expected_cards, "decks": self.call("deck", "list")["data"]})
+        self.assertTrue(result["cards"][0]["is_game_changer"] is True)
+        self.assertTrue(all(card["is_game_changer"] is False for card in result["cards"][1:]))
 
     def test_populated_extra_column_refuses_read_and_restore_before_delete(self):
         self.call("init")

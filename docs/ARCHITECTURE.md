@@ -61,9 +61,19 @@
 - `vault/我的牌册.md`、`vault/套牌总览.md`、`vault/套牌/*.md`：标准 Markdown 只读投影。
 - `dk_<8hex>_*.txt`、历史 `NN_*.txt` 与 `deck_lists.py`（`DECK_REGISTRY`）：面向套牌文本交换与可选 Commander Spellbook 战术同步的机器生成牌表及登记表。
 
+## SQLite 读写与日志模式
+
+新库使用 SQLite 默认的 `DELETE` 日志模式。写入和迁移提交后执行 checkpoint，再尝试将旧库切回 `DELETE`。已有连接妨碍 checkpoint 或模式切换时，已提交的写入照常返回成功，回执附 `WAL_NOT_CHECKPOINTED`。显式执行 `checkpoint` 会重试这两步，`DELETE` 库直接返回成功。
+
+读命令使用共享文件锁。主库文件头两个版本字节均为 `1`，且主库旁没有 `-wal` 或 `-journal` 时，以只读和 `query_only` 模式直接打开主库。其他情况将主库与存在的 `-wal`、`-journal` 复制到临时目录。带 `-journal` 的副本先由 SQLite 恢复热日志，再设为 `query_only`。旧 WAL 库读取期间可能产生的 `-shm` 也留在临时目录。
+
+只读命令遇到缺失的 `.lock` 时不会创建它。首次写入若在读命令开始后创建了锁文件，读命令可在打开主库前补拿共享锁。若慢路复制期间出现锁文件，读命令拿到共享锁后重做复制。快路由 SQLite 的文件锁保证读取一致性。
+
+引擎的 `viewer snapshot` 在同一读连接中返回 `cards` 与 `decks`。`cards` 沿用面板字典的牌名顺序、GC 标记和持有提示规则，包含未持有槽位。`decks` 与 `deck list` 输出一致。
+
 ## 灾备与撤销分工
 
-- **跨机器与完整灾备**：将 `.mtg-vault.json`、`.mtg-vault/vault.sqlite3`、`vault/` 与套牌 `.txt` 提交进项目的 Git 仓库（写入前先 `git pull`，提交前确认 `checkpoint` 清理 `-wal`）。
+- **跨机器与完整灾备**：将 `.mtg-vault.json`、`.mtg-vault/vault.sqlite3`、`vault/` 与套牌 `.txt` 提交进项目的 Git 仓库。写入前先 `git pull`。提交前，只有收到 `WAL_NOT_CHECKPOINTED` 时才运行 `checkpoint`。Git 忽略 `.mtg-vault/` 下的 `*.lock`、`*-wal`、`*-shm` 和 `*-journal`。
 - **本机误操作撤销**：使用 `backup list` 与 `rollback <backup_id> --sync` 从 `.mtg-vault/backups/` 还原。
 
 ## Schema v4 与显式迁移
@@ -84,7 +94,7 @@
 
 `mtg_vault_status` 返回磁盘原始版本和迁移标记。官方 v1 至 v3 可通过内存副本读取，写入前需要显式迁移。使用 `doctor` 只读诊断，运行 `schema migrate --dry-run` 预览。支持的社区 `3-local` 结构也可通过预检迁入。使用 `--apply` 后可在 `.mtg-vault/migrations/` 找到迁移前备份。迁移回执的 `restore_steps` 列出核对哈希以及恢复数据库、配置的步骤。
 
-迁移会在替换投影和配置前把原始字节、目标 SHA-256 和事务编号写入 `.mtg-vault/migrations/pending`。中断后，`--dry-run` 会提示待恢复，`--apply` 会核对审计记录。事务尚未提交时，引擎恢复被该事务替换的文件，再重新迁移。事务已提交时，引擎完成 WAL checkpoint 并检查配置是否需要续补。
+迁移会在替换投影和配置前把原始字节、目标 SHA-256 和事务编号写入 `.mtg-vault/migrations/pending`。中断后，`--dry-run` 会提示待恢复，`--apply` 会核对审计记录。事务尚未提交时，引擎恢复被该事务替换的文件，再重新迁移。事务已提交时，引擎完成 checkpoint、尝试切回 `DELETE`，并检查配置是否需要续补。
 
 需要手工退回迁移前的项目时，使用同一次迁移回执及其中的备份路径，在项目根目录依序操作。
 
