@@ -21,7 +21,8 @@ from unittest.mock import patch
 ENGINE_ROOT = Path(__file__).resolve().parents[2] / "plugins/mtg-card-viewer/engine"
 sys.path.insert(0, str(ENGINE_ROOT))
 
-from card_vault import cli, db, projections
+from card_vault import cli, db, formats, projections
+from card_vault.deck_input import RENAME_TABLES, rename_card
 from card_vault.colors import fetch_scryfall_colors, normalize_color_identity
 from card_vault.config import GC, Paths, USER_AGENT
 from card_vault.db import connect, initialize, now, put, save_state, set_meta, snapshot
@@ -29,6 +30,9 @@ from card_vault.invariants import validate_all
 
 ROOT = ENGINE_ROOT
 ENTRY = ROOT/"mtg_cards.py"
+
+
+SLOT_LINE_BREAKS = ("\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 
 
 def write(path, text):
@@ -555,6 +559,202 @@ class VaultTest(unittest.TestCase):
         from_friend = self.call("deck", "diff", "1", "--other", "14_TEST.txt")
         friend = next(r for r in from_friend["only_in_comparison"] if r["en_name"] == "Partner B")
         self.assertEqual(friend["availability"]["in_other_decks"], [])
+
+    def test_multiline_slot_notes_are_atomic(self):
+        deckfile = self.root/"26_planned.txt"
+        write(deckfile, "99 Forest\n1 Alpha\n")
+        notes = self.root/"slots.json"
+        version = ("--set", "cmm", "--collector-number", "7")
+        self.call("printing", "set", "Alpha", "--location", "deck:01", *version)
+        for newline in SLOT_LINE_BREAKS:
+            note = "待购" + newline
+            write(notes, json.dumps({"Alpha": note}))
+            commands = [
+                ["deck", "import", "26", str(deckfile), "--owner", "--default-source", "unowned",
+                 "--slot-notes-json", str(notes)],
+                ["deck", "set-slot", "01", "Alpha", "--status", "unowned", "--note", note],
+                ["deck", "set-slot", "01", "Alpha", "--status", "unowned", *version, "--note", note],
+                ["deck", "set-slot", "01", "Alpha", "--status", "genuine", *version, "--note", note],
+                ["deck", "swap", "01", "--out", "Alpha", "--in-spec",
+                 json.dumps([{"name": "Beta", "source": "binder", "note": note}])],
+            ]
+            for cmd in commands:
+                with self.subTest(command=cmd[:2], note=note):
+                    before = tree(self.root)
+                    self.assertIn("槽位备注必须为单行文本", self.call(*cmd, ok=False))
+                    self.assertEqual(tree(self.root), before)
+
+        before = tree(self.root)
+        self.assertIn("槽位备注必须为文本", self.call("deck", "swap", "01", "--out", "Alpha", "--in-spec",
+                      json.dumps([{"name": "Beta", "source": "binder", "qty": 2, "note": None}]), ok=False))
+        self.assertEqual(tree(self.root), before)
+
+    def test_audit_identifies_multiline_slot_note(self):
+        with closing(connect(self.db)) as conn:
+            for newline in SLOT_LINE_BREAKS:
+                conn.execute("UPDATE deck_cards SET note=? WHERE en_name='Alpha'", ("待购" + newline,))
+                self.assertIn({"code": "INVALID_SLOT_NOTE", "deck_id": "01", "en_name": "Alpha"},
+                              validate_all(conn))
+
+    def test_projected_slot_note_round_trip(self):
+        for note in ("待购 | 等登记 #123", "原文 `#123` | 裸号 #456 &amp; &lt;", "手写 `文字`",
+                     "<span data-slot-note>&amp;</span>", "原文 </span>", "中间\t制表",
+                     r"a\|b", "末尾\\"):
+            with self.subTest(note=note):
+                self.call("deck", "set-slot", "01", "Alpha", "--status", "genuine", "--note", "  "+note+"  ")
+                markdown = (self.obs/"套牌/01 测试.md").read_text()
+                cell = next(row["槽位备注"] for row in formats.table(markdown)
+                            if row.get("英文名") == "`Alpha`")
+                self.assertEqual(formats.read_slot_note(cell), note)
+                if note == "待购 | 等登记 #123":
+                    self.assertIn(r"待购 \| 等登记 `#123`", markdown)
+
+    def test_rename_tables_covers_all_card_foreign_keys(self):
+        with closing(connect(self.db)) as conn:
+            tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            references = {t for t in tables for fk in conn.execute(f'PRAGMA foreign_key_list("{t}")')
+                          if fk[2] == "cards" and fk[4] == "en_name"}
+        self.assertLessEqual(references, set(RENAME_TABLES))
+
+    def seed_active_printings(self):
+        self.call("printing", "set", "Alpha", "--location", "deck:01", "--set", "cmm", "--collector-number", "7")
+        self.call("printing", "set", "Beta", "--location", "binder", "--set", "cmm", "--collector-number", "8", "--qty", "2")
+
+    def assert_active_printings(self, before, after, active_name):
+        for table in ("card_printings", "deck_card_printings", "item_printings"):
+            self.assertEqual(before[table], after[table], table)
+        self.assertIn(("01", active_name, "main", "cmm", "7", "", ""), after["deck_card_printings"])
+
+    def check_planned_import_preserves_active_deck(self, listed_name, *, active_full=False):
+        self.seed_active_printings()
+        full = "Alpha // Omega"
+        active_name = full if active_full else "Alpha"
+        if active_full:
+            with closing(connect(self.db)) as conn, conn:
+                conn.execute("BEGIN")
+                rename_card(conn, "Alpha", full)
+            self.call("sync")
+        deckfile = self.root/"26_planned.txt"
+        write(deckfile, f"99 Forest\n1 {listed_name}\n")
+        metadata, notes, sources = (self.root/f for f in ("metadata.json", "notes.json", "sources.json"))
+        write(metadata, json.dumps([
+            {"name": "Alpha" if active_full else full, "type_line": "Legendary Creature", "color_identity": ["U"]},
+            {"name": "Forest", "type_line": "Basic Land", "color_identity": ["G"]}]))
+        write(notes, json.dumps({full: "  待购  "}))
+        write(sources, json.dumps({full: "unowned"}))
+        files = {p: p.read_bytes() for p in (self.repo/"01_test.txt", self.obs/"套牌/01 测试.md")}
+        with closing(connect(self.db)) as conn:
+            before = snapshot(conn)
+        result = self.call("deck", "import", "26", str(deckfile), "--owner", "--default-source", "unowned",
+                           "--commander", full, "--source-json", str(sources), "--metadata-json", str(metadata),
+                           "--slot-notes-json", str(notes))
+        for path, content in files.items():
+            self.assertNotIn(str(path), result["changed_files"])
+            self.assertEqual(path.read_bytes(), content)
+        with closing(connect(self.db)) as conn:
+            after = snapshot(conn)
+        self.assert_active_printings(before, after, active_name)
+        for table_name in ("cards", "binder_items", "precon_maybe_items", "in_transit_items", "idle_proxies"):
+            self.assertEqual(after[table_name], before[table_name], table_name)
+        active_slots = self.call("deck", "show", "01")["cards"]
+        self.assertEqual(next(s["physical_status"] for s in active_slots if s["en_name"] == active_name), "genuine")
+        slots = self.call("deck", "show", "26")["cards"]
+        self.assertEqual({s["en_name"]: (s["role"], s["physical_status"], s["note"]) for s in slots},
+                         {active_name: ("commander", "unowned", "待购"), "Forest": ("main", "unowned", "")})
+        self.assertEqual(self.call("audit", "--check-projections")["errors"], [])
+
+    def test_planned_import_preserves_active_front_name(self):
+        self.check_planned_import_preserves_active_deck("Alpha")
+
+    def test_planned_import_preserves_active_full_name_alias(self):
+        self.check_planned_import_preserves_active_deck("Alpha // Omega")
+
+    def test_planned_import_front_metadata_preserves_active_full_name(self):
+        self.check_planned_import_preserves_active_deck("Alpha", active_full=True)
+
+    def test_planned_import_per_card_sources_without_default_preserves_active_deck(self):
+        with closing(connect(self.db)) as conn:
+            conn.execute("UPDATE cards SET primary_category='' WHERE en_name='Alpha'")
+        self.seed_active_printings()
+        deckfile = self.root/"26_per_card.txt"
+        write(deckfile, "98 Forest\n1 Alpha\n1 New Plan Card\n")
+        metadata, sources = self.root/"metadata.json", self.root/"sources.json"
+        full = "Alpha // Omega"
+        write(metadata, json.dumps([
+            {"name": full, "type_line": "Artifact", "color_identity": ["U"]},
+            {"name": "Forest", "type_line": "Basic Land", "color_identity": ["G"]},
+            {"name": "New Plan Card", "type_line": "Artifact", "color_identity": [], "zh_name": "新规划牌"}]))
+        command = ("deck", "import", "26", str(deckfile), "--owner", "--commander", "New Plan Card",
+                   "--source-json", str(sources), "--metadata-json", str(metadata))
+        for conflict in ({"新规划牌": "unowned", "New Plan Card": "new"},
+                         {"New Plan Card": "new", "新规划牌": "unowned"},
+                         {"Alpha": "new", full: "unowned"}):
+            write(sources, json.dumps({"Forest": "unowned", **conflict}))
+            self.assertIn("source-json 中多个名称对应同一槽位", self.call(*command, ok=False))
+        write(sources, json.dumps({"Forest": "unowned", full: "unowned", "新规划牌": "unowned"}))
+        files = {p: p.read_bytes() for p in (self.repo/"01_test.txt", self.obs/"套牌/01 测试.md")}
+        with closing(connect(self.db)) as conn:
+            before = snapshot(conn)
+        result = self.call(*command)
+        for path, content in files.items():
+            self.assertNotIn(str(path), result["changed_files"])
+            self.assertEqual(path.read_bytes(), content)
+        with closing(connect(self.db)) as conn:
+            after = snapshot(conn)
+            self.assert_active_printings(before, after, "Alpha")
+            self.assertEqual(after["cards"][("Alpha",)], before["cards"][("Alpha",)])
+            self.assertFalse(conn.execute("SELECT 1 FROM cards WHERE en_name=?", (full,)).fetchone())
+        slots = self.call("deck", "show", "26")["cards"]
+        self.assertEqual(next(s["note_section_label"] for s in slots if s["en_name"] == "Alpha"), "神器")
+        self.assertEqual({s["en_name"]: s["physical_status"] for s in slots},
+                         {"Alpha": "unowned", "Forest": "unowned", "New Plan Card": "unowned"})
+
+    def test_mixed_source_import_still_registers_official_name(self):
+        self.seed_active_printings()
+        deckfile = self.root/"26_mixed.txt"
+        write(deckfile, "98 Forest\n1 Beta\n1 Alpha\n")
+        metadata, sources = self.root/"metadata.json", self.root/"sources.json"
+        full, binder_full = "Alpha // Omega", "Beta // Back"
+        write(metadata, json.dumps([
+            {"name": full, "type_line": "Legendary Creature", "color_identity": ["U"]},
+            {"name": binder_full, "type_line": "Creature", "color_identity": ["G"]},
+            {"name": "Forest", "type_line": "Basic Land", "color_identity": ["G"]}]))
+        write(sources, json.dumps({full: "new", binder_full: "binder"}))
+        self.call("deck", "import", "26", str(deckfile), "--owner", "--default-source", "unowned",
+                  "--metadata-json", str(metadata), "--source-json", str(sources))
+        self.assertIn("1 "+full, (self.repo/"01_test.txt").read_text().splitlines())
+        card = self.lookup(full)
+        self.assertEqual(card["card"]["color_identity"], "U")
+        self.assertEqual({s["deck_id"]: s["physical_status"] for s in card["deck_cards"]},
+                         {"01": "genuine", "26": "genuine"})
+        with closing(connect(self.db)) as conn:
+            for table in ("cards", *RENAME_TABLES):
+                self.assertFalse(conn.execute(f"SELECT 1 FROM {table} WHERE en_name IN ('Alpha','Beta')").fetchone(), table)
+            conn.row_factory = None
+            self.assertEqual(set(conn.execute("SELECT en_name,set_code,collector_number FROM card_printings")),
+                             {(full, "cmm", "7"), (binder_full, "cmm", "8")})
+            self.assertEqual(set(conn.execute("SELECT deck_id,en_name,collector_number,qty FROM deck_card_printings")),
+                             {("01", full, "7", 1), ("26", binder_full, "8", 1)})
+            self.assertEqual(list(conn.execute("SELECT location,en_name,collector_number,qty FROM item_printings")),
+                             [("binder", binder_full, "8", 1)])
+            conn.row_factory = sqlite3.Row
+            self.assertEqual(validate_all(conn), [])
+
+    def test_inventory_excludes_unowned_slots_by_default(self):
+        deckfile = self.root/"26_planned.txt"
+        write(deckfile, "98 Forest\n1 Academy Ruins\n1 Planned Commander\n")
+        self.call("deck", "import", "26", str(deckfile), "--owner", "--default-source", "unowned",
+                  "--commander", "Planned Commander")
+        stock = self.call("inventory", "search", "")
+        self.assertFalse(any(r.get("physical_status") == "unowned" for r in stock))
+        self.assertFalse(any(r["en_name"] == "Planned Commander" for r in stock))
+        self.assertEqual([(r["location"], r["qty"]) for r in stock if r["en_name"] == "Academy Ruins"],
+                         [("binder_items", 1)])
+        expanded = self.call("inventory", "search", "", "--include-unowned")
+        self.assertEqual([r for r in expanded if r.get("physical_status") != "unowned"], stock)
+        self.assertEqual({(r["en_name"], r["deck_id"], r["qty"]) for r in expanded
+                          if r.get("physical_status") == "unowned"},
+                         {("Forest", "26", 98), ("Academy Ruins", "26", 1), ("Planned Commander", "26", 1)})
 
     def test_inventory_scopes_sources_and_history(self):
         for scope, location in (("binder", "binder_items"), ("precon", "precon_maybe_items"),

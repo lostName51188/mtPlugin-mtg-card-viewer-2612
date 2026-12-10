@@ -969,10 +969,11 @@ sys.exit(cli.main(sys.argv[1:]))
             notes.write_text(json.dumps(invalid))
             self.import_deck(*args, ok=False)
         notes.write_text('{"Forest":"a","Forest":"b"}')
-        self.assertIn("重复", str(self.import_deck(*args, ok=False)["errors"]))
+        self.assertIn("slot-notes-json 中牌名重复", str(self.import_deck(*args, ok=False)["errors"]))
+        sources = self.base/"sources.json"
+        sources.write_text('{"Forest":"new","Forest":"unowned"}')
+        self.assertIn("source-json 中牌名重复", str(self.import_deck("--owner", "--source-json", sources, ok=False)["errors"]))
         self.assertEqual(self.call("deck", "list")["data"], [])
-        notes.write_text('{"Forest":"a","Forest":"b"}')
-        self.assertIn("重复牌名", str(self.import_deck(*args, ok=False)["errors"]))
         notes.write_text(json.dumps({"Front": "共享", "Forest": "待划拨"}))
         did = self.import_deck(*args)["data"]["deck_id"]
         cards = self.call("deck", "show", did)["data"]["cards"]

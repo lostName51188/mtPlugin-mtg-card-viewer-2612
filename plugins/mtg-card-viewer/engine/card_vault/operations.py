@@ -9,7 +9,7 @@ from .colors import normalize_color_identity
 from .config import VaultError, BUCKETS, CATEGORIES, GC, filename, safe_stem, DECK_ID_RE, DECK_PREFIX_RE
 from .db import meta, set_meta, now, one, put, rows
 from .catalog import catalog
-from .formats import infer_bucket, txt_entries
+from .formats import infer_bucket, normalize_slot_note, txt_entries
 from .queries import deck, lookup, resolve
 
 
@@ -340,12 +340,14 @@ def binder_group(conn, d, c, category):
 
 def swap(conn, args):
     d = deck(conn, args.deck_id)
-    incoming = [parse_card_spec(x) for x in args.in_cards]
+    specs = []
     if args.in_spec:
         specs = read_json(args.in_spec)
         if not isinstance(specs, list) or not all(isinstance(s, dict) for s in specs):
             raise ValueError("--in-spec 需要 JSON 数组")
-        incoming.extend(specs)
+        for spec in specs:
+            spec["note"] = normalize_slot_note(spec.get("note", ""))
+    incoming = [parse_card_spec(x) for x in args.in_cards] + specs
     outgoing = [parse_card_spec(x) for x in args.out]
     if not outgoing or sum(s["qty"] for s in outgoing) != sum(positive(s.get("qty", 1)) for s in incoming):
         raise ValueError("换入换出张数须相等，保持 100 张")
@@ -397,6 +399,7 @@ def set_slot(conn, did, name, status, source, warnings, reason="", *, transit_no
     if not d["is_owner_deck"]:
         raise ValueError("牌友套牌不管理实体状态")
     s = slot(conn, did, name)
+    normalized_note = normalize_slot_note(slot_note) if slot_note is not None else None
     if status == "unowned" and explicit:
         raise VaultError("UNOWNED_DECK_PRINTING", "未持有槽位不能分配印刷版本")
     if source not in {"genuine": ("binder", "new"), "proxy": ("idle_proxy", "proxy_new"),
@@ -417,8 +420,8 @@ def set_slot(conn, did, name, status, source, warnings, reason="", *, transit_no
         printings.clear(conn, (did, s["role"]), name)
         pending = (explicit, s["qty"])
     changes = {"physical_status": status}
-    if slot_note is not None:
-        changes["note"] = slot_note.strip()
+    if normalized_note is not None:
+        changes["note"] = normalized_note
     if collector_number is not None and not explicit:
         changes["collector_number"] = collector_number.strip()
     update(conn, "deck_cards", changes, "deck_id=? AND en_name=?", (did, name))
@@ -501,6 +504,8 @@ def resolve_sources(conn, raw, names, default, owner, *, require_all=False):
     if not isinstance(raw, dict):
         raise ValueError("source-json 需要牌名与来源的对象")
     sources = {resolve(conn, n): source for n, source in raw.items()}
+    if len(sources) != len(raw):
+        raise ValueError("source-json 中多个名称对应同一槽位")
     if sources.keys() - names or any(v not in IMPORT_SOURCES for v in sources.values()):
         raise ValueError("source-json 含无效牌名或来源")
     missing = names - sources.keys()
@@ -618,7 +623,7 @@ def deck_meta(conn, args):
 
 
 def deck_import(conn, args):
-    from .deck_input import apply_metadata
+    from .deck_input import apply_metadata, metadata_classification
     auto = args.deck_id == "auto"
     did = generate_deck_id(conn) if auto else args.deck_id.lower().zfill(2)
     if not DECK_ID_RE.fullmatch(did) or one(conn, "SELECT deck_id FROM decks WHERE deck_id=?", (did,)):
@@ -632,26 +637,43 @@ def deck_import(conn, args):
     if not file.startswith(did+"_"):
         raise ValueError("套牌文件名必须含相同编号")
     owner = args.author == "本人"
-    apply_metadata(conn, args.metadata, [name for name, _, _ in args.list_entries])
-    # Metadata import can expand a front-face name to the official full card name.
-    for record in args.metadata:
-        full = record.get("name") or record["en_name"]
-        front, separator, _ = full.partition(" // ")
-        if separator and not item(conn, "cards", front) and item(conn, "cards", full):
-            for table in ("card_printings", "deck_card_printings", "item_printings"):
-                conn.execute(f"UPDATE {table} SET en_name=? WHERE en_name=?", (full, front))
-    entries = [(register(conn, name), q, head) for name, q, head in args.list_entries]
-    commanders = [resolve(conn, name) for name in args.commander] or [n for n, _, head in entries if head]
-    if not commanders:
-        commanders = [n for n, _, _ in entries[-args.commanders:]]
-    names = {n for n, _, _ in entries}
-    if len(set(commanders)) != len(commanders) or not 1 <= len(commanders) <= 2 or not set(commanders) <= names:
-        raise ValueError("主将必须在牌表内且为一至两张不同的牌")
+    list_names = [n for n, _, _ in args.list_entries]
+
+    def resolve_import(aliases):
+        def import_name(name):
+            return aliases.get(name.strip().casefold(), name)
+
+        # Active catalog rows stay read-only, including when register would fill missing fields.
+        entries = []
+        for raw_name, qty, head in args.list_entries:
+            name = resolve(conn, import_name(raw_name), allow_new=True)
+            if name.casefold() not in aliases:
+                catalog(conn, name)
+            entries.append((name, qty, head))
+        commanders = [resolve(conn, import_name(n)) for n in args.commander] or [n for n, _, head in entries if head]
+        if not commanders:
+            commanders = [n for n, _, _ in entries[-args.commanders:]]
+        names = {n for n, _, _ in entries}
+        if len(set(commanders)) != len(commanders) or not 1 <= len(commanders) <= 2 or not set(commanders) <= names:
+            raise ValueError("主将必须在牌表内且为一至两张不同的牌")
+        slot_notes = {resolve(conn, import_name(name)): value
+                      for name, value in args.raw_slot_notes.items()}
+        if len(slot_notes) != len(args.raw_slot_notes):
+            raise ValueError("slot-notes-json 中多个名称对应同一槽位")
+        if not slot_notes.keys() <= names:
+            raise ValueError("slot-notes-json 含牌表以外的牌名")
+        raw_sources = {import_name(n): source for n, source in args.sources.items()}
+        if len(raw_sources) != len(args.sources):
+            raise ValueError("source-json 中多个名称对应同一槽位")
+        sources = resolve_sources(conn, raw_sources, names, args.default_source, owner)
+        return entries, commanders, slot_notes, sources
+
+    aliases = apply_metadata(conn, args.metadata, list_names, preserve_existing_decks=owner)
+    entries, commanders, slot_notes, sources = resolve_import(aliases)
+    if owner and not all(v == "unowned" for v in sources.values()):
+        aliases = apply_metadata(conn, args.metadata, list_names, preserve_existing_decks=False)
+        entries, commanders, slot_notes, sources = resolve_import(aliases)
     args.commanders = len(commanders)
-    slot_notes = {resolve(conn, key): note for key, note in args.raw_slot_notes.items()}
-    if len(slot_notes) != len(args.raw_slot_notes) or not slot_notes.keys() <= names:
-        raise ValueError("slot-notes-json 包含重复牌名或牌表外的牌名")
-    sources = resolve_sources(conn, args.sources, names, args.default_source, owner)
     position = next_position(conn)
     put(conn, "decks", dict(deck_id=did, title=title, short_name=short, note_filename=note,
         repo_txt_file=file, author=args.author, is_owner_deck=int(owner), num_commanders=args.commanders, colors=args.colors,
@@ -661,9 +683,20 @@ def deck_import(conn, args):
     for name, q, _ in entries:
         quantities[name] = quantities.get(name, 0) + q
     d = deck(conn, did)
+    active_metadata = {}
+    for record in args.metadata:
+        key = (record.get("name") or record["en_name"]).casefold()
+        if key in aliases:
+            active_metadata[aliases[key]] = record
     for name, q in quantities.items():
         role = "commander" if name in commanders else "main"
         c = card(conn, name)
+        if name in active_metadata:
+            record = active_metadata[name]
+            _, category = metadata_classification(record)
+            c["primary_category"] = c["primary_category"] or category
+            identity = normalize_color_identity(record.get("color_identity"))
+            c["color_identity"] = c["color_identity"] or identity
         if hasattr(args, "metadata_snapshot") and (not c["primary_category"] or not c["color_identity"]):
             raise ValueError(f"{name} 尚缺分类或标识色，请检查元数据快照")
         cat = "主将" if role == "commander" else category_for(conn, c)
