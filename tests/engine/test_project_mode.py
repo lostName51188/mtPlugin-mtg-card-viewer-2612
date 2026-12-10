@@ -1206,6 +1206,54 @@ sys.exit(cli.main(sys.argv[1:]))
         self.call("init")
         self.audit()
 
+    def interrupt_first_publication(self):
+        script = """
+import os, sys
+from pathlib import Path
+from card_vault import cli
+
+database = Path(sys.argv[1])
+replace = os.replace
+
+def interrupt(src, dest):
+    if dest == database:
+        os._exit(73)
+    return replace(src, dest)
+
+os.replace = interrupt
+sys.exit(cli.main(sys.argv[2:]))
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(self.database),
+                                 "--repo-dir", str(self.repo), "--agent", "test", "--reason", "故障注入", "init"],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
+        self.assertFalse(self.database.exists())
+        pending = list(self.database.parent.glob("backups/*/pending"))
+        self.assertEqual(len(pending), 1, pending)
+        self.assertTrue(pending[0].is_file())
+        self.assertTrue((self.repo / CONFIG_NAME).is_file())
+        self.assertTrue((self.repo / "deck_lists.py").is_file())
+        self.assertTrue((self.repo / "vault/套牌").is_dir())
+        return pending[0]
+
+    def test_interrupted_first_publication_can_retry(self):
+        pending = self.interrupt_first_publication()
+        self.call("init")
+        self.audit()
+        self.assertFalse(pending.exists())
+        self.assertTrue(pending.parent.is_dir())
+
+    def test_interrupted_first_publication_preserves_external_edit(self):
+        pending = self.interrupt_first_publication()
+        edited = self.repo / "deck_lists.py"
+        content = edited.read_bytes() + b"\n# external edit\n"
+        edited.write_bytes(content)
+        error = self.call("init", ok=False)
+        self.assertIn(f"EXTERNAL_DRIFT 未完成建册 {edited}", error["errors"])
+        self.assertEqual(edited.read_bytes(), content)
+        self.assertFalse(self.database.exists())
+        self.assertTrue(pending.exists())
+
     def test_manifest_v2_and_safe_stale_deletion(self):
         self.call("init")
         did = self.import_deck("--owner")["data"]["deck_id"]
