@@ -925,3 +925,24 @@ for (const kind of ['单卡', '指定印刷']) {
     assert.deepEqual(calls.map(c => c.url.href), [source]);
   });
 }
+
+// 空壳印次：带 lang 但 printed_name 为空。取 data[0] 会把「有中文印次」误当成「有中文」。
+const shell = { printed_name: null, set: 'pl24', collector_number: '7', released_at: '2024-02-08' };
+const solid = { printed_name: '龙袭风暴', set: 'ima', collector_number: '125', released_at: '2017-11-17' };
+const dualFace = { printed_name: null, set: 'tst', collector_number: '1',
+  card_faces: [{ printed_name: '酸液吐息' }, { printed_name: '酸液吞咽' }] };
+
+test('chinese() 跳过空壳印次，取第一条真带中文名的印次', async t => {
+  const { client } = setup(t, url => url.pathname === '/cards/search' ? { data: [shell, solid] } : null);
+  assert.equal((await client.chinese(base.oracle_id, 'zhs'))?.printed_name, '龙袭风暴');
+});
+
+test('chinese() 双面牌：顶层 printed_name 为空时看 card_faces', async t => {
+  const { client } = setup(t, url => url.pathname === '/cards/search' ? { data: [shell, dualFace] } : null);
+  assert.equal((await client.chinese(base.oracle_id, 'zhs'))?.set, 'tst');
+});
+
+test('chinese() 全部是空壳印次时返回 null，交回 lookupChinese 回落 mtgch', async t => {
+  const { client } = setup(t, url => url.pathname === '/cards/search' ? { data: [shell, shell] } : null);
+  assert.equal(await client.chinese(base.oracle_id, 'zhs'), null);
+});
