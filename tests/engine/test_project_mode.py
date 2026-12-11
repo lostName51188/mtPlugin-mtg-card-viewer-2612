@@ -615,11 +615,40 @@ os._exit(0)
             edited.write_bytes(edited.read_bytes() + b"\nsaved after preflight\n")
             return restore
 
-        with patch.object(migrate, "preflight_pending", save_after_preflight):
+        journal = Path(f"{self.database}-journal")
+        self.assertTrue(journal.is_file())
+        before = {}
+
+        def save_after_preflight_and_snapshot(*args):
+            restore = save_after_preflight(*args)
+            before.update(tree(self.repo))
+            return restore
+
+        with patch.object(migrate, "preflight_pending", save_after_preflight_and_snapshot):
             result = self.call("schema", "migrate", "--apply", ok=False)["data"]
         self.assertEqual(result["error_code"], "EXTERNAL_DRIFT")
         self.assertTrue(edited.read_bytes().endswith(b"saved after preflight\n"))
         self.assertTrue(pending.is_file())
+        self.assertEqual(tree(self.repo), before)
+
+    def test_migration_retry_keeps_files_when_other_projection_saved_after_preflight(self):
+        from card_vault import migrate
+        pending = self.interrupt_migration_at_commit("before", spill=True)
+        edited = self.repo / "vault" / "套牌总览.md"
+        original = migrate.preflight_pending
+        before = {}
+
+        def save_after_preflight(*args):
+            plan = original(*args)
+            edited.write_bytes(edited.read_bytes() + b"\nsaved after preflight\n")
+            before.update(tree(self.repo))
+            return plan
+
+        with patch.object(migrate, "preflight_pending", save_after_preflight):
+            result = self.call("schema", "migrate", "--apply", ok=False)["data"]
+        self.assertEqual((result["error_code"], result["path"]), ("EXTERNAL_DRIFT", "docs:套牌总览.md"))
+        self.assertTrue(pending.is_file())
+        self.assertEqual(tree(self.repo), before)
 
     def test_migration_rolls_back_ddl_and_files_on_commit_error(self):
         self.local_project()

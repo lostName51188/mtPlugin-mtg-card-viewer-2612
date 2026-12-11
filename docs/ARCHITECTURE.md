@@ -133,7 +133,9 @@ Python 的 Scryfall 请求拒绝 HTTP 重定向，搜索分页和响应地址使
 2. 将现有主库 `.mtg-vault/vault.sqlite3` 及其 `-journal`、`-wal`、`-shm`（如存在）一起移到别处保存。
 3. 计算回执中 `backup_path` 所指备份的 SHA-256，与 `backup_sha256` 逐字核对。一致后，将这份备份复制到 `.mtg-vault/vault.sqlite3`。
 4. 按 `restore_steps` 复制同批配置备份到项目根目录的 `.mtg-vault.json`，并把列出的投影副本复制回指定位置。
-5. 运行 `schema status` 并核对迁移前的 schema 版本。对恢复后的主库运行 `PRAGMA integrity_check`，确认返回 `ok`。运行 `sync --check` 和 `audit --check-projections` 核对投影。
+5. 运行 `schema status` 并核对迁移前的 schema 版本。对恢复后的主库运行 `PRAGMA integrity_check`，确认返回 `ok`。当前 schema 的库再运行 `sync --check` 和 `audit --check-projections` 核对投影；`3-local` 等旧版本库这两条命令会返回 `UNSUPPORTED_SCHEMA`，改为把恢复的配置和投影与同批备份副本逐文件比对。
+
+迁移重试在写锁内先用私有副本预检，打开原库前再整体复核全部待恢复文件和已登记投影，覆盖每份文件前逐个核对；复核完成到打开原库之间、核对与覆盖之间的毫秒级窗口里恰好有人保存同一文件，不做保护。
 
 重跑提示已迁移或已修复配置时，若有迁移前备份，回执列出时间戳最新的备份路径、可读取时的 SHA-256，以及同批配置和投影副本的恢复步骤。
 
