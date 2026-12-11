@@ -680,11 +680,32 @@ def import_list_printings(conn, did, args, entries, commanders):
                 pkey = tuple(row[k] for k in printings.ATTRS)
                 counts[pkey] = counts.get(pkey, 0) + row["qty"]
             inherited[slot_key] = counts
+        counts = inherited[slot_key]
         pkey = tuple(attrs[k] for k in printings.ATTRS)
-        covered = min(qty, inherited[slot_key].get(pkey, 0))
-        if covered:
-            inherited[slot_key][pkey] -= covered
-        needed = qty - covered
+        needed = qty
+        if counts.get(pkey, 0):
+            covered = min(needed, counts[pkey])
+            counts[pkey] -= covered
+            needed -= covered
+        if needed > 0:
+            for row_key, avail in counts.items():
+                if avail <= 0:
+                    continue
+                r_set, r_cn, r_lang, r_finish = row_key
+                if r_set != attrs["set_code"] or r_cn != attrs["collector_number"]:
+                    continue
+                if attrs["lang"] and r_lang != attrs["lang"]:
+                    continue
+                if attrs["finish"]:
+                    if r_finish != attrs["finish"]:
+                        continue
+                elif r_finish not in ("", "nonfoil"):
+                    continue
+                covered = min(needed, avail)
+                counts[row_key] -= covered
+                needed -= covered
+                if needed <= 0:
+                    break
         if needed <= 0:
             continue
         room = printings.capacity(conn, ref, name) - sum(r["qty"] for r in printings.allocations(conn, ref, name))
