@@ -84,7 +84,7 @@ summary { font-weight:650 }
 #close { position:absolute; right:6px; top:6px }
 @media(max-width:350px) { .hero { gap:8px; grid-template-columns:minmax(0,38%) minmax(0,1fr) } .panel:not(.rulings-box) { padding:8px } }
 
-#conflict { background:#8c2028; color:white; padding:0.7rem; font-weight:bold; }
+#conflict, .server-offline { background:#8c2028; color:white; padding:0.7rem; font-weight:bold; }
 #paste textarea { display:block; width:100%; margin:0.5rem 0; }
 
 .printing-detail { display: block; margin-top: .2em; font-size: .9em; }
@@ -95,3 +95,7 @@ summary { font-weight:650 }
   background:var(--cv-panel); border:1px solid var(--cv-line); border-radius:12px; color:var(--cv-ink);
 }
 .singleton-dormant button { color:var(--cv-accent) }
+.nav-tabs { display:inline-flex; flex:none; align-items:stretch; border:1px solid var(--cv-line); border-radius:7px; padding:2px; background:var(--cv-row); gap:2px }
+.nav-tab { display:inline-flex; align-items:center; justify-content:center; min-width:3.2em; padding:3px 7px; border-radius:5px; font-weight:600; font-size:.82rem; line-height:1.35; text-decoration:none; white-space:nowrap; color:var(--cv-muted); background:transparent; border:1px solid transparent }
+a.nav-tab:hover { color:var(--cv-accent); background:var(--cv-select) }
+.nav-tab[aria-current=page] { color:var(--cv-accent); background:var(--cv-panel); border-color:var(--cv-line); cursor:default }

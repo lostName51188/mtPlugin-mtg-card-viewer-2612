@@ -4,10 +4,10 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
-export function openClient(t, {env = {}, cwd, entry = new URL('../../plugins/mtg-card-viewer/server/mcp_server.mjs',import.meta.url), roots} = {}) {
+export function openClient(t, {env = {}, cwd, entry = new URL('../../plugins/mtg-card-viewer/server/mcp_server.mjs',import.meta.url), roots, preload = '', expectedExit = 0} = {}) {
   const opts = { ...process.env, WORKBUDDY_WORKSPACE_DIR:'', MTG_WORKBUDDY_REPO_DIR:'', ...env };
   const offline = "globalThis.fetch = async () => { throw Error('外部网络已在测试中禁用'); };";
-  const proc = spawn(process.execPath,['--import','data:text/javascript,' + encodeURIComponent(offline),fileURLToPath(entry)],{cwd,env:opts,stdio:'pipe'});
+  const proc = spawn(process.execPath,['--import','data:text/javascript,' + encodeURIComponent(offline + "\n" + preload),fileURLToPath(entry)],{cwd,env:opts,stdio:'pipe'});
   let serial = 0, stderr = '';
   const pending = new Map(), noise = [];
   const exit = once(proc,'exit');
@@ -17,7 +17,7 @@ export function openClient(t, {env = {}, cwd, entry = new URL('../../plugins/mtg
     let msg;
     try { msg = JSON.parse(line); } catch { noise.push(line); return; }
     if (msg.jsonrpc !== '2.0') { noise.push(line); return; }
-    if (msg.method === 'roots/list') return send({id:msg.id,result:{roots:roots || []}});
+    if (msg.method === 'roots/list') return send({id:msg.id,result:{roots: typeof roots === 'function' ? roots() : roots || []}});
     const cb = pending.get(msg.id);
     if (cb) { pending.delete(msg.id); cb(msg); } else noise.push(line);
   });
@@ -32,10 +32,10 @@ export function openClient(t, {env = {}, cwd, entry = new URL('../../plugins/mtg
   t.after(async()=>{
     proc.stdin.end();
     const kill = setTimeout(()=>proc.kill(),4000);
-    try { const [code] = await exit; assert.equal(code,0,stderr); assert.deepEqual(noise,[]); }
+    try { const [code] = await exit; assert.equal(code,expectedExit,stderr); assert.deepEqual(noise,[]); }
     finally { clearTimeout(kill); }
   });
-  return { rpc,send,init:async(version='2024-11-05')=>{
+  return { rpc,send,proc,exit,init:async(version='2024-11-05')=>{
     const response = await rpc('initialize',{protocolVersion:version,capabilities:roots ? {roots:{}} : {},clientInfo:{name:'offline-test',version:'1'}});
     send({method:'notifications/initialized'});
     return response.result;

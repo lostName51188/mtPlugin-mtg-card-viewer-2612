@@ -152,11 +152,11 @@ export async function buildWriteCommandPrefixes(repoDir, python = detectPython()
 }
 
 export class VaultClient {
-  constructor(repoDir, { cliCommand = null, isInitializedFn = null, python = cliCommand ? null : detectPython(), execute = run } = {}) {
+  constructor(repoDir, { cliCommand = null, isInitializedFn = null, python, execute = run } = {}) {
     this.repoDir = repoDir;
     this.cliCommand = cliCommand;
     this.isInitializedFn = isInitializedFn;
-    this.python = python;
+    this.pythonRunner = python;
     this.execute = execute;
     this.active = 0;
     this.queue = [];
@@ -169,6 +169,13 @@ export class VaultClient {
     this.errorCode = '';
     this.version = 0;
   }
+
+  get python() {
+    if (this.pythonRunner === undefined) this.pythonRunner = this.cliCommand ? null : detectPython();
+    return this.pythonRunner;
+  }
+
+  set python(value) { this.pythonRunner = value; }
 
   checkInitialized() {
     return this.isInitializedFn ? Boolean(this.isInitializedFn()) : isInitialized(this.repoDir);
