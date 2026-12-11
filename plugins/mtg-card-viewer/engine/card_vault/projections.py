@@ -413,7 +413,7 @@ def disk(path):
     return path.read_bytes() if path.exists() else None
 
 
-def changes(conn, paths, outputs, force=False, check=False, check_unrendered=True):
+def changes(conn, paths, outputs, force=False, check=False, check_unrendered=True, *, read_file=disk):
     result = {}
     issues = []
     tracked = db.load_state(conn, paths)
@@ -422,7 +422,7 @@ def changes(conn, paths, outputs, force=False, check=False, check_unrendered=Tru
         key = db.state_key(path, paths).casefold()
         if seen.setdefault(key, path) != path:
             raise ValueError(f"投影文件名冲突 {path}")
-        actual = disk(path)
+        actual = read_file(path)
         drift = digest(actual) != tracked.get(path)
         if drift:
             issues.append({"code": "EXTERNAL_DRIFT", "path": str(path)})
@@ -432,7 +432,7 @@ def changes(conn, paths, outputs, force=False, check=False, check_unrendered=Tru
                 issues.append({"code": "PROJECTION_DIFF", "path": str(path)})
     if check and check_unrendered:
         for path in tracked.keys() - outputs.keys():
-            if digest(disk(path)) != tracked[path]:
+            if digest(read_file(path)) != tracked[path]:
                 issues.append({"code": "EXTERNAL_DRIFT", "path": str(path)})
     if issues and not (force or check):
         raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(Path(issues[0]["path"]), paths))

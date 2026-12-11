@@ -67,3 +67,9 @@ test('仅安全外链及根目录内的单一战术文件可用', async t => {
   await writeFile(join(dir,'demo.guide.json'),'{"secret":true}');
   for (const file of ['../other.txt','demo.txt','demo.guide.json']) assert.deepEqual(await withTacticsFile(dir,file,(_,read)=>read()),{});
 });
+
+test('攻略用旧牌库译名和正面别名可识别为同一张套牌牌', () => {
+  const item = card('Front // Back', { zh_name:'新版正面 // 新版背面', vault_zh_name:'旧版正面 // 旧版背面' });
+  const ctx = tokenContext([item]);
+  assert.deepEqual(hits(tokenizeRichText('旧版正面 // 旧版背面，再用旧版正面或新版正面。',ctx)), Array(3).fill(item.en_name));
+});

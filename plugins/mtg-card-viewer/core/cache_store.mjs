@@ -30,6 +30,14 @@ function readJson(path) {
 
 export const cacheDirectory = () => process.env.WORKBUDDY_MTG_CACHE_DIR || join(homedir(), '.local/share/workbuddy-mtg-card-viewer-cache');
 
+// Exact English names take precedence. A front face can identify just one full name.
+export function readCachedCard(store, name) {
+  const exact = store.readCard(name);
+  if (exact || name.includes(' // ')) return exact;
+  const full = store.fullNameByFront?.get(name.toLowerCase());
+  return full ? store.readCard(full) : null;
+}
+
 export class CacheStore {
   constructor(dir = cacheDirectory(),
     imageLimit = 500 * 1024 * 1024) {
@@ -90,7 +98,11 @@ export class CacheStore {
     if (!record?.card?.en_name || !validId(record.card.id)) return;
     this.imageUrlById.set(record.card.id, record.images);
     const { en_name, zh_name, color_identity, is_game_changer } = record.card;
-    if (en_name.includes(' // ')) this.fullNameByFront.set(en_name.split(' // ')[0].toLowerCase(), en_name);
+    if (en_name.includes(' // ')) {
+      const key = en_name.split(' // ')[0].toLowerCase();
+      if (!this.fullNameByFront.has(key)) this.fullNameByFront.set(key, en_name);
+      else if (this.fullNameByFront.get(key)?.toLowerCase() !== en_name.toLowerCase()) this.fullNameByFront.set(key, null);
+    }
     const previous = this.metaByName.get(en_name.toLowerCase());
     if (previous && previous.id !== record.card.id) this.imageUrlById.delete(previous.id);
     if (!previous || previous.id !== record.card.id || previous.zh_name !== zh_name ||
@@ -113,7 +125,9 @@ export class CacheStore {
     const dir = join(this.dir, 'cards');
     if (statSync(dir, { throwIfNoEntry: false })) {
       for (const file of readdirSync(dir)) {
-        if (file.endsWith('.json')) this.register(readJson(join(dir, file)));
+        if (!file.endsWith('.json')) continue;
+        try { this.register(readJson(join(dir, file))); }
+        catch { /* Skip unreadable card cache files on startup. */ }
       }
     }
     this.scanned = true;

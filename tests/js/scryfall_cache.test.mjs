@@ -24,14 +24,245 @@ function setup(t, respond, limit, options = {}) {
     const url = new URL(input);
     calls.push({url, options, time:performance.now()});
     assert.equal(options.headers['User-Agent'],USER_AGENT);
-    if (url.hostname !== 'images.mtgch.com') assert.equal(options.headers.Accept,'application/json');
+    if (['images.mtgch.com', 'cards.scryfall.io'].includes(url.hostname)) {
+      assert.deepEqual(options.headers, { 'User-Agent': USER_AGENT });
+      assert.equal(options.redirect, 'error');
+    } else assert.equal(options.headers.Accept,'application/json');
     assert.ok(options.signal instanceof AbortSignal);
     const result = await respond(url,options);
     if (result instanceof Response) return result;
     return result ? Response.json(result) : new Response(null,{status:404});
   };
-  return {dir,store,calls,client:new ScryfallClient(store,{fetchImpl,mtgchMinIntervalMs:0,...options})};
+  return {dir,store,calls,client:new ScryfallClient(store,{fetchImpl,mtgchMinIntervalMs:0,
+    scryfallIntervalMs:1,scryfallSlowIntervalMs:1,...options})};
 }
+
+const apiOrigin = 'https://api.scryfall.com';
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+const rateLimited = { status: 429, code: 'SCRYFALL_RATE_LIMITED',
+  message: 'Scryfall 请求过于频繁，请稍后重试（HTTP 429）' };
+
+test('Scryfall 默认间隔和图片并发数', t => {
+  const client = new ScryfallClient(setup(t, assert.fail).store);
+  assert.deepEqual([client.scryfallSlowIntervalMs, client.scryfallIntervalMs, client.scryfallMaxImages], [500, 100, 6]);
+});
+
+test('慢端点按实际发包打点，等待慢端点的间隔时普通端点仍可启动', async t => {
+  const starts = [];
+  let normalJob;
+  const { client, calls } = setup(t, url => {
+    starts.push({ path: url.pathname, all: client.lastStart, slow: client.lastSlowStart });
+    if (url.pathname === '/cards/random') normalJob = client.json('/cards/tst/7');
+    return {};
+  }, undefined, { scryfallIntervalMs: 4, scryfallSlowIntervalMs: 120 });
+  const gate = deferred();
+  client.turn = gate.promise;
+  const slowPaths = ['/cards/random', '/cards/named', '/cards/search', '/cards/collection'];
+  const jobs = slowPaths.map(path => client.json(path));
+  await new Promise(resolve => setTimeout(resolve, 130)); // First slow request is waiting in the general queue.
+  gate.resolve();
+  await Promise.all([...jobs, jobs[0].then(() => normalJob)]);
+  assert.deepEqual(starts.map(s => s.path), [slowPaths[0], '/cards/tst/7', ...slowPaths.slice(1)]);
+  const slow = starts.filter(s => slowPaths.includes(s.path));
+  const slowCalls = calls.filter(c => slowPaths.includes(c.url.pathname));
+  for (const [i, start] of slow.entries()) {
+    assert.equal(start.slow, start.all);
+    if (i) {
+      assert.ok(start.slow - slow[i - 1].slow >= 120);
+      assert.ok(slowCalls[i].time - slowCalls[i - 1].time >= 115);
+    }
+  }
+  for (let i = 1; i < starts.length; i++) {
+    assert.ok(starts[i].all - starts[i - 1].all >= 4);
+    assert.ok(calls[i].time >= starts[i].all);
+  }
+  for (const url of [apiOrigin + '/cards/search/extra', apiOrigin + '/cards/named/rulings',
+    'https://example.test/cards/search']) {
+    await client.request(url);
+    assert.equal(client.lastSlowStart, slow.at(-1).slow);
+  }
+});
+
+test('取消排队前及等待中的 API 请求均保留上次发包时间', async t => {
+  const { client, calls } = setup(t, () => ({}));
+  await client.json('/cards/random');
+  const stamps = [client.lastStart, client.lastSlowStart];
+  const gate = deferred();
+  client.turn = gate.promise;
+  const controller = new AbortController();
+  const options = { signal: controller.signal };
+  const jobs = ['/cards/tst/1', '/cards/search'].map(path => client.json(path, options));
+  await nextTurn();
+  controller.abort();
+  gate.resolve();
+  await Promise.all(jobs.map(job => assert.rejects(job, { name: 'AbortError' })));
+  await assert.rejects(client.json('/cards/random', options), { name: 'AbortError' });
+  assert.deepEqual([client.lastStart, client.lastSlowStart], stamps);
+  assert.equal(calls.length, 1);
+});
+
+test('Scryfall 429 接受整数秒和 HTTP-date，缺省 30 秒并夹紧至 5 至 120 秒', async t => {
+  let now = 1800000000000;
+  t.mock.method(Date, 'now', () => now);
+  for (const [value, seconds] of [['17', 17], [new Date(now + 41000).toUTCString(), 41],
+    [null, 30], ['invalid', 30], ['0', 5], ['999', 120]]) {
+    const { client, calls } = setup(t, () => new Response(null, {
+      status: 429, headers: value === null ? {} : { 'Retry-After': value },
+    }));
+    await assert.rejects(client.json('/cards/random'), rateLimited);
+    assert.equal(client.scryfallCooldownUntil, now + seconds * 1000);
+    await assert.rejects(client.json('/cards/tst/1'), rateLimited);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('429 拦下已经排队的快慢请求，冷却到期后两个队列继续工作', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const reply = deferred();
+  const { client, calls } = setup(t, () => calls.length === 1 ? reply.promise : {});
+  const first = client.json('/cards/named');
+  await nextTurn();
+  const stamps = [client.lastStart, client.lastSlowStart];
+  const gate = deferred();
+  client.turn = gate.promise;
+  const queued = ['/cards/tst/1', '/cards/collection'].map(path => client.json(path));
+  reply.resolve(new Response(null, { status: 429 }));
+  await assert.rejects(first, rateLimited);
+  gate.resolve();
+  await Promise.all(queued.map(job => assert.rejects(job, rateLimited)));
+  assert.deepEqual([client.lastStart, client.lastSlowStart], stamps);
+  assert.equal(calls.length, 1);
+  now = client.scryfallCooldownUntil;
+  await Promise.all([client.json('/cards/tst/1'), client.json('/cards/collection')]);
+  assert.equal(calls.length, 3);
+});
+
+test('较晚收到的 429 保留较长的冷却期限', async t => {
+  const now = 1800000000000;
+  t.mock.method(Date, 'now', () => now);
+  const late = deferred();
+  const { client } = setup(t, url => url.pathname.endsWith('/1') ? late.promise :
+    new Response(null, { status: 429, headers: { 'Retry-After': '90' } }));
+  const first = client.json('/cards/tst/1');
+  await assert.rejects(client.json('/cards/tst/2'), rateLimited);
+  late.resolve(new Response(null, { status: 429, headers: { 'Retry-After': '5' } }));
+  await assert.rejects(first, rateLimited);
+  assert.equal(client.scryfallCooldownUntil, now + 90000);
+});
+
+test('首批 collection 遇 429 立即终止，印次查询只为简中写短期退避', async t => {
+  const { client, store, calls } = setup(t, () => new Response(null, { status: 429 }));
+  const batches = t.mock.method(client, 'json');
+  await assert.rejects(client.prefetchCollection(Array.from({ length: 76 }, (_, i) => 'Card ' + i)), rateLimited);
+  assert.equal(batches.mock.callCount(), 1);
+  for (const lang of ['en', '', 'zhs']) {
+    const key = printingKey('tst', '7', lang);
+    if (lang === 'zhs') store.writePrinting(key, { status: 'not_found', savedAt: Date.now() - DAY });
+    const load = client.getPrintingImage('tst', '7', lang);
+    if (lang === 'zhs') {
+      assert.equal(await load, null);
+      const record = store.readPrinting(key);
+      assert.equal(record.status, 'unavailable');
+      assert.ok(record.zhRetryAt > Date.now());
+    } else {
+      await assert.rejects(load, rateLimited);
+      assert.equal(store.readPrinting(key), undefined);
+    }
+  }
+  assert.equal(calls.length, 1);
+});
+
+test('Scryfall 图片读流限并发，取消等待者后下一位能接手槽位', async t => {
+  const bodies = [];
+  const { client, calls } = setup(t, url => url.origin === apiOrigin ? {} : new Response(new ReadableStream({
+    start(controller) { bodies.push(controller); },
+  })), undefined, { scryfallMaxImages: 2 });
+  const url = new URL(uris('image').normal);
+  const controller = new AbortController();
+  const first = client.downloadImage(url);
+  const second = client.downloadImage(url);
+  const cancelled = client.downloadImage(url, controller.signal);
+  const last = client.downloadImage(url);
+  controller.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.equal(bodies.length, 2);
+  assert.equal(client.lastStart, -Infinity);
+  await client.json('/cards/named');
+  client.scryfallCooldownUntil = Date.now() + 30000;
+  const otherHost = client.downloadImage(new URL(sourceImage));
+  assert.equal(bodies.length, 3);
+  const finish = body => { body.enqueue(jpeg); body.close(); };
+  finish(bodies[0]);
+  await first;
+  await nextTurn();
+  assert.equal(bodies.length, 4);
+  for (const body of bodies.slice(1)) finish(body);
+  assert.deepEqual(await Promise.all([second, last, otherHost]), [jpeg, jpeg, jpeg]);
+  assert.equal(calls.filter(c => c.url.origin === url.origin).length, 3);
+});
+
+test('图片 404 等响应体取消完成后才归还槽位', async t => {
+  const gate = deferred();
+  let cancelStarted = false;
+  const { client, calls } = setup(t, url => {
+    if (url.pathname.endsWith('/missing.jpg')) return new Response(new ReadableStream({
+      cancel() { cancelStarted = true; return gate.promise; },
+    }), { status:404 });
+    return new Response(jpeg);
+  }, undefined, { scryfallMaxImages:1 });
+  const first = client.downloadImage(new URL(uris('missing').normal));
+  const next = client.downloadImage(new URL(uris('next').normal));
+  await nextTurn();
+  assert.equal(cancelStarted, true);
+  assert.equal(calls.length, 1);
+  gate.resolve();
+  assert.deepEqual(await Promise.all([first, next]), [null, jpeg]);
+  assert.equal(calls.length, 2);
+});
+
+test('图片 404 的响应体取消失败仍返回 null，并将槽位交给下一请求', async t => {
+  const { client, calls } = setup(t, url => {
+    if (url.pathname.endsWith('/missing.jpg')) return new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError('terminated')); },
+    }), { status:404 });
+    return new Response(jpeg);
+  }, undefined, { scryfallMaxImages:1 });
+  const first = client.downloadImage(new URL(uris('missing').normal));
+  const next = client.downloadImage(new URL(uris('next').normal));
+  assert.deepEqual(await Promise.all([first, next]), [null, jpeg]);
+  assert.equal(calls.length, 2);
+});
+
+test('槽位已交接但下载尚未启动时取消，由新持有者继续交接', async t => {
+  const gate = deferred();
+  const { client, calls } = setup(t, async url => {
+    if (url.pathname.endsWith('/first.jpg')) await gate.promise;
+    return new Response(jpeg);
+  }, undefined, { scryfallMaxImages: 1 });
+  const download = (name, signal) => client.downloadImage(new URL(uris(name).normal), signal);
+  const first = download('first');
+  const controller = new AbortController();
+  const any = t.mock.method(AbortSignal, 'any');
+  const cancelled = download('cancelled', controller.signal);
+  const waiterSignal = any.mock.calls[0].result;
+  const remove = waiterSignal.removeEventListener.bind(waiterSignal);
+  t.mock.method(waiterSignal, 'removeEventListener', (...args) => {
+    remove(...args);
+    queueMicrotask(() => controller.abort());
+  });
+  const last = download('last');
+  gate.resolve();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.deepEqual(await Promise.all([first, last]), [jpeg, jpeg]);
+  assert.deepEqual(calls.map(c => c.url.href), [uris('first').normal, uris('last').normal]);
+});
 
 test('named 精确失败后 fuzzy；按最近发行查简中，中文别名与图片持久化', async t => {
   const {client,store,calls,dir} = setup(t,url => {
@@ -53,7 +284,6 @@ test('named 精确失败后 fuzzy；按最近发行查简中，中文别名与�
   assert.deepEqual(await client.getCardDetails('Sol Ring'),card);
   assert.equal(calls.length,3);
   assert.equal(store.aliases['阳光戒'],'Sol Ring');
-  assert.ok(calls[1].time-calls[0].time >= 99);
   const bytes = await client.getCardImage(id,0,'zh');
   const cold = new ScryfallClient(new CacheStore(dir),{fetchImpl:assert.fail});
   assert.deepEqual(await cold.getCardImage(id,0,'zh'),bytes);
@@ -584,10 +814,14 @@ test('429 秒数、HTTP-date、默认值与上下限，冷却期间不发请求'
     ['n/a',15], ['0',1], ['1000',60]]) {
     const { client, calls } = setup(t, () => new Response(null, { status: 429, headers: { 'Retry-After': value } }));
     const before = Date.now();
-    assert.equal((await client.mtgchRequest('result', {})).outcome, 'unavailable');
+    const limited = { outcome: 'unavailable', rateLimited: true };
+    const first = client.mtgchRequest('result', {});
+    const queued = client.mtgchRequest('result', {});
+    assert.deepEqual(await first, limited);
+    assert.deepEqual(await queued, limited);
     const ms = client.mtgchCooldownUntil - before;
     assert.ok(ms >= seconds * 1000 - 1100 && ms <= seconds * 1000 + 100);
-    assert.equal((await client.mtgchRequest('result', {})).outcome, 'unavailable');
+    assert.deepEqual(await client.mtgchRequest('result', {}), limited);
     assert.equal(calls.length, 1);
   }
 });
@@ -598,7 +832,7 @@ test('mtgch 独立队列限制等待时间，超时的排队请求不会再发�
     undefined, { mtgchMaxQueueWaitMs: 25, mtgchMinIntervalMs: 1 });
   const first = client.mtgchRequest('result', {});
   const next = await client.mtgchRequest('card', {});
-  assert.equal(next.outcome, 'unavailable');
+  assert.deepEqual(next, { outcome: 'unavailable' });
   release({ items: [] });
   await first;
   await client.mtgchTurn;
@@ -650,7 +884,7 @@ test('指定简中版本的临时错误保留英文图并退避，默认印刷�
     const start = Date.now();
     const load = () => client.getPrintingImage('tst', '7', 'zhs');
     const result = await load();
-    if (stage === 'default') assert.equal(result, null);
+    if (['default', 'scryfall'].includes(stage)) assert.equal(result, null);
     else assert.equal(result.fallback, true);
     assertRetry(store.readPrinting(printingKey('tst', '7', 'zhs')), 'zhPrintingVersion', start);
     if (['scryfall', 'disabled'].includes(stage)) assert.ok(calls.every(c => c.url.hostname !== 'mtgch.com'));
@@ -1078,4 +1312,543 @@ test('空壳中毒缓存自愈遇到 mtgch 临时故障时写入十分钟退避'
   const count = calls.length;
   await client.getCardDetails(base.name);
   assert.equal(calls.length, count);
+});
+
+function seedEnglish(store, names) {
+  return names.map((en_name, i) => {
+    const oid = '00000000-abcd-1234-5678-' + String(i + 1).padStart(12, '0');
+    const record = { savedAt: Date.now(), zhChecked: false, images: { en: [], zh: [] },
+      card: { id: oid, oracle_id: oid, en_name, faces: [{ name: en_name }] } };
+    store.writeCard(record);
+    return record;
+  });
+}
+
+test('批量简中命中立即写盘，空壳优先核查印次，预算外无简中下一轮直查 mtgch / 繁中', async t => {
+  const names = ['Hit', 'Missing', 'Shell', 'Traditional', 'Reversible'];
+  const { client, store, calls } = setup(t, url => {
+    const q = url.searchParams.get('q');
+    if (url.searchParams.get('unique') === 'cards') {
+      assert.equal(q, '(' + records.slice(0, 4).map(r => 'oracleid:' + r.card.id).join(' OR ') + ') lang:zhs');
+      return { data: [
+        { ...translated, lang:'zhs', oracle_id: records[0].card.id.toUpperCase() },
+        { ...shell, lang:'zhs', oracle_id: records[2].card.id },
+        { ...translated, lang:'zht', oracle_id: records[1].card.id },
+      ] };
+    }
+    if (q.endsWith('lang:zhs')) {
+      assert.equal(q, 'oracleid:' + records[2].card.id + ' lang:zhs');
+      return { data: [shell] };
+    }
+    if (url.hostname === 'mtgch.com') {
+      if (q.endsWith(records[3].card.id)) return null;
+      return { items: [{ ...mtgchItem, oracle_id:q.slice('oracle_id:'.length) }] };
+    }
+    assert.ok(q.endsWith('lang:zht'));
+    return { data: [{ ...translated, printed_name:'繁體名' }] };
+  });
+  const records = seedEnglish(store, names);
+  delete records.at(-1).card.oracle_id;
+  store.writeCard(records.at(-1));
+  const first = await client.prefetchChinese(names, { maxFallbackCards:1 });
+  assert.deepEqual(first, { attempted:new Set(['hit','missing','shell','traditional']), resolved:new Set(['hit','shell']),
+    deferredByBudget:new Set(['missing','traditional']), yielded:new Set(), rateLimited:new Set(), failed:new Set() });
+  assert.equal(store.readCard('Hit').card.zh_name, translated.printed_name);
+  assert.equal(store.readCard('Shell').card.zh_source, 'mtgch');
+  assert.equal(client.batchZhsCache.get(records[1].card.id).state, 'no_zhs');
+  const next = await client.prefetchChinese(names);
+  assert.deepEqual(next.resolved, new Set(['missing','traditional']));
+  assert.equal(store.readCard('Traditional').card.zh_name, '繁體名');
+  assert.equal(calls.filter(c => c.url.searchParams.get('unique') === 'cards').length, 1);
+  assert.equal(client.batchZhsCache.size, 0);
+  assert.equal(store.readCard('Reversible').zhChecked, false);
+});
+
+test('简中批查还有下一页时，未出现的 Oracle ID 仍按印次查简中', async t => {
+  const {client, store, calls} = setup(t, url => {
+    if (url.searchParams.get('unique') === 'cards') {
+      return {data:[{...translated,lang:'zhs',oracle_id:first.card.id}],has_more:true};
+    }
+    assert.equal(client.batchZhsCache.has(second.card.id),false);
+    return {data:[translated]};
+  });
+  const names = ['First','Second'];
+  const [first,second] = seedEnglish(store,names);
+  assert.deepEqual((await client.prefetchChinese(names)).resolved,new Set(['first','second']));
+  assert.equal(calls.length,2);
+  const {url} = calls.at(-1);
+  assert.equal(url.searchParams.get('unique'),'prints');
+  assert.equal(url.searchParams.get('q'),'oracleid:' + second.card.id + ' lang:zhs');
+  assert.equal(store.readCard('Second').card.zh_name,translated.printed_name);
+});
+
+test('批查未命中的十分钟缓存到期后重新从阶段一取简中', async t => {
+  let now = Date.now();
+  t.mock.method(Date,'now',() => now);
+  const {client, store, calls} = setup(t, () => calls.length === 1 ? null
+    : {data:[{...translated,lang:'zhs',oracle_id:record.card.id}]});
+  const [record] = seedEnglish(store,['First']);
+  const run = () => client.prefetchChinese(['First'],{maxFallbackCards:0});
+  await run();
+  now += 599999; await run();
+  assert.equal(calls.length,1);
+  now++;
+  assert.deepEqual((await run()).resolved,new Set(['first']));
+  assert.deepEqual(calls.map(({url}) => url.searchParams.get('unique')),['cards','cards']);
+  assert.equal(store.readCard('First').card.zh_name,translated.printed_name);
+});
+
+test('128 张中文批次每包至多 16 个且不超长，404 缓存让下轮接续回退预算', async t => {
+  const { client, store, calls } = setup(t, () => null);
+  const names = Array.from({ length:130 }, (_, i) => 'Card ' + i);
+  seedEnglish(store, names);
+  client.lookupChinese = async (_, opts) => {
+    assert.equal(opts.skipZhs, true);
+    return { zh:translated, source:'scryfall' };
+  };
+  const first = await client.prefetchChinese(names);
+  assert.equal(first.attempted.size, 128);
+  assert.equal(first.resolved.size, 16);
+  assert.equal(first.deferredByBudget.size, 112);
+  assert.equal(calls.length, 8);
+  for (const {url} of calls) {
+    const q = url.searchParams.get('q');
+    assert.ok(q.length <= 900);
+    assert.equal(q.match(/oracleid:/g).length, 16);
+  }
+  const next = await client.prefetchChinese(names.slice(0,128));
+  assert.equal(next.resolved.size, 16);
+  assert.equal(calls.length, 8);
+});
+
+test('中文预热作业串行，按正面和全名去重，作业异常后可继续', async t => {
+  const gate = deferred(), started = deferred();
+  const { client, store, calls } = setup(t, () => { started.resolve(); return gate.promise; });
+  const [r] = seedEnglish(store, ['Front // Back']);
+  client.chineseInFlight.add(r.card.id);
+  assert.deepEqual((await client.prefetchChinese(['Front'])).yielded, new Set(['front']));
+  client.chineseInFlight.clear();
+  for (const name of ['front','front // back']) for (const refresh of ['true','false']) {
+    client.pending.set(name + ':' + refresh, Promise.resolve());
+    assert.deepEqual((await client.prefetchChinese(['Front // Back'])).yielded, new Set(['front // back']));
+    client.pending.clear();
+  }
+  client.chinesePrefetchTurn = Promise.reject(new Error('previous job'));
+  const first = client.prefetchChinese(['Front','Front // Back']);
+  await started.promise;
+  const second = client.prefetchChinese(['Front']);
+  assert.equal(client.chineseInFlight.size, 1);
+  gate.resolve({ data:[{ ...translated, lang:'zhs', oracle_id:r.card.id }] });
+  assert.deepEqual((await first).resolved, new Set(['front','front // back']));
+  assert.equal((await second).attempted.size, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(client.chineseInFlight.size, 0);
+});
+
+for (const stage of [1,2]) test('阶段 ' + stage + ' 在请求前取序号，旧响应无法覆盖并发强刷', async t => {
+  const background = deferred(), started = deferred();
+  const { client, store } = setup(t, url => {
+    if (url.pathname === '/cards/named') return { ...base, id:r.card.id, oracle_id:r.card.id, name:r.card.en_name };
+    if (url.searchParams.get('unique') === 'cards') {
+      if (stage === 2) return null;
+      started.resolve();
+      return background.promise;
+    }
+    if (url.hostname === 'mtgch.com') { started.resolve(); return background.promise; }
+    return { data:[{ ...translated, printed_name:'前台强刷' }] };
+  });
+  const [r] = seedEnglish(store, ['Front // Back']);
+  const job = client.prefetchChinese(['Front']);
+  await started.promise;
+  const seq = client.cardOpSeq;
+  assert.ok(seq > 0);
+  const foreground = await client.getCardDetails('Front', { refresh:true });
+  assert.equal(foreground.zh_name, '前台强刷');
+  assert.ok(client.cardCommittedSeq.get('front // back') > seq);
+  if (stage === 1) background.resolve({ data:[{ ...translated, lang:'zhs', oracle_id:r.card.id }] });
+  else background.resolve({ items:[{ ...mtgchItem, oracle_id:r.card.id }] });
+  await job;
+  assert.equal(store.readCard('Front // Back').card.zh_name, '前台强刷');
+  assert.ok(!store.aliases[translated.printed_name]);
+});
+
+for (const guard of ['savedAt','pending','sequence','needsChinese']) test('同牌晚到写回单独受 ' + guard + ' 保护', async t => {
+  const gate = deferred(), started = deferred();
+  const { client, store } = setup(t, () => { started.resolve(); return gate.promise; });
+  const [record] = seedEnglish(store, ['Front // Back']);
+  const job = client.prefetchChinese(['Front']);
+  await started.promise;
+  if (guard === 'pending') client.pending.set('front:true', Promise.resolve());
+  if (guard === 'savedAt') store.writeCard({ ...record, savedAt: record.savedAt + 1 });
+  if (guard === 'sequence') client.commitCard(record, ++client.cardOpSeq);
+  if (guard === 'needsChinese') {
+    store.writeCard({ ...record, zhChecked:true, zhCheckedVersion:2 });
+    assert.equal(client.needsChinese(store.readCard(record.card.en_name)),false);
+  }
+  const before = store.readCard(record.card.en_name);
+  gate.resolve({ data:[{ ...translated, lang:'zhs', oracle_id:record.card.id }] });
+  assert.deepEqual((await job).yielded, new Set(['front']));
+  assert.deepEqual(store.readCard(record.card.en_name), before);
+});
+
+for (const stage of [1,2]) test('阶段 ' + stage + ' 遇 429 立即停止，并返回未解决牌名集合', async t => {
+  const { client, store, calls } = setup(t, url => {
+    if (stage === 2 && (url.searchParams.get('unique') === 'cards' || url.hostname === 'mtgch.com')) return null;
+    return new Response(null, { status:429 });
+  });
+  const names = ['First','Second'];
+  seedEnglish(store, names);
+  const keys = new Set(['first','second']);
+  assert.deepEqual((await client.prefetchChinese(names)).rateLimited, keys);
+  const count = calls.length;
+  assert.deepEqual((await client.prefetchChinese(names)).rateLimited, keys);
+  assert.equal(calls.length, count);
+  assert.equal(store.readCard('First').zhRetryAt, undefined);
+  assert.equal(client.chineseInFlight.size, 0);
+});
+
+test('mtgch 实际返回 429 时后台停止回退并礼让全部未解决牌，前台仍查繁中并退避', async t => {
+  const {client, store, calls} = setup(t, url => {
+    if (url.hostname === 'mtgch.com') return new Response(null,{status:429});
+    if (url.searchParams.get('q')?.endsWith('lang:zht')) return {data:[{...translated,printed_name:'繁體名'}]};
+    return null;
+  });
+  const names = ['First','Second','Over budget'];
+  seedEnglish(store,names);
+  const before = names.map(name => store.readCard(name));
+  const result = await client.prefetchChinese(names,{maxFallbackCards:2});
+  assert.deepEqual(result.yielded,new Set(['first','second','over budget']));
+  assert.equal(result.deferredByBudget.size,0);
+  assert.deepEqual(calls.map(({url}) => url.pathname),['/cards/search','/api/v2/result']);
+  assert.deepEqual(names.map(name => store.readCard(name)),before);
+  client.mtgchCooldownUntil = 0;
+  const start = Date.now();
+  assert.equal((await client.getCardDetails('First')).zh_name,'繁體名');
+  assert.deepEqual(calls.slice(2).map(({url}) => url.pathname),['/cards/search','/api/v2/result','/cards/search']);
+  assert.match(calls.at(-1).url.searchParams.get('q'),/lang:zht$/);
+  assertRetry(store.readCard('First'),'zhCheckedVersion',start);
+});
+
+test('阶段 2 逐印次简中查询期间前台触发 mtgch 429，后台礼让全部未解决牌', async t => {
+  const started = deferred(), resume = deferred();
+  const names = ['Shell', 'Next', 'Over budget'];
+  const { client, store, calls } = setup(t, url => {
+    if (url.searchParams.get('unique') === 'cards') {
+      return { data: [{ ...shell, lang: 'zhs', oracle_id: shellId }] };
+    }
+    if (url.searchParams.get('q') === 'oracleid:' + shellId + ' lang:zhs') {
+      started.resolve();
+      return resume.promise;
+    }
+    if (url.hostname === 'mtgch.com') return new Response(null, { status: 429 });
+    return null;
+  });
+  const records = seedEnglish(store, [...names, 'Foreground']);
+  const shellId = records[0].card.oracle_id;
+  const job = client.prefetchChinese(names, { maxFallbackCards: 2 });
+  await started.promise;
+  try {
+    await client.getCardDetails('Foreground');
+    assert.ok(client.mtgchCooldownUntil > Date.now());
+  } finally {
+    resume.resolve({ data: [shell] });
+  }
+  const summary = await job;
+  const queries = calls.map(({ url }) => url.searchParams.get('q'));
+  assert.deepEqual(queries.filter(q => q.endsWith('lang:zht')), ['oracleid:' + records[3].card.oracle_id + ' lang:zht']);
+  assert.deepEqual(summary.yielded, new Set(['shell', 'next', 'over budget']));
+  assert.equal(summary.deferredByBudget.size, 0);
+  assert.deepEqual(names.map(name => store.readCard(name)), records.slice(0, 3));
+});
+
+test('正常 mtgch 间隔不会触发礼让，已超时排队但尚未清理的 mtgchPending 会礼让', async t => {
+  const { client, store, calls } = setup(t, url => {
+    if (url.hostname === 'mtgch.com') return { items:[{ ...mtgchItem, oracle_id:url.searchParams.get('q').slice(10) }] };
+    return null;
+  }, undefined, { mtgchMinIntervalMs:1050, mtgchMaxQueueWaitMs:2000 });
+  const names = ['First','Second'];
+  seedEnglish(store, names);
+  const gate = deferred();
+  client.mtgchTurn = gate.promise;
+  client.mtgchMaxQueueWaitMs = 10;
+  assert.equal((await client.mtgchRequest('result', {})).outcome, 'unavailable');
+  assert.equal(client.mtgchPending, 1);
+  assert.deepEqual((await client.prefetchChinese(names)).yielded, new Set(['first','second']));
+  gate.resolve(); await client.mtgchTurn;
+  client.mtgchMaxQueueWaitMs = 2000;
+  for (const reason of ['pending','mtgchCooldownUntil']) {
+    if (reason === 'pending') client.pending.set('other:true', Promise.resolve());
+    else client.mtgchCooldownUntil = Date.now() + 1000;
+    assert.deepEqual((await client.prefetchChinese(names)).yielded, new Set(['first','second']));
+    client.pending.clear(); client.mtgchCooldownUntil = 0;
+  }
+  const result = await client.prefetchChinese(names);
+  assert.deepEqual(result.resolved, new Set(['first','second']));
+  const times = calls.filter(c => c.url.hostname === 'mtgch.com').map(c => c.time);
+  assert.equal(times.length, 2);
+  assert.ok(times[1] - times[0] >= 1040);
+});
+
+for (const stage of [1,2]) test('阶段 ' + stage + ' 非 429 故障按牌名报告，后续作业可重试', async t => {
+  let fail = true;
+  const { client, store } = setup(t, url => {
+    if (stage === 2 && url.searchParams.get('unique') === 'cards') return { data:[{ ...shell, lang:'zhs', oracle_id:r.card.id }] };
+    if (fail) return new Response(null, { status:503 });
+    return { data:[{ ...translated, lang:'zhs', oracle_id:r.card.id }] };
+  });
+  const [r] = seedEnglish(store, ['First']);
+  const failed = await client.prefetchChinese(['First']);
+  assert.deepEqual(failed.failed, new Set(['first']));
+  assert.equal(store.readCard('First').zhRetryAt, undefined);
+  fail = false;
+  assert.deepEqual((await client.prefetchChinese(['First'])).resolved, new Set(['first']));
+});
+
+test('API 对精确牌名分别执行 30 秒、10 分钟冷却；预算和 Scryfall 冷却到期直接接续', async t => {
+  const now = Date.now();
+  let clock = now;
+  t.mock.method(Date, 'now', () => clock);
+  const { client, store } = setup(t, assert.fail);
+  const names = ['Yield','Yield Two','Heavy','Rate','Budget'];
+  seedEnglish(store, names);
+  const batches = [];
+  client.prefetchChinese = async ready => {
+    batches.push(ready);
+    return { attempted:new Set(ready), resolved:new Set(), yielded:new Set(['Yield']),
+      failed:new Set(['heavy']), rateLimited:new Set(['rate']), deferredByBudget:new Set(['budget','yield two']) };
+  };
+  const { prefetch } = createApi({store,scryfall:client});
+  const run = async expected => {
+    const prev = batches.length;
+    assert.equal(prefetch(names), !!expected.length);
+    await nextTurn();
+    assert.deepEqual(batches.slice(prev), expected.length ? [expected] : []);
+  };
+  await run(names);
+  client.scryfallCooldownUntil = now + 5000;
+  await run([]);
+  clock += 5000;
+  await run(['Yield Two','Rate','Budget']);
+  clock = now + 29999;
+  await run(['Yield Two','Rate','Budget']);
+  clock++;
+  await run(['Yield','Yield Two','Rate','Budget']);
+  clock = now + 600000;
+  await run(names);
+});
+
+test('同批未缓存英文与中文各自受预算约束，全局在途至多 200 个牌名', async t => {
+  const { client, store } = setup(t, assert.fail);
+  const names = Array.from({length:210}, (_, i) => 'Name ' + i);
+  const gate = deferred(), english = [], chinese = [];
+  seedEnglish(store, names.slice(0, 100));
+  client.prefetchCollection = async batch => { english.push(batch); await gate.promise; seedEnglish(store, batch); };
+  client.prefetchChinese = async batch => {
+    chinese.push(batch);
+    return { attempted:new Set(batch), resolved:new Set(), failed:new Set(), yielded:new Set(),
+      deferredByBudget:new Set(batch), rateLimited:new Set() };
+  };
+  const { prefetch } = createApi({store,scryfall:client});
+  assert.equal(prefetch(names), true);
+  assert.equal(prefetch(['Name 259']), false);
+  assert.equal(prefetch(['NAME 0']), true);
+  gate.resolve(); await nextTurn();
+  assert.deepEqual(english, [names.slice(100, 200)]);
+  assert.deepEqual(chinese, [names.slice(0, 128)]);
+});
+
+test('已有 149 张英文在途时，128 张中文仅按输入顺序接纳前 51 张', async t => {
+  const {client, store} = setup(t,assert.fail);
+  const english = Array.from({length:149},(_,i) => 'English ' + i);
+  const chinese = Array.from({length:128},(_,i) => 'Chinese ' + i);
+  seedEnglish(store,chinese);
+  const gate = deferred(), englishBatches = [], chineseBatches = [];
+  client.prefetchCollection = async batch => { englishBatches.push(batch); await gate.promise; };
+  client.prefetchChinese = async batch => { chineseBatches.push(batch); await gate.promise; };
+  const {prefetch} = createApi({store,scryfall:client});
+  assert.equal(prefetch(english,{maxChinese:0}),true);
+  assert.equal(prefetch(chinese),true);
+  assert.equal(prefetch([chinese[51]]),false);
+  assert.equal(prefetch([chinese[50]]),true);
+  await nextTurn();
+  assert.deepEqual(englishBatches,[english]);
+  assert.deepEqual(chineseBatches,[chinese.slice(0,51)]);
+  gate.resolve(); await nextTurn();
+  assert.equal(prefetch(chinese.slice(51)),true);
+  await nextTurn();
+  assert.deepEqual(chineseBatches[1],chinese.slice(51));
+});
+
+test('单牌缓存 EACCES 不会中断对话、直接预热及下一批', async t => {
+  const {client, store} = setup(t, () => null);
+  const readCard = store.readCard.bind(store);
+  t.mock.method(store,'readCard',name => {
+    if (name === 'Unreadable') throw Object.assign(Error('permission denied'),{code:'EACCES'});
+    return readCard(name);
+  });
+  const batches = [];
+  client.prefetchCollection = async batch => { batches.push(batch); seedEnglish(store,batch); };
+  const {prefetch,routes} = createApi({store,scryfall:client,vault:{dictionary:[]},
+    session:{id:'chat',state:{version:1},getFocus:()=>({seq:0}),
+      listMentions:()=>['Unreadable','Conversation'].map(en_name => ({en_name}))}});
+  const result = await routes.get('GET /api/conversation-cards')({});
+  assert.deepEqual(result.cards.map(row => row.en_name),['Unreadable','Conversation']);
+  await nextTurn();
+  assert.equal(prefetch(['Unreadable','Direct'],{maxChinese:0}),true);
+  await nextTurn();
+  assert.equal(prefetch(['Next'],{maxChinese:0}),true);
+  await nextTurn();
+  assert.deepEqual(batches,[['Conversation'],['Direct'],['Next']]);
+  for (const name of batches.flat()) assert.ok(client.fresh(readCard(name)));
+  await client.chinesePrefetchTurn;
+});
+
+for (const operation of ['readCard', 'writeCard']) {
+  test('英文同批响应首牌 ' + operation + ' 抛 EACCES，次牌继续中文预热且可立即重取英文', async t => {
+    const names = ['Denied', base.name];
+    const requests = [];
+    const { client, store } = setup(t, (url, options) => {
+      if (url.pathname === '/cards/collection') {
+        const batch = JSON.parse(options.body).identifiers.map(item => item.name);
+        requests.push(batch);
+        return { data: batch.map(name => ({ ...base, name })) };
+      }
+      return { data: [{ ...translated, lang: 'zhs', oracle_id: base.oracle_id }] };
+    }, undefined, { scryfallIntervalMs: 0, scryfallSlowIntervalMs: 0 });
+    const original = store[operation].bind(store);
+    t.mock.method(store, operation, arg => {
+      const name = operation === 'readCard' ? arg : arg.card.en_name;
+      if (requests.length && name === 'Denied') throw Object.assign(Error('permission denied'), { code: 'EACCES' });
+      return original(arg);
+    });
+    const { prefetch } = createApi({ store, scryfall: client });
+    assert.equal(prefetch(names), true);
+    await nextTurn();
+    assert.deepEqual(requests, [names]);
+    const saved = store.readCard(base.name);
+    assert.equal(saved?.card.zh_name, translated.printed_name);
+    store.writeCard({ ...saved, savedAt: 0 });
+    assert.equal(prefetch([base.name], { maxChinese: 0 }), true);
+    await nextTurn();
+    assert.deepEqual(requests, [names, [base.name]]);
+    assert.ok(client.fresh(store.readCard(base.name)));
+  });
+}
+
+test('英文组批过滤遇到 EACCES，直接预热仍为同批可读牌补齐中英文', async t => {
+  const { client, store, calls } = setup(t, url => url.pathname === '/cards/collection'
+    ? { data: [base] } : { data: [{ ...translated, lang: 'zhs', oracle_id: base.oracle_id }] });
+  const readCard = store.readCard.bind(store);
+  t.mock.method(store, 'readCard', name => {
+    if (name === 'Denied') throw Object.assign(Error('permission denied'), { code: 'EACCES' });
+    return readCard(name);
+  });
+  const summary = await client.prefetchCards(['Denied', base.name]);
+  assert.deepEqual(JSON.parse(calls[0].options.body).identifiers, [{ name: base.name }]);
+  assert.deepEqual(summary.failed, new Set(['denied']));
+  assert.deepEqual(summary.resolved, new Set([base.name.toLowerCase()]));
+  assert.equal(store.readCard(base.name).card.zh_name, translated.printed_name);
+});
+
+test('对话预热回调隔离同步异常，同一 ETag 仍可再次预热', async t => {
+  const {client,store} = setup(t,assert.fail);
+  t.mock.method(client,'fresh',() => { throw Error('warmup failed'); },{times:1});
+  const batches = [];
+  client.prefetchCollection = async names => { batches.push(names); };
+  const call = routes({store,scryfall:client,vault:{dictionary:[]},
+    session:{id:'chat',state:{version:1},getFocus:()=>({seq:0}),listMentions:()=>[{en_name:'First'}]}});
+  const {etag} = await call('conversation-cards',{});
+  await nextTurn();
+  assert.deepEqual(batches,[]);
+  assert.ok((await call('conversation-cards',{etag})).unchanged);
+  await nextTurn();
+  assert.deepEqual(batches,[['First']]);
+});
+
+test('未变更 ETag 的会话在英文 429 结束后重新预热，未写入五分钟失败冷却', async t => {
+  const {client, store} = setup(t, assert.fail);
+  const names = [];
+  client.prefetchCollection = async batch => { names.push(batch); client.scryfallCooldownUntil = Date.now() + 30000; };
+  const call = routes({ store, scryfall:client, vault:{ dictionary:[] },
+    session:{ id:'chat', state:{version:1}, getFocus:()=>({seq:0}), listMentions:()=>[{ en_name:'Sol Ring' }] } });
+  const {etag} = await call('conversation-cards', {});
+  await nextTurn();
+  await call('conversation-cards', {etag}); await nextTurn();
+  assert.equal(names.length, 1);
+  client.scryfallCooldownUntil = 0;
+  assert.ok((await call('conversation-cards', {etag})).unchanged);
+  await nextTurn();
+  assert.deepEqual(names, [['Sol Ring'],['Sol Ring']]);
+});
+
+test('所有读接口使用缓存中文、回退去星，牌册当前容器优先，单卡保留牌库标识色', async t => {
+  const {client, store} = setup(t, assert.fail);
+  const entries = [{en_name:'First',zh_name:'原牌名**',binder_id:null,role:'commander',qty:1},
+    {en_name:'Second',zh_name:'本地牌名*',binder_id:'bd_ab',qty:1}];
+  const records = seedEnglish(store, entries.map(e => e.en_name));
+  records[0].card.zh_name = '缓存牌名'; store.writeCard(records[0]);
+  const vault = { dictionary:entries, listDecks:async () => ({ decks:[{ commanders:entries }] }),
+    getDeck:async () => ({ deck:{deck_id:'01'},cards:entries }), getBinder:async () => ({entries}),
+    lookupCard:async () => ({zh_name:'原牌名**',color_identity:'G'}) };
+  client.getCardDetails = async () => ({ zh_name:'缓存牌名',color_identity:'R' });
+  client.ensureCatalogNames = async () => [];
+  client.autocomplete = async () => [];
+  const batches = [];
+  client.prefetchChinese = async names => {
+    batches.push(names);
+    return {attempted:new Set(names),failed:new Set(names),resolved:new Set(),yielded:new Set(),rateLimited:new Set(),deferredByBudget:new Set()};
+  };
+  const call = routes({store,vault,scryfall:client,session:{ id:'test',state:{version:1},
+    listMentions:() => entries, getFocus:() => ({seq:0}) }});
+  const zh = rows => rows.map(c => c.zh_name);
+  const expected = ['缓存牌名','本地牌名'];
+  assert.deepEqual(zh((await call('binder',{id:'all',priority:'bd_ab'})).entries), expected);
+  await nextTurn();
+  assert.deepEqual(batches, [['Second','First']]);
+  assert.deepEqual(zh((await call('deck',{id:'01'})).cards), expected);
+  assert.deepEqual(zh((await call('decks',{})).decks[0].commanders), expected);
+  assert.deepEqual(zh((await call('search',{q:'原牌名'})).results), ['缓存牌名']);
+  assert.deepEqual(zh((await call('conversation-cards',{})).cards), expected);
+  const {card} = await call('card',{name:'First'});
+  assert.deepEqual([card.zh_name,card.color_identity], ['缓存牌名','G']);
+  await nextTurn();
+});
+
+test('读缓存异常仍返回该轮摘要，排队的下一轮正常消费', async t => {
+  const { client, store } = setup(t, () => ({data:[{...translated,lang:'zhs',oracle_id:r.card.id}]}));
+  const [r] = seedEnglish(store, ['First']);
+  t.mock.method(store,'readCard', () => { throw Error('read failed'); }, {times:1});
+  const [failed, next] = await Promise.all([client.prefetchChinese(['First']), client.prefetchChinese(['First'])]);
+  assert.deepEqual(failed.failed, new Set(['first']));
+  assert.deepEqual(next.resolved, new Set(['first']));
+});
+
+test('共享正面的完整牌名不会互借缓存或按错牌预热', async t => {
+  const {client, store, calls} = setup(t, assert.fail);
+  const records = seedEnglish(store, ['Front // One','Front // Two']);
+  for (const r of records) store.readCard(r.card.en_name);
+  const names = ['Front', 'Front // Three'];
+  assert.equal((await client.prefetchChinese(names)).attempted.size, 0);
+  assert.equal(calls.length, 0);
+  const vault = { listDecks:async () => ({decks:[{commanders:names.map(en_name => ({en_name,zh_name:'本地*'}))}]}) };
+  records[0].card.zh_name = '其他译名';
+  store.writeCard(records[0]);
+  assert.deepEqual((await routes({store,scryfall:client,vault})('decks',{})).decks[0].commanders.map(c=>c.zh_name), ['本地','本地']);
+});
+
+test('冷启动 scanCards 跳过不可读缓存文件，其余牌照常登记', async t => {
+  const { chmodSync } = await import('node:fs');
+  const { store, dir } = setup(t, assert.fail);
+  const [blocked, good] = seedEnglish(store, ['Blocked Card', 'Good Card']);
+  good.card.zh_name = '正常译名';
+  store.writeCard(good);
+  const files = readdirSync(join(dir, 'cards')).map(f => join(dir, 'cards', f));
+  const blockedFile = files.find(f => JSON.parse(readFileSync(f, 'utf8')).card.en_name === blocked.card.en_name);
+  chmodSync(blockedFile, 0o000);
+  t.after(() => { try { chmodSync(blockedFile, 0o644); } catch {} });
+  const cold = new CacheStore(dir);
+  cold.scanCards();
+  assert.equal(cold.scanned, true);
+  assert.equal(cold.metaByName.get('good card')?.zh_name, '正常译名');
+  assert.equal(cold.metaByName.has('blocked card'), false);
 });

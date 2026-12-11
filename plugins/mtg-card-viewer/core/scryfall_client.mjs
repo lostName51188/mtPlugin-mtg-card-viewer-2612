@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { DAY, printingKey, validId } from './cache_store.mjs';
+import { DAY, printingKey, readCachedCard, validId } from './cache_store.mjs';
 
 import { USER_AGENT } from './version.mjs';
 
@@ -109,6 +109,45 @@ function chineseRetryDue(record) {
   return Number.isFinite(record?.zhRetryAt) && Date.now() >= record.zhRetryAt;
 }
 
+const hasChineseText = print => nonEmptyString(print?.printed_name)
+  || (Array.isArray(print?.card_faces) && print.card_faces.some(face => nonEmptyString(face?.printed_name)));
+
+function applyChineseLookup(record, { zh, source, retry }) {
+  // Preheated records contain the complete English aggregate, including face layout.
+  const card = { ...record.card, has_zh_print: Boolean(zh), zh_source: source,
+    zh_image_source: zh?.image_source || '', zh_print_set: zh?.set || '', zh_print_set_name: zh?.set_name || '' };
+  delete card.zh_error;
+  const sources = [];
+  const aliases = Object.fromEntries((zh?.aliases || []).map(alias => [alias, card.en_name]));
+  card.faces = card.faces.map((face, i) => {
+    const z = zh?.card_faces?.[i] || (card.faces.length === 1 ? zh : null);
+    sources.push(image(z?.image_uris) || image(zh?.image_uris));
+    if (z?.printed_name) aliases[z.printed_name] = card.en_name;
+    return { ...face, printed_name: z?.printed_name || '', printed_text: z?.printed_text || '',
+      printed_type_line: z?.printed_type_line || '', image_url_zh: sources[i] ? imageRoute(card.id, i, 'zh') : null };
+  });
+  card.zh_name = zh?.printed_name || card.faces.map(f => f.printed_name).filter(Boolean).join(' // ');
+  if (card.zh_name) aliases[card.zh_name] = card.en_name;
+  const updated = { ...record, card, zhChecked: true, zhCheckedVersion: retry ? 1 : 2, images: { ...record.images, zh: sources } };
+  if (retry) updated.zhRetryAt = Date.now() + RETRY_MS;
+  else delete updated.zhRetryAt;
+  return { updated, aliases };
+}
+
+const oracleQuery = ids => '(' + ids.map(id => 'oracleid:' + id).join(' OR ') + ') lang:zhs';
+function* oracleBatches(ids) {
+  let batch = [];
+  for (const id of new Set(ids)) {
+    if (!validId(id)) continue;
+    if (batch.length === 16 || oracleQuery([...batch, id]).length > 900) {
+      yield batch;
+      batch = [];
+    }
+    batch.push(id);
+  }
+  if (batch.length) yield batch;
+}
+
 function isPoisonedShellCard(card) {
   return Boolean(card?.has_zh_print) && (card.zh_source === 'scryfall' || !card.zh_source)
     && !nonEmptyString(card.zh_name)
@@ -120,6 +159,63 @@ function retryAfterMs(value) {
   if (/^\d+$/.test(value)) seconds = Number(value);
   else if (value && /GMT$/i.test(value) && Number.isFinite(Date.parse(value))) seconds = (Date.parse(value) - Date.now()) / 1000;
   return Math.min(60, Math.max(1, seconds)) * 1000;
+}
+
+const slowPaths = new Set(['/cards/search', '/cards/named', '/cards/random', '/cards/collection']);
+function isSlowScryfallPath(url) {
+  return url.origin === api && slowPaths.has(url.pathname);
+}
+
+function scryfallRetryAfterMs(value) {
+  let ms = 30000;
+  if (/^\d+$/.test(value)) ms = Number(value) * 1000;
+  else if (/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(value)) {
+    const date = Date.parse(/GMT$/i.test(value) ? value : value + ' GMT');
+    if (Number.isFinite(date)) ms = date - Date.now();
+  }
+  return Math.min(120000, Math.max(5000, ms));
+}
+
+function scryfallRateLimited() {
+  return Object.assign(new Error('Scryfall 请求过于频繁，请稍后重试（HTTP 429）'), {
+    status: 429, code: 'SCRYFALL_RATE_LIMITED',
+  });
+}
+
+async function waitForInterval(lastStart, interval) {
+  let remaining;
+  while ((remaining = interval - (performance.now() - lastStart)) > 0) await delay(Math.ceil(remaining));
+}
+
+async function withImageSlot(pool, limit, signal, fn) {
+  signal?.throwIfAborted();
+  if (pool.active < limit) {
+    pool.active++;
+  } else {
+    await new Promise((grant, reject) => {
+      function onAbort() {
+        const index = pool.waiters.indexOf(waiter);
+        if (index < 0) return;
+        pool.waiters.splice(index, 1);
+        reject(signal.reason);
+      }
+      const waiter = { grant, signal, onAbort };
+      pool.waiters.push(waiter);
+      signal?.addEventListener('abort', waiter.onAbort, { once: true });
+    });
+  }
+  try {
+    signal?.throwIfAborted();
+    return await fn();
+  } finally {
+    const next = pool.waiters.shift();
+    if (next) {
+      next.signal?.removeEventListener('abort', next.onAbort);
+      next.grant();
+    } else {
+      pool.active--;
+    }
+  }
 }
 
 // Match Python str.strip()/re \s, including NEL and the four ASCII separators.
@@ -161,6 +257,7 @@ function englishRecord(en) {
 
 export class ScryfallClient {
   constructor(store, { fetchImpl = globalThis.fetch, mtgchMinIntervalMs = 1050, mtgchMaxQueueWaitMs = 5000,
+    scryfallIntervalMs = 100, scryfallSlowIntervalMs = 500, scryfallMaxImages = 6,
     mtgchDisabled = process.env.MTG_MTGCH_DISABLED === '1' } = {}) {
     this.store = store;
     this.fetchImpl = fetchImpl;
@@ -171,12 +268,21 @@ export class ScryfallClient {
     this.mtgchPending = 0;
     this.mtgchLastStart = -Infinity;
     this.mtgchCooldownUntil = 0;
-    this.activeImages = 0;
-    this.imageWaiters = [];
+    this.scryfallIntervalMs = scryfallIntervalMs;
+    this.scryfallSlowIntervalMs = scryfallSlowIntervalMs;
+    this.scryfallMaxImages = scryfallMaxImages;
+    this.scryfallImages = { active: 0, waiters: [] };
+    this.mtgchImages = { active: 0, waiters: [] };
+    this.slowTurn = Promise.resolve();
+    this.lastSlowStart = -Infinity;
+    this.scryfallCooldownUntil = 0;
     this.turn = Promise.resolve();
     this.lastStart = -Infinity;
     this.catalog = store.readCatalog() || { names: [], savedAt: 0 };
     this.pending = new Map();
+    this.chinesePrefetchTurn = Promise.resolve();
+    this.chineseInFlight = new Set();
+    this.batchZhsCache = new Map();
     this.cardOpSeq = 0;
     this.cardCommittedSeq = new Map();
     this.pendingPrintings = new Map();
@@ -184,20 +290,48 @@ export class ScryfallClient {
   }
 
   async request(url, options = {}) {
-    let response;
-    this.turn = this.turn.then(async () => {
-      if (options.signal?.aborted) return;
-      while (performance.now() - this.lastStart < 100) await delay(100 - (performance.now() - this.lastStart));
-      if (options.signal?.aborted) return;
-      this.lastStart = performance.now();
-      const signal = options.signal || AbortSignal.timeout(12000);
-      response = Promise.resolve().then(() => this.fetchImpl(url, {
-        ...options, headers: { ...headers, ...options.headers }, signal, redirect: 'error',
-      }));
-    });
-    await this.turn;
-    if (!response) options.signal?.throwIfAborted();
+    options.signal?.throwIfAborted();
+    if (Date.now() < this.scryfallCooldownUntil) throw scryfallRateLimited();
+    const slow = isSlowScryfallPath(new URL(url));
+    let response, cooldownError;
+    const skip = () => {
+      if (Date.now() < this.scryfallCooldownUntil) cooldownError = scryfallRateLimited();
+      return options.signal?.aborted || cooldownError;
+    };
+    const enterTurn = () => {
+      this.turn = this.turn.then(async () => {
+        if (skip()) return;
+        await waitForInterval(this.lastStart, this.scryfallIntervalMs);
+        if (skip()) return;
+        const init = { ...options, headers: { ...headers, ...options.headers },
+          signal: options.signal || AbortSignal.timeout(12000), redirect: 'error' };
+        this.lastStart = performance.now();
+        if (slow) this.lastSlowStart = this.lastStart;
+        // Start fetch here. Its result and any synchronous error belong to the caller.
+        response = (async () => this.fetchImpl(url, init))();
+      });
+      return this.turn;
+    };
+    if (slow) {
+      this.slowTurn = this.slowTurn.then(async () => {
+        if (skip()) return;
+        await waitForInterval(this.lastSlowStart, this.scryfallSlowIntervalMs);
+        if (!skip()) await enterTurn();
+      });
+      await this.slowTurn;
+    } else {
+      await enterTurn();
+    }
+    if (!response) {
+      options.signal?.throwIfAborted();
+      throw cooldownError;
+    }
     const result = await response;
+    if (result.status === 429) {
+      this.scryfallCooldownUntil = Math.max(this.scryfallCooldownUntil,
+        Date.now() + scryfallRetryAfterMs(result.headers?.get?.('retry-after')));
+      throw scryfallRateLimited();
+    }
     if (result.status === 404) return null;
     if (!result.ok) throw new Error('Scryfall HTTP ' + result.status);
     return result;
@@ -217,15 +351,20 @@ export class ScryfallClient {
   }
 
   async prefetchCollection(names) {
-    const missing = [...new Set(names)].filter(name => !this.fresh(this.store.readCard(name)));
+    const missing = [...new Set(names)].filter(name => {
+      try { return !this.fresh(this.store.readCard(name)); }
+      catch { return false; }
+    });
     const batch = async group => {
       const result = await this.json('/cards/collection', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifiers: group.map(name => ({ name })) }),
       });
       for (const en of result?.data || []) {
-        // A concurrent detail request may already have fetched the Chinese printing.
-        if (!this.fresh(this.store.readCard(en.name))) this.store.writeCard(englishRecord(en));
+        try {
+          // A concurrent detail request may already have fetched the Chinese printing.
+          if (!this.fresh(this.store.readCard(en.name))) this.store.writeCard(englishRecord(en));
+        } catch { /* A cache failure for this card must not discard the rest of the response. */ }
       }
       return result?.data || [];
     };
@@ -238,6 +377,182 @@ export class ScryfallClient {
   }
 
   fresh(record) { return record && Date.now() - record.savedAt <= 30 * DAY; }
+
+  needsChinese(record, { requireOracleId = false } = {}) {
+    if (!this.fresh(record) || (requireOracleId && !validId(record.card?.oracle_id))) return false;
+    if (Number.isFinite(record.zhRetryAt) && record.zhRetryAt > Date.now()) return false;
+    const upgrade = record.zhRetryAt == null && (record.zhCheckedVersion || 1) < 2
+      && !this.mtgchDisabled && !record.card.has_zh_print;
+    return !record.zhChecked || chineseRetryDue(record) || upgrade
+      || (record.zhRetryAt == null && isPoisonedShellCard(record.card));
+  }
+
+  hasPendingCard(enName) {
+    return [enName.toLowerCase(), front(enName)].some(key =>
+      this.pending.has(key + ':false') || this.pending.has(key + ':true'));
+  }
+
+  backgroundRecord({ enName, savedAt }) {
+    const current = this.store.readCard(enName);
+    return current && current.savedAt === savedAt && !this.hasPendingCard(enName)
+      && this.needsChinese(current, { requireOracleId: true }) ? current : null;
+  }
+
+  commitBackgroundChinese(item, opSeq, lookup) {
+    const current = this.backgroundRecord(item);
+    if (!current) return false;
+    const { updated, aliases } = applyChineseLookup(current, lookup);
+    return this.commitCard(updated, opSeq, { degraded: lookup.retry, aliases }) === updated.card;
+  }
+
+  prefetchChinese(names, options) {
+    const run = async () => {
+      const summary = { attempted: new Set(), resolved: new Set(), deferredByBudget: new Set(),
+        yielded: new Set(), rateLimited: new Set(), failed: new Set() };
+      try { await this.runChinesePrefetch(names, options, summary); }
+      catch {
+        // A local cache error can occur before a network batch starts.
+        for (const name of names) {
+          const key = name.toLowerCase();
+          if (![summary.resolved, summary.yielded, summary.rateLimited, summary.deferredByBudget].some(set => set.has(key))) {
+            summary.failed.add(key);
+          }
+        }
+      }
+      return summary;
+    };
+    this.chinesePrefetchTurn = this.chinesePrefetchTurn.then(run, run);
+    return this.chinesePrefetchTurn;
+  }
+
+  async runChinesePrefetch(names, { maxBatchCards = 128, maxFallbackCards = 16 } = {}, summary) {
+    const byOracle = new Map(), byName = new Map();
+    const now = Date.now();
+    for (const [oid, entry] of this.batchZhsCache) if (entry.until <= now) this.batchZhsCache.delete(oid);
+    for (const name of new Set(names)) {
+      let record;
+      try { record = readCachedCard(this.store, name); }
+      catch {
+        summary.failed.add(name.toLowerCase());
+        continue;
+      }
+      if (!this.needsChinese(record, { requireOracleId: true })) continue;
+      const enName = record.card.en_name, oid = record.card.oracle_id.toLowerCase();
+      const key = name.toLowerCase(), canonical = enName.toLowerCase();
+      if (now < this.scryfallCooldownUntil) {
+        summary.rateLimited.add(key);
+        continue;
+      }
+      if (this.hasPendingCard(enName) || this.chineseInFlight.has(oid)) {
+        summary.yielded.add(key);
+        continue;
+      }
+      if (byName.has(canonical)) {
+        byName.get(canonical).keys.add(key);
+        continue;
+      }
+      if (byName.size >= maxBatchCards) break;
+      const item = { enName, savedAt: record.savedAt, keys: new Set([key]) };
+      byName.set(canonical, item);
+      if (!byOracle.has(oid)) byOracle.set(oid, []);
+      byOracle.get(oid).push(item);
+    }
+
+    const mark = (items, set) => {
+      for (const item of items) for (const key of item.keys) set.add(key);
+    };
+    const unresolved = new Set(byOracle.keys());
+    const markRateLimited = () => {
+      for (const oid of unresolved) mark(byOracle.get(oid), summary.rateLimited);
+      summary.deferredByBudget.clear();
+    };
+    const remember = (oid, state) => this.batchZhsCache.set(oid, { state, until: Date.now() + RETRY_MS });
+    const commit = (oid, seq, lookup) => {
+      for (const item of byOracle.get(oid)) {
+        const saved = this.commitBackgroundChinese(item, seq, lookup);
+        if (!saved) mark([item], summary.yielded);
+        else if (!lookup.retry) mark([item], summary.resolved);
+      }
+      unresolved.delete(oid);
+    };
+    for (const oid of unresolved) this.chineseInFlight.add(oid);
+    try {
+      const missing = [...unresolved].filter(oid => !this.batchZhsCache.has(oid));
+      for (const batch of oracleBatches(missing)) {
+        if (Date.now() < this.scryfallCooldownUntil) {
+          markRateLimited();
+          return;
+        }
+        const params = new URLSearchParams({ q: oracleQuery(batch), unique: 'cards', order: 'released', dir: 'desc' });
+        const seq = ++this.cardOpSeq;
+        for (const oid of batch) mark(byOracle.get(oid), summary.attempted);
+        try {
+          const data = await this.json('/cards/search?' + params);
+          if (data !== null && !Array.isArray(data?.data)) throw new Error('无法读取中文印刷列表');
+          const seen = new Set();
+          for (const print of data?.data || []) {
+            const oid = typeof print?.oracle_id === 'string' && print.oracle_id.toLowerCase();
+            if (print?.lang !== 'zhs' || !batch.includes(oid) || !unresolved.has(oid)) continue;
+            seen.add(oid);
+            if (hasChineseText(print)) {
+              commit(oid, seq, { zh: print, source: 'scryfall', retry: false });
+              this.batchZhsCache.delete(oid);
+            } else remember(oid, 'shell');
+          }
+          if (!data?.has_more) for (const oid of batch) if (!seen.has(oid)) remember(oid, 'no_zhs');
+        } catch (error) {
+          if (error?.code === 'SCRYFALL_RATE_LIMITED') markRateLimited();
+          else for (const oid of batch) if (unresolved.has(oid)) mark(byOracle.get(oid), summary.failed);
+          return;
+        }
+      }
+
+      const shell = oid => this.batchZhsCache.get(oid)?.state === 'shell';
+      const fallback = [...unresolved].sort((a, b) => Number(shell(b)) - Number(shell(a)));
+      const withinBudget = fallback.slice(0, maxFallbackCards);
+      for (const oid of fallback.slice(maxFallbackCards)) mark(byOracle.get(oid), summary.deferredByBudget);
+      for (const oid of withinBudget) {
+        if (Date.now() < this.scryfallCooldownUntil) { markRateLimited(); break; }
+        if (this.pending.size || (!this.mtgchDisabled && (this.mtgchPending || Date.now() < this.mtgchCooldownUntil))) {
+          for (const remaining of withinBudget) if (unresolved.has(remaining)) mark(byOracle.get(remaining), summary.yielded);
+          break;
+        }
+        const items = byOracle.get(oid);
+        const current = items.map(item => this.backgroundRecord(item)).find(Boolean);
+        if (!current) {
+          mark(items, summary.yielded);
+          unresolved.delete(oid);
+          continue;
+        }
+        mark(items, summary.attempted);
+        const seq = ++this.cardOpSeq;
+        try {
+          const lookup = await this.lookupChinese(current.card, {
+            skipZhs: this.batchZhsCache.get(oid)?.state === 'no_zhs', stopOnMtgchRateLimit: true,
+          });
+          if (lookup.mtgchRateLimited) {
+            for (const remaining of unresolved) mark(byOracle.get(remaining), summary.yielded);
+            summary.deferredByBudget.clear();
+            break;
+          }
+          if (lookup.rateLimited || Date.now() < this.scryfallCooldownUntil) { markRateLimited(); break; }
+          commit(oid, seq, lookup);
+          if (!lookup.retry) this.batchZhsCache.delete(oid);
+        } catch (error) {
+          if (error?.code === 'SCRYFALL_RATE_LIMITED') markRateLimited();
+          else mark(items, summary.failed);
+          break;
+        }
+      }
+    } finally {
+      for (const oid of byOracle.keys()) this.chineseInFlight.delete(oid);
+    }
+  }
+
+  async prefetchCards(names, options) {
+    await this.prefetchCollection(names);
+    return this.prefetchChinese(names, options);
+  }
 
   async getCardPrintings(name, { refresh = false } = {}) {
     try {
@@ -301,16 +616,18 @@ export class ScryfallClient {
 
   async mtgchRequest(path, params, signal) {
     const wait = this.mtgchMaxQueueWaitMs;
-    if (this.mtgchDisabled || Date.now() < this.mtgchCooldownUntil
-        || this.mtgchPending * this.mtgchMinIntervalMs > wait) return { outcome: 'unavailable' };
+    if (this.mtgchDisabled) return { outcome: 'unavailable' };
+    if (Date.now() < this.mtgchCooldownUntil) return { outcome: 'unavailable', rateLimited: true };
+    if (this.mtgchPending * this.mtgchMinIntervalMs > wait) return { outcome: 'unavailable' };
     const deadline = performance.now() + wait;
     this.mtgchPending++;
     let expired = false;
     let timer;
     const job = this.mtgchTurn.then(async () => {
+      if (expired) return { outcome: 'unavailable' };
+      if (Date.now() < this.mtgchCooldownUntil) return { outcome: 'unavailable', rateLimited: true };
       const interval = this.mtgchMinIntervalMs - (performance.now() - this.mtgchLastStart);
-      if (expired || Date.now() < this.mtgchCooldownUntil || (interval > 0 && performance.now() + interval > deadline))
-        return { outcome: 'unavailable' };
+      if (interval > 0 && performance.now() + interval > deadline) return { outcome: 'unavailable' };
       if (interval > 0) await delay(Math.ceil(interval));
       if (expired || signal?.aborted) return { outcome: 'unavailable' };
       clearTimeout(timer);
@@ -320,7 +637,10 @@ export class ScryfallClient {
         redirect: 'error', headers, signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       });
       if (response.status === 404) return { outcome: 'miss' };
-      if (response.status === 429) this.mtgchCooldownUntil = Date.now() + retryAfterMs(response.headers.get('retry-after'));
+      if (response.status === 429) {
+        this.mtgchCooldownUntil = Date.now() + retryAfterMs(response.headers.get('retry-after'));
+        return { outcome: 'unavailable', rateLimited: true };
+      }
       if (!response.ok) return { outcome: 'unavailable' };
       const data = await response.json();
       if (!isRecord(data)) return { outcome: 'unavailable' };
@@ -350,25 +670,26 @@ export class ScryfallClient {
     // 双面牌的顶层 printed_name 是空的、中文名在 card_faces 里，两面都要看，
     // 否则会把合法的双面中文印次也判成空壳。列表按 released 降序，
     // find 取到的第一条带中文名的就是最新的有效印次；全为空则回落到下一来源。
-    const hasChineseText = print => nonEmptyString(print?.printed_name)
-      || (Array.isArray(print?.card_faces) && print.card_faces.some(face => nonEmptyString(face?.printed_name)));
     return data.data.find(hasChineseText) || null;
   }
 
-  async lookupChinese(card) {
-    const simplified = await this.chinese(card.oracle_id, 'zhs');
+  async lookupChinese(card, { skipZhs = false, stopOnMtgchRateLimit = false } = {}) {
+    const simplified = !skipZhs && await this.chinese(card.oracle_id, 'zhs');
     if (simplified) return { zh: simplified, source: 'scryfall' };
     const result = validId(card.oracle_id) ? await this.mtgchRequest('result', {
       q: 'oracle_id:' + card.oracle_id, unique: 'oracle_id', prefer: 'chinese,newest', page_size: '1',
     }) : { outcome: 'miss' };
+    if (stopOnMtgchRateLimit && result.rateLimited) {
+      return { zh: null, source: '', retry: true, mtgchRateLimited: true };
+    }
     const zh = result.outcome === 'hit' && mtgchPrinting(result.data?.items?.[0], card);
     if (zh) return { zh, source: 'mtgch' };
     try {
       const traditional = await this.chinese(card.oracle_id, 'zht');
       const retry = result.outcome === 'unavailable' && !(this.mtgchDisabled && traditional);
       return { zh: traditional, source: traditional ? 'scryfall' : '', retry };
-    } catch {
-      return { zh: null, source: '', retry: true };
+    } catch (error) {
+      return { zh: null, source: '', retry: true, rateLimited: error?.code === 'SCRYFALL_RATE_LIMITED' };
     }
   }
 
@@ -397,8 +718,7 @@ export class ScryfallClient {
     let old = this.store.readCard(name);
     if (!old) {
       this.store.scanCards();
-      const full = [...this.store.metaByName.keys()].find(key => front(key) === name.toLowerCase());
-      if (full) old = this.store.readCard(full);
+      old = readCachedCard(this.store, name);
     }
     let record = old;
     if (!refresh && old?.zhRetryAt > Date.now()) return old.card;
@@ -409,10 +729,7 @@ export class ScryfallClient {
         if (!en) throw new Error('Scryfall 未找到此牌');
         record = englishRecord(en);
       }
-      const upgrade = record.zhRetryAt == null && (record.zhCheckedVersion || 1) < 2
-        && !this.mtgchDisabled && !record.card.has_zh_print;
-      const poisonedShell = record.zhRetryAt == null && isPoisonedShellCard(record.card);
-      if (record.zhChecked && !chineseRetryDue(record) && !upgrade && !poisonedShell) return record.card;
+      if (!this.needsChinese(record)) return record.card;
       let lookup;
       try { lookup = await this.lookupChinese(record.card); }
       catch {
@@ -421,26 +738,8 @@ export class ScryfallClient {
         return this.commitCard({ ...fallback, card, zhChecked: false, zhCheckedVersion: 1, zhRetryAt: Date.now() + RETRY_MS },
           opSeq, { degraded: true });
       }
-      const { zh, source, retry } = lookup;
-      // Preheated records contain the complete English aggregate, including face layout.
-      const card = { ...record.card, has_zh_print: Boolean(zh), zh_source: source,
-        zh_image_source: zh?.image_source || '', zh_print_set: zh?.set || '', zh_print_set_name: zh?.set_name || '' };
-      delete card.zh_error;
-      const sources = [];
-      const aliases = Object.fromEntries((zh?.aliases || []).map(alias => [alias, card.en_name]));
-      card.faces = card.faces.map((face, i) => {
-        const z = zh?.card_faces?.[i] || (card.faces.length === 1 ? zh : null);
-        sources.push(image(z?.image_uris) || image(zh?.image_uris));
-        if (z?.printed_name) aliases[z.printed_name] = card.en_name;
-        return { ...face, printed_name: z?.printed_name || '', printed_text: z?.printed_text || '',
-          printed_type_line: z?.printed_type_line || '', image_url_zh: sources[i] ? imageRoute(card.id, i, 'zh') : null };
-      });
-      card.zh_name = zh?.printed_name || card.faces.map(f => f.printed_name).filter(Boolean).join(' // ');
-      if (card.zh_name) aliases[card.zh_name] = card.en_name;
-      const updated = { ...record, card, zhChecked: true, zhCheckedVersion: retry ? 1 : 2, images: { ...record.images, zh: sources } };
-      if (retry) updated.zhRetryAt = Date.now() + RETRY_MS;
-      else delete updated.zhRetryAt;
-      return this.commitCard(updated, opSeq, { degraded: retry, aliases });
+      const { updated, aliases } = applyChineseLookup(record, lookup);
+      return this.commitCard(updated, opSeq, { degraded: lookup.retry, aliases });
     } catch (error) {
       if (old?.zhChecked) return old.card;
       if (!record) throw error;
@@ -451,6 +750,12 @@ export class ScryfallClient {
 
   async loadPrinting(key, set, cn, lang) {
     const path = api + '/cards/' + [set, cn].map(encodeURIComponent).join('/');
+    const deferChinese = () => {
+      const previous = this.store.readPrinting(key);
+      const record = previous?.status === 'ok' ? previous : { status: 'unavailable' };
+      return this.store.writePrinting(key, { ...record, savedAt: Date.now(),
+        zhPrintingVersion: 1, zhRetryAt: Date.now() + RETRY_MS });
+    };
     let localized, retry = false;
     if (lang) {
       try {
@@ -458,6 +763,7 @@ export class ScryfallClient {
         if (response) localized = await response.json();
       } catch (error) {
         if (lang !== 'zhs') throw error;
+        if (error.code === 'SCRYFALL_RATE_LIMITED') return deferChinese();
         retry = true;
       }
     }
@@ -487,9 +793,7 @@ export class ScryfallClient {
         if (response) data = await response.json();
       } catch (error) {
         if (lang !== 'zhs') throw error;
-        const previous = this.store.readPrinting(key);
-        return this.store.writePrinting(key, { ...(previous || { status: 'unavailable' }), savedAt: Date.now(),
-          zhPrintingVersion: 1, zhRetryAt: Date.now() + RETRY_MS });
+        return deferChinese();
       }
     }
     const record = { savedAt: Date.now(), status: 'not_found' };
@@ -510,18 +814,17 @@ export class ScryfallClient {
   async downloadImage(url, signal) {
     const timeout = AbortSignal.timeout(12000);
     signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    if (url.origin !== mtgchImages) return readImageBytes(await this.request(url, { signal }));
-    if (this.activeImages >= 4) await new Promise(resolve => this.imageWaiters.push(resolve));
-    else this.activeImages++;
-    try {
-      signal.throwIfAborted();
+    const mtgch = url.origin === mtgchImages;
+    const pool = mtgch ? this.mtgchImages : this.scryfallImages;
+    return withImageSlot(pool, mtgch ? 4 : this.scryfallMaxImages, signal, async () => {
       const response = await this.fetchImpl(url, { headers: { 'User-Agent': USER_AGENT }, redirect: 'error', signal });
-      return response.ok ? await readImageBytes(response) : null;
-    } finally {
-      const next = this.imageWaiters.shift();
-      if (next) next();
-      else this.activeImages--;
-    }
+      if (!response.ok) {
+        try { await response.body?.cancel?.(); } catch { /* Preserve the HTTP status if the stream already failed. */ }
+        if (!mtgch && response.status !== 404) throw new Error('Scryfall HTTP ' + response.status);
+        return null;
+      }
+      return readImageBytes(response);
+    });
   }
 
   async getPrintingImage(setCode, collectorNumber, lang, face = 0, { expectedName = '', signal } = {}) {

@@ -13,27 +13,30 @@ const host = window.__MTG_HOST__ || {};
 const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
 const meta = name => document.querySelector('meta[name="' + name + '"]')?.content || '';
 const project = params('project') || meta('viewer-project');
-async function request(path, query, body, signal) {
-  const token = meta('viewer-token');
-  const transport = (path === '/api/image' && host.imageFetch) || host.fetch || fetch;
-  const response = await transport(path + '?' + new URLSearchParams({ ...query, ...(project && { project }) }), {
-    signal,
-    method: body ? 'POST' : 'GET',
-    headers: { ...(token && { 'X-Viewer-Token': token }), ...(body && { 'Content-Type': 'application/json' }) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (response.status === 409) $('conflict').hidden = false;
-  return response;
-}
+const connection = window.createViewerConnection({
+  project, host, meta, inactive: () => suspended || singleton?.isDormant(),
+  interruptStream: () => streamController?.abort(),
+  stop() { clearTimeout(timer); clearTimeout(reconnectTimer); streamController?.abort(); },
+  async recover() {
+    const retryCard = (cardOfflineFailure || $('detail').inert) ? selected : '';
+    const retryPinned = pinned;
+    await poll(true);
+    if (connection.offline || connection.conflict || suspended || singleton?.isDormant()) return;
+    if (retryCard) void selectCard(retryCard, retryPinned);
+    else if (selected && (card || vault)) renderDetail();
+  },
+});
+const { request } = connection;
 async function api(path, query = {}, body) {
   const response = await request('/api/' + path, query, body);
-  const data = await response.json();
+  const data = await connection.readJson(response);
   if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
   return data;
 }
 
 let cards = [], selected = '', pinned = false, card, vault, face = 0, artLang = 'en', mode = 'zh';
 let detailSeq = 0, pollSeq = 0, timer, etag = '', boundId = '', serverId = '';
+let cardOfflineFailure = false;
 const visibleCards = () => cards.filter(c => !$('owned').checked || c.in_vault_hint === 'owned');
 function current(c) {
   const names = [c.en_name, c.en_name.split(' // ')[0]].map(s => s.toLowerCase());
@@ -66,35 +69,36 @@ function applyFocus(focus, keepSelection = false) {
 }
 
 async function subscribe() {
-  if (host.skipSse) return;
-  if (suspended || streamController) return;
+  if (host.skipSse || connection.conflict || suspended || singleton?.isDormant()) return;
+  if (streamController) return;
   const controller = new AbortController();
   streamController = controller;
   try {
     const response = await request('/api/events', {}, undefined, controller.signal);
     if (!response.ok) throw new Error('HTTP ' + response.status);
+    retryMs = 500;
+    if (!await connection.connected(controller.signal)) return;
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     while (!controller.signal.aborted) {
-      const { value, done } = await reader.read();
+      const { value, done } = await connection.read(reader, controller.signal);
       if (done || controller.signal.aborted) break;
       buffer += decoder.decode(value, { stream: true });
       let end;
       while ((end = buffer.indexOf('\n\n')) >= 0) {
         const frame = buffer.slice(0, end);
         buffer = buffer.slice(end + 2);
-        retryMs = 500;
         const lines = frame.split('\n');
         const data = lines.find(line => line.startsWith('data:'));
         if (data && lines.includes('event: focus')) applyFocus(JSON.parse(data.slice(5)));
       }
     }
   } catch {
-    // Polling continues while the event stream reconnects.
+    // Retry below while this page owns the stream.
   } finally {
     controller.abort();
-    if (streamController === controller) {
+    if (!connection.conflict && !suspended && streamController === controller) {
       reconnectTimer = setTimeout(() => {
         streamController = null;
         void subscribe();
@@ -105,7 +109,8 @@ async function subscribe() {
 }
 
 async function poll(listOnly = false) {
-  if (suspended) return;
+  if (suspended || connection.conflict) return;
+  if (connection.offline) { void subscribe(); return; }
   clearTimeout(timer);
   const seq = ++pollSeq;
   try {
@@ -115,7 +120,7 @@ async function poll(listOnly = false) {
     serverId = result.conversationId;
     if (boundId && serverId !== boundId) {
       lastFocusSeq = 0;
-      selected = ''; pinned = false; card = null; detailSeq++;
+      selected = ''; pinned = false; card = null; vault = null; detailSeq++;
       $('detail').hidden = true; $('status').textContent = '';
       $('conversation').open = false;
     }
@@ -132,9 +137,10 @@ async function poll(listOnly = false) {
       if (listOnly !== true && !lastFocusSeq && !pinned && latest && latest.en_name !== selected) selectCard(latest.en_name, false);
     }
   } catch (error) {
+    if (error.networkOffline) void subscribe();
     if (seq === pollSeq) $('list-status').textContent = '读取对话失败 · ' + error.message;
   } finally {
-    if (seq === pollSeq) timer = setTimeout(poll, 1500);
+    if (seq === pollSeq && !connection.conflict && !connection.offline) timer = setTimeout(poll, 1500);
   }
 }
 
@@ -421,9 +427,11 @@ function renderDetail() {
   $('rules').hidden = !card;
   rulingsBox.hidden = !card?.id;
   const f = card?.faces[face];
-  $('title').textContent = f?.printed_name || card?.zh_name || vault.zh_name || card?.en_name || selected;
+  const multiFaceShared = card?.faces?.length > 1 && !card.separate_images;
+  $('title').textContent = (multiFaceShared ? card.zh_name || f?.printed_name : f?.printed_name || card?.zh_name)
+    || vault.zh_name || card?.en_name || selected;
   const manaCost = card?.faces.length > 1 ? f?.mana_cost : f?.mana_cost || card?.mana_cost || vault.mana_cost;
-  $('subtitle').textContent = f?.name || selected;
+  $('subtitle').textContent = (multiFaceShared ? card.en_name || f?.name : f?.name) || selected;
   $('mana').textContent = manaCost || '';
   $('mana').hidden = !manaCost;
   $('type-line').textContent = [f?.printed_type_line, f?.type_line].filter(Boolean).join(' · ');
@@ -458,6 +466,7 @@ function renderDetail() {
 
 async function selectCard(name, manual = true, refresh = false) {
   const seq = ++detailSeq;
+  cardOfflineFailure = false;
   pinned = manual;
   const same = selected === name;
   selected = name;
@@ -486,6 +495,7 @@ async function selectCard(name, manual = true, refresh = false) {
     if (refresh) poll();
   } catch (error) {
     if (seq !== detailSeq) return;
+    cardOfflineFailure = Boolean(error?.networkOffline);
     $('detail').hidden = true;
     $('status').textContent = '读取失败 · ' + error.message + '。可点顶部刷新重试。';
   }
@@ -610,7 +620,9 @@ function onSuspend() {
   void displayArt(null);
 }
 function onResume() {
+  if (connection.conflict) return;
   suspended = false;
+  if (connection.offline) { void subscribe(); return; }
   if (selected && $('detail').inert) void selectCard(selected, pinned);
   else if (card || vault) renderDetail();
   void poll();

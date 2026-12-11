@@ -8,11 +8,11 @@ import urllib.request
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
-from . import binders, db
+from . import binders, colors, db
 from .colors import normalize_color_identity
-from .config import BASICS, GC, USER_AGENT
+from .config import BASICS, GC
 from .catalog import catalog
 from .formats import infer_bucket, normalize_slot_note
 from .queries import exact_cards
@@ -72,20 +72,53 @@ def _printed_zh_name(record):
     return " // ".join(faces) if faces and all(faces) else ""
 
 
-def fetch_metadata(names):
-    last = None
+def _oracle_id(card):
+    oid = card.get("oracle_id") or (card.get("card_faces") or [{}])[0].get("oracle_id")
+    return oid.lower() if isinstance(oid, str) and re.fullmatch(r"[0-9a-fA-F-]{8,64}", oid) else None
 
+
+def _oracle_query(batch):
+    return "(" + " OR ".join(f"oracleid:{oid}" for oid in batch) + ") lang:zhs"
+
+
+def _oracle_batches(ids):
+    batch = []
+    for oid in dict.fromkeys(ids):
+        if not oid:
+            continue
+        if len(batch) == 16 or len(_oracle_query([*batch, oid])) > 900:
+            yield batch
+            batch = []
+        batch.append(oid)
+    if batch:
+        yield batch
+
+
+def _search_url(query):
+    return "https://api.scryfall.com/cards/search?" + urlencode({
+        "q": query, "unique": "prints", "order": "released", "dir": "desc"})
+
+
+def _valid_search_page(url):
+    return colors.is_scryfall_url(url) and urlsplit(url).path.startswith("/cards/search")
+
+
+def fetch_metadata(names):
     def request(url, data=None):
-        nonlocal last
-        if last is not None:
-            time.sleep(max(0, .101 - (time.monotonic() - last)))
-        req = urllib.request.Request(url, data=data, headers={"Accept": "application/json",
-                                     "User-Agent": USER_AGENT, "Content-Type": "application/json"})
-        last = time.monotonic()
-        with urllib.request.urlopen(req, timeout=30) as response:
-            return json.load(response)
+        return colors.scryfall_json_request(url, data=data, urlopen=urllib.request.urlopen,
+                                            sleep=time.sleep, monotonic=time.monotonic)
+
+    def search(url):
+        try:
+            return request(url)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            exc.close()
+            return {"data": []}
 
     cards = {}
+
     def collect(batch_names):
         for i in range(0, len(batch_names), 75):
             body = {"identifiers": [{"name": n} for n in batch_names[i:i+75]]}
@@ -94,18 +127,32 @@ def fetch_metadata(names):
     collect(names)
     matches = {n.casefold() for n in cards}
     collect([n.partition(" // ")[0] for n in names if " // " in n and n.casefold() not in matches])
-    for name, card in cards.items():
-        query = urlencode({"q": 'lang:zhs !"' + name + '"', "unique": "prints"})
-        try:
-            prints = request("https://api.scryfall.com/cards/search?" + query)["data"]
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-            prints = []
-        card["zh_name"] = next(
-            (zh for r in prints if r.get("lang") == "zhs" and r.get("name") == name and (zh := _printed_zh_name(r))),
-            "",
-        )
+
+    by_name = {name: _oracle_id(card) for name, card in cards.items()}
+    zh_by_oracle = {}
+    truncated_ids = set()
+    for batch in _oracle_batches(by_name.values()):
+        url = _search_url(_oracle_query(batch))
+        for _ in range(20):
+            page = search(url)
+            for record in page["data"]:
+                oid = _oracle_id(record)
+                if record.get("lang") == "zhs" and oid in batch and (zh := _printed_zh_name(record)):
+                    zh_by_oracle.setdefault(oid, zh)
+            url = page.get("next_page")
+            if not page.get("has_more") or not _valid_search_page(url):
+                break
+        else:
+            truncated_ids.update(set(batch).difference(zh_by_oracle))
+
+    for name, oid in by_name.items():
+        zh_name = zh_by_oracle.get(oid, "")
+        if oid is None or oid in truncated_ids:
+            escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+            prints = search(_search_url(f'lang:zhs !"{escaped}"'))["data"]
+            zh_name = next((zh for r in prints if r.get("lang") == "zhs" and r.get("name") == name
+                            and (zh := _printed_zh_name(r))), "")
+        cards[name]["zh_name"] = zh_name
     return {"data": list(cards.values())}
 
 

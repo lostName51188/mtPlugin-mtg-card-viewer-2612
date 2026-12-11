@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { withTacticsFile, buildTacticsGuide, safeUrl } from './tactics_guide.mjs';
 import { detectImageMime, printingFields } from './scryfall_client.mjs';
-import { validId } from './cache_store.mjs';
-import { CardMatcher } from './card_matcher.mjs';
+import { readCachedCard, validId } from './cache_store.mjs';
+import { CardMatcher, cleanZh, preferredZh } from './card_matcher.mjs';
 import { validateBatch, enrichBatch, scryfallUrl } from './binder_payload.mjs';
 import { isInitialized, validBinderScope, validDeckId } from './vault_client.mjs';
 
@@ -46,7 +46,7 @@ const ERROR_STATUS = new Map(Object.entries({
   VAULT_LOCKED: 423, VAULT_WRITE_TIMEOUT: 504,
 }));
 
-export function createApi({ store, vault, scryfall, session, translator, projectId, tacticsDir, writeToken = '' }) {
+export function createApi({ store, vault, scryfall, session, translator, projectId, tacticsDir, ensureReady, writeToken = '' }) {
   const routes = new Map();
   const get = (path, handler) => routes.set('GET ' + path, handler);
   const fail = (status, error) => Response.json({ error }, { status });
@@ -92,34 +92,81 @@ export function createApi({ store, vault, scryfall, session, translator, project
 
   get('/api/vault/status', vaultStatus);
 
-  const deckPrefetchState = { inFlight: new Set(), cooldownUntil: new Map() };
-  function cached(name) {
-    const record = store.readCard(name);
-    if (record) return record;
-    const front = name.split(' // ')[0].toLowerCase();
-    const full = store.fullNameByFront?.get(front) || store.metaByName.get(front)?.en_name;
-    return full && full.toLowerCase() !== name.toLowerCase() ? store.readCard(full) : null;
-  }
-  function prefetch(names) {
-    const { inFlight, cooldownUntil } = deckPrefetchState;
-    const now = Date.now();
-    for (const [name, until] of cooldownUntil) if (until <= now) cooldownUntil.delete(name);
-    const batch = [...new Set(names)].filter(name => !inFlight.has(name) && !cooldownUntil.has(name));
-    if (batch.length) {
-      for (const name of batch) inFlight.add(name);
-      Promise.resolve().then(() => scryfall.prefetchCollection(batch)).catch(() => {}).finally(() => {
-        for (const name of batch) {
-          inFlight.delete(name);
-          if (!scryfall.fresh(cached(name))) cooldownUntil.set(name, Date.now() + 300000);
+  const inFlight = new Set(), cooldownUntil = new Map(), zhCooldownUntil = new Map();
+  const cached = name => readCachedCard(store, name);
+  const safeCached = name => {
+    try { return cached(name); } catch { return null; }
+  };
+  const hasChinesePrefetch = typeof scryfall?.prefetchChinese === 'function' && typeof scryfall.needsChinese === 'function';
+  const needsChinese = record => hasChinesePrefetch && scryfall.needsChinese(record, { requireOracleId: true });
+  const rateLimited = () => Number.isFinite(scryfall.scryfallCooldownUntil) && Date.now() < scryfall.scryfallCooldownUntil;
+  function prefetch(names, { maxEnglish = 150, maxChinese = 128, maxFallback = 16 } = {}) {
+    const now = Date.now(), active = () => names.some(name => inFlight.has(name.toLowerCase()));
+    for (const map of [cooldownUntil, zhCooldownUntil]) {
+      for (const [key, until] of map) if (until <= now) map.delete(key);
+    }
+    const remaining = Math.max(0, 200 - inFlight.size);
+    if (!remaining || !names.length || rateLimited()) return active();
+    // A missing record can be warmed. Skip an unreadable one for this batch.
+    const readForPrefetch = name => {
+      try { return cached(name) ?? null; } catch { return undefined; }
+    };
+    const englishBatch = [], chineseCandidates = [], tracked = new Set();
+    for (const name of names) {
+      if (tracked.size >= remaining) break;
+      const key = name.toLowerCase();
+      if (inFlight.has(key) || tracked.has(key)) continue;
+      const record = readForPrefetch(name);
+      if (record === undefined) continue;
+      const fresh = scryfall.fresh(record);
+      const english = !fresh && englishBatch.length < maxEnglish && !cooldownUntil.has(key);
+      const chinese = hasChinesePrefetch && chineseCandidates.length < maxChinese && !zhCooldownUntil.has(key)
+        && (fresh ? needsChinese(record) : english);
+      if (english) englishBatch.push(name);
+      if (chinese) chineseCandidates.push(name);
+      if (english || chinese) tracked.add(key);
+      if (englishBatch.length === maxEnglish && (!hasChinesePrefetch || chineseCandidates.length === maxChinese)) break;
+    }
+    if (tracked.size) {
+      for (const key of tracked) inFlight.add(key);
+      const warm = async () => {
+        if (englishBatch.length) {
+          try { await scryfall.prefetchCollection(englishBatch); }
+          catch { /* Collection may have committed earlier batches. Recheck each record below. */ }
+          if (!rateLimited()) for (const name of englishBatch) {
+            if (!scryfall.fresh(readForPrefetch(name))) cooldownUntil.set(name.toLowerCase(), Date.now() + 300000);
+          }
         }
+        if (rateLimited()) return;
+        const ready = chineseCandidates.filter(name => needsChinese(readForPrefetch(name)));
+        if (!ready.length) return;
+        let summary;
+        try { summary = await scryfall.prefetchChinese(ready, { maxBatchCards: maxChinese, maxFallbackCards: maxFallback }); }
+        finally {
+          for (const name of ready) {
+            const key = name.toLowerCase();
+            const contains = set => set?.has(key) || set?.has(name);
+            if (!needsChinese(readForPrefetch(name)) || contains(summary?.deferredByBudget) || contains(summary?.rateLimited)) continue;
+            const wait = contains(summary?.yielded) ? 30000 : 600000;
+            zhCooldownUntil.set(key, Date.now() + wait);
+          }
+        }
+      };
+      Promise.resolve().then(warm).catch(() => {}).finally(() => {
+        for (const key of tracked) inFlight.delete(key);
       });
     }
-    return names.some(name => inFlight.has(name));
+    return active();
   }
   const engineError = (e, status = 503) => Response.json({ error: e.message, error_code: e.code || 'VAULT_ERROR' },
     { status });
   get('/api/decks', async () => {
-    try { return await vault.listDecks(); } catch (e) { return engineError(e); }
+    try {
+      const data = await vault.listDecks();
+      return { ...data, decks: data.decks.map(deck => Array.isArray(deck.commanders) ? {
+        ...deck, commanders: deck.commanders.map(cmd => ({ ...cmd, zh_name: preferredZh(safeCached(cmd.en_name)?.card?.zh_name, cmd.zh_name) })),
+      } : deck) };
+    } catch (e) { return engineError(e); }
   });
   get('/api/deck', async ({ id }) => {
     if (!validDeckId(id)) return fail(400, '无效的套牌 ID');
@@ -129,10 +176,11 @@ export function createApi({ store, vault, scryfall, session, translator, project
     const stale = [];
     const guideCards = [];
     const cards = data.cards.map(c => {
-      const record = cached(c.en_name);
-      if (!scryfall.fresh(record)) stale.push(c.en_name);
+      const record = safeCached(c.en_name);
+      if (!scryfall.fresh(record) || needsChinese(record)) stale.push(c.en_name);
       const card = record?.card, face = card?.faces?.[0];
-      guideCards.push({en_name:c.en_name, full_name:card?.en_name, zh_name:c.zh_name || card?.zh_name,
+      const zh_name = preferredZh(card?.zh_name, c.zh_name);
+      guideCards.push({en_name:c.en_name, full_name:card?.en_name, zh_name, vault_zh_name:cleanZh(c.zh_name),
         role:c.role, qty:c.qty, note_section_label:c.note_section_label, mana_cost:face?.mana_cost || card?.mana_cost || c.mana_cost,
         type_line:face?.type_line || c.primary_category, cmc:card?.cmc ?? c.cmc});
       const printings = c.printings || [];
@@ -147,7 +195,7 @@ export function createApi({ store, vault, scryfall, session, translator, project
           printingUrls.printing_image_url_back = '/api/image?' + params;
         }
       }
-      return { ...c, printings, ...printingUrls, card_id: card?.id || null, zh_name: c.zh_name || card?.zh_name || '',
+      return { ...c, printings, ...printingUrls, card_id: card?.id || null, zh_name,
         cmc: card?.cmc ?? parseManaValue(c.mana_cost, c.note_section_label === '地牌'),
         type_line: face?.type_line || c.primary_category, image_url_en: face?.image_url_en || null,
         image_url_zh: face?.image_url_zh || null, separate_images: Boolean(card?.separate_images),
@@ -169,16 +217,19 @@ export function createApi({ store, vault, scryfall, session, translator, project
   get('/api/binders', async () => {
     try { return await vault.listBinders(); } catch (error) { return binderError(error); }
   });
-  get('/api/binder', async ({ id = 'pool' } = {}) => {
+  get('/api/binder', async ({ id = 'pool', priority } = {}) => {
     if (!validBinderScope(id)) return binderError({ code: 'INVALID_INPUT', message: '无效的牌册 ID' });
     try {
       const data = await vault.getBinder(id);
-      const stale = [];
+      const stale = [], priorityNames = [];
       let missing = 0;
       const entries = data.entries.map(e => {
-        const record = cached(e.en_name), card = record?.card, face = card?.faces?.[0];
+        const record = safeCached(e.en_name), card = record?.card, face = card?.faces?.[0];
         if (!card) missing++;
-        if (!scryfall.fresh(record)) stale.push(e.en_name);
+        if (!scryfall.fresh(record) || needsChinese(record)) {
+          const prioritized = validBinderScope(priority) && priority === (e.binder_id || 'pool');
+          (prioritized ? priorityNames : stale).push(e.en_name);
+        }
         const type = face?.type_line || e.primary_category || '';
         const isLand = /\bLand\b|地牌/.test(type.split(' — ')[0]);
         const mana = face?.mana_cost ?? (card?.mana_cost || e.mana_cost || '');
@@ -191,14 +242,14 @@ export function createApi({ store, vault, scryfall, session, translator, project
           params.set('face', '1');
           if (separate) backUrl = '/api/image?' + params;
         }
-        return { ...e, zh_name: card?.zh_name || e.zh_name || '', mana_cost: mana,
+        return { ...e, zh_name: preferredZh(card?.zh_name, e.zh_name), mana_cost: mana,
           cmc: (mdfc ? face?.cmc : card?.cmc) ?? parseManaValue(mana.split(' // ')[0], isLand),
           color_identity: card?.color_identity || e.color_identity || '', type_line: type,
           image_url_en: face?.image_url_en || null, image_url_zh: face?.image_url_zh || null,
           printing_image_url: printUrl, printing_image_url_back: backUrl, separate_images: separate,
           has_zh_print: Boolean(card?.has_zh_print), scryfall_uri: scryfallUrl(card?.scryfall_uri) || scryfallUrl(e.scryfall_uri) };
       });
-      return { ...data, entries, missing_meta_count: missing, prefetching: prefetch(stale) };
+      return { ...data, entries, missing_meta_count: missing, prefetching: prefetch([...priorityNames, ...stale]) };
     } catch (error) { return binderError(error); }
   });
   get('/api/card/printings', ({ name, refresh }) => {
@@ -217,29 +268,26 @@ export function createApi({ store, vault, scryfall, session, translator, project
     } catch (error) { return binderError(error); }
   });
 
-  const warmed = new Set();
   get('/api/conversation-cards', ({ etag, sort }) => {
     const dict = dictionary();
     const conversationId = session.id;
     const { card, seq } = session.getFocus();
     const focus = { card, seq };
     const token = [session.id, session.state.version, seq, dictionaryKey, sort].join(':');
-    if (etag === token) return { conversationId, etag: token, focus, unchanged: true };
     const cards = session.listMentions().map(row => ({ ...row, ...dict.names.get(row.en_name.toLowerCase()) }));
-    const added = cards.map(row => row.en_name).filter(name => !warmed.has(name));
-    if (added.length) {
-      added.forEach(name => warmed.add(name));
-      setImmediate(() => scryfall.prefetchCollection(added).catch(() => {}));
-    }
+    setImmediate(() => {
+      try { prefetch(cards.map(row => row.en_name)); } catch { /* Conversation warming is best effort. */ }
+    });
+    if (etag === token) return { conversationId, etag: token, focus, unchanged: true };
     if (sort !== 'order') cards.sort((a,b) => b.last_step - a.last_step || b.last_order - a.last_order);
     return { conversationId, etag: token, cards, focus };
   });
 
-  routes.set('POST /api/mentions/extract', async body => {
+  routes.set('POST /api/mentions/extract', async (body, context, justRefreshed) => {
     const text = body?.text;
     if (typeof text !== 'string' || !text.trim()) return fail(400, '请粘贴文本');
     await scryfall.ensureCatalogNames();
-    if (checkInitialized()) await vault.refresh();
+    if (!justRefreshed && checkInitialized()) await vault.refresh();
     const cards = session.extractAndRecord(text, dictionary());
     return { cards };
   });
@@ -253,7 +301,7 @@ export function createApi({ store, vault, scryfall, session, translator, project
       vault.lookupCard(name, opts),
     ]);
     if (remote.card) remote.card = { ...remote.card, color_identity: local.color_identity || remote.card.color_identity,
-      zh_name: local.zh_name || remote.card.zh_name };
+      zh_name: preferredZh(remote.card.zh_name, local.zh_name) };
     return { ...remote, vault: local };
   });
 
@@ -312,6 +360,21 @@ export function createApi({ store, vault, scryfall, session, translator, project
     vault_dict_count: vault.dictionary.length, translator_configured: translator.configured,
     translator_provider: translator.provider }));
 
+  if (ensureReady) {
+    const needsDictionary = new Set(['GET /api/search', 'GET /api/conversation-cards',
+      'POST /api/mentions/extract', 'POST /api/binders/apply', 'GET /api/card/printings']);
+    for (const [key, handler] of routes) {
+      if (key === 'GET /api/health') continue;
+      routes.set(key, async (input, context, readiness) => {
+        const justRefreshed = await (readiness ?? ensureReady());
+        if (needsDictionary.has(key) && vault?.error && !vault.ok) {
+          return engineError({ message: vault.error, code: vault.errorCode });
+        }
+        return handler(input, context, justRefreshed);
+      });
+    }
+  }
+
   function record(names, source, { focusCard } = {}) {
     const dict = dictionary();
     const resolve = name => dict.names.get(name.trim().toLowerCase()) || store.metaByName.get(name.trim().toLowerCase()) || { en_name: name.trim() };
@@ -330,5 +393,5 @@ export function createApi({ store, vault, scryfall, session, translator, project
     for (const fn of binderFocus) fn({ binder_id: id });
   }, onBinderFocusChange: fn => subscribe(binderFocus, fn), onBinderUpdate: fn => subscribe(binderUpdated, fn),
     setDeckFocus: id => session.setDeckFocus(id), onDeckFocusChange: cb => session.onDeckFocusChange(cb),
-    routes, vaultStatus, record, dictionary, refreshKey, onFocusChange: listener => session.onFocusChange(listener) };
+    routes, prefetch, vaultStatus, record, dictionary, refreshKey, ensureReady, onFocusChange: listener => session.onFocusChange(listener) };
 }

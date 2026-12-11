@@ -120,24 +120,24 @@ def check(conn, p):
         raise ValueError("外键校验失败")
 
 
-def preflight(source, p):
+def preflight(source, p, *, read_file=proj.disk):
     with closing(db.connect(":memory:")) as trial:
         source.backup(trial)
         trial.execute("PRAGMA foreign_keys=OFF")
         trial.execute("BEGIN")
         skipped = convert(trial)
         check(trial, p)
-        projection_changes(trial, p)
+        projection_changes(trial, p, read_file=read_file)
     return skipped
 
 
-def projection_changes(conn, p):
+def projection_changes(conn, p, *, read_file=proj.disk):
     # Update tracked projections whose rendering changes with the printing schema.
     tracked = db.load_state(conn, p)
     if not any(path.suffix in (".md", ".txt", ".py") for path in tracked):
         return {}
     outputs = {path: data for path, data in proj.render(conn, p).items() if path in tracked}
-    changes, _ = proj.changes(conn, p, outputs)
+    changes, _ = proj.changes(conn, p, outputs, read_file=read_file)
     return changes
 
 
@@ -167,8 +167,9 @@ def backup(source, p):
 
 
 def backup_receipt(p, path, sha):
-    instructions = ["停止使用项目牌库的面板与命令。",
-                    f"清除 {p.db}-wal 与 {p.db}-shm（如存在）。"]
+    instructions = ["停止所有使用项目牌库的程序，等进程退出。",
+                    f"将现有主库 {p.db} 及 {p.db}-journal、{p.db}-wal、{p.db}-shm"
+                    "（如存在）一起移到别处保存。"]
     receipt = dict(backup_path=str(path), restore_steps=instructions)
     if sha is not None:
         receipt["backup_sha256"] = sha
@@ -179,6 +180,8 @@ def backup_receipt(p, path, sha):
     saved_config = path.with_suffix(".mtg-vault.json")
     if saved_config.is_file():
         instructions.append(f"将 {saved_config} 复制至 {p.repo / CONFIG_NAME}。")
+    instructions.append(f"回读 {p.db} 的 schema 版本并与迁移前版本核对，"
+                        "运行 PRAGMA integrity_check，确认返回 ok。")
     return receipt
 
 
@@ -202,11 +205,11 @@ def latest_backup_receipt(p, folder):
     return receipt
 
 
-def config_change(conn, p):
+def config_change(conn, p, *, read_file=proj.disk):
     path = p.repo / CONFIG_NAME
-    if not path.exists():
+    old = read_file(path)
+    if old is None:
         return {}
-    old = path.read_bytes()
     data = json.loads(old)
     new = old
     if int(data["engine_min_version"]) < 5:
@@ -228,21 +231,29 @@ def save_pending(pending, conn, p, tx, changes):
 
 
 def checkpoint(conn, pending, result):
-    if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-        result.setdefault("warnings", []).append("WAL_NOT_CHECKPOINTED")
-    else:
-        pending.unlink()
+    try:
+        checkpointed = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        if checkpointed:
+            pending.unlink()
+        delete_mode = db.switch_to_delete(conn, raise_on_error=True)
+        if checkpointed and delete_mode:
+            return
+    except (sqlite3.Error, OSError) as exc:
+        result["checkpoint_error"] = str(exc)
+    warnings = result.setdefault("warnings", [])
+    if "WAL_NOT_CHECKPOINTED" not in warnings:
+        warnings.append("WAL_NOT_CHECKPOINTED")
 
 
-def recover_pending(pending, conn, p, result):
+def pending_restore_plan(pending, conn, p):
+    """Return files to restore, or None if the migration already committed."""
     journal = json.loads(pending.read_bytes())
     info = origin(conn)
     if journal["vault_id"] != db.meta(conn, "vault_id"):
         raise ValueError("迁移 pending 清单与当前库不匹配")
     if "audit_log" in info["tables"] and conn.execute(
             "SELECT 1 FROM audit_log WHERE tx_id=? AND command='schema migrate'", (journal["tx_id"],)).fetchone():
-        checkpoint(conn, pending, result)
-        return
+        return None
     config = p.repo / CONFIG_NAME
     config_key = db.state_key(config, p)
     tracked = db.load_state(conn, p) if any(f["key"] != config_key for f in journal["files"]) else {}
@@ -256,8 +267,71 @@ def recover_pending(pending, conn, p, result):
         if actual != old:
             if proj.digest(actual) != entry["after"]:
                 raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
-            restore.append((path, old))
-    for path, old in reversed(restore):
+            restore.append((path, old, entry["after"]))
+    return restore
+
+
+def check_backup_pending(conn, p):
+    if any((f / "pending").exists() for f in proj.backups(p, db.meta(conn, "vault_id"))):
+        raise ValueError("存在未完成的 pending 事务")
+
+
+def preflight_pending(pending, source, p):
+    # Read the config first: it may be listed in pending but still hold its old bytes.
+    config_seen = proj.digest(proj.disk(p.repo / CONFIG_NAME))
+    restore = pending_restore_plan(pending, source, p)
+    restored = {path: old for path, old, _ in restore or ()}
+
+    # Check the database's registered hashes against the files recovery would leave behind.
+    def expected_file(path):
+        return restored[path] if path in restored else proj.disk(path)
+
+    info = db.raw_schema_info(source)
+    config = p.repo / CONFIG_NAME
+    # Digest each file must still have when the original database is opened.
+    expected = {path: after for path, _, after in restore or ()}
+    if db.STATE_TABLE in info["tables"]:
+        marker = proj.digest(proj.DIRECTORY_MARKER)
+        for path, sha in db.load_state(source, p).items():
+            # Git does not carry empty directories; a missing registered directory is not drift.
+            if sha == marker and not path.exists() and not path.is_symlink():
+                continue
+            if path != config and proj.digest(expected_file(path)) != sha:
+                raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
+            if path != config:
+                expected.setdefault(path, sha)
+
+    check_backup_pending(source, p)
+    if info["schema_version"] == db.SCHEMA_VERSION:
+        check(source, p)
+        config_change(source, p, read_file=expected_file)
+        latest_backup_receipt(p, pending.parent)
+    else:
+        preflight(source, p, read_file=expected_file)
+    expected.setdefault(config, config_seen)
+    return restore, expected
+
+
+def verify_unchanged(expected, p):
+    # Re-read every checked file right before opening the original database read-write.
+    for path, sha in expected.items():
+        if proj.digest(proj.disk(path)) != sha:
+            raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
+
+
+def recover_pending(pending, conn, restore, result, p):
+    # Let SQLite recover a hot journal before restoring files or removing pending.
+    conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    if restore is None:
+        checkpoint(conn, pending, result)
+        return
+    # Files may have been saved after the private-copy preflight: verify all, then compare before each write.
+    for path, _, after in restore:
+        if proj.digest(proj.disk(path)) != after:
+            raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
+    for path, old, after in reversed(restore):
+        if proj.digest(proj.disk(path)) != after:
+            raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
         proj.atomic(path, old)
     pending.unlink()
 
@@ -298,7 +372,8 @@ def apply(p, args, current, result, pending):
         except BaseException:
             conn.rollback()
             if pending.exists():
-                recover_pending(pending, conn, p, result)
+                restore = pending_restore_plan(pending, conn, p)
+                recover_pending(pending, conn, restore, result, p)
             raise
         conn.execute("PRAGMA foreign_keys=ON")
         checkpoint(conn, pending, result)
@@ -315,7 +390,7 @@ def failure(exc, result):
     return None, data
 
 
-def run(p, args):
+def run(p, args, *, precheck_retry=False):
     status = args.command == "schema status"
     if not status:
         if args.dry_run == args.apply:
@@ -327,7 +402,7 @@ def run(p, args):
         # Keep a rejected preflight byte-for-byte read-only even in a project without a lock file.
         preview = copy(args)
         preview.apply, preview.dry_run = False, True
-        _, report = run(p, preview)
+        _, report = run(p, preview, precheck_retry=True)
         if report["blocking_issues"]:
             return None, report
     result = {}
@@ -338,22 +413,26 @@ def run(p, args):
                 if pending.parent.is_symlink() or pending.is_symlink():
                     raise ValueError("迁移清单不能重定向")
                 if pending.exists():
+                    if write or precheck_retry:
+                        # The write path uses a private database copy under the write lock.
+                        with closing(db.raw_read_connection(p, tmp)) as snapshot:
+                            restore, expected = preflight_pending(pending, snapshot, p)
                     if not write:
                         return None, dict(dry_run=True, pending_migration=True, blocking_issues=[],
                                           warnings=["检测到未完成迁移，运行 schema migrate --apply 恢复后继续。"])
+                    verify_unchanged(expected, p)
                     with closing(db.connect(p.db)) as live:
-                        recover_pending(pending, live, p, result)
+                        recover_pending(pending, live, restore, result, p)
                     if pending.exists():
                         raise ValueError("未完成迁移仍在等待 WAL checkpoint，请稍后重试")
             source = stack.enter_context(closing(db.raw_read_connection(p, tmp)))
             info = db.raw_schema_info(source)
             current = info["schema_version"] == db.SCHEMA_VERSION
-            result = dict(info, migration_required=not current, blocking_issues=[])
+            result.update(info, migration_required=not current, blocking_issues=[])
             origin(source)
             if status:
                 return None, result
-            if any((f / "pending").exists() for f in proj.backups(p, db.meta(source, "vault_id"))):
-                raise ValueError("存在未完成的 pending 事务")
+            check_backup_pending(source, p)
             if current:
                 check(source, p)
                 reconcile = bool(config_change(source, p))
@@ -369,8 +448,9 @@ def run(p, args):
                 result["skipped_collector_numbers"] = preflight(source, p)
                 if not write:
                     return None, dict(result, dry_run=True)
-                with closing(db.connect(p.db.as_uri() + "?mode=ro")) as original:
-                    result.update(backup(original, p))
+                result.update(backup(source, p))
+            # Release the source before apply opens the live database for writing.
+            stack.close()
             return apply(p, args, current, result, pending)
     except (sqlite3.Error, ValueError, OSError, KeyError, TypeError) as exc:
         return failure(exc, result)

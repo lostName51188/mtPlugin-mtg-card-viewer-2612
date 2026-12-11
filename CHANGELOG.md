@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.2] - 2026-12-11
+
+- Unify Chinese card names across the single-card viewer, deck viewer, binder viewer, conversation mentions, search, and tactical guide: prefer cached Scryfall/mtgch.com Chinese names and fall back to vault names with trailing `*` stripped while keeping old vault names searchable and matchable; show full names for shared-art multi-face cards and per-face titles for separate-image DFCs.
+- Add rate-limit-safe background Chinese prefetching (`unique=cards` batched `oracleid` lookups for Simplified Chinese plus foreground-yielding fallback for empty-shell/non-`zhs` cards), binder-scope priority ordering, incremental binder metadata refresh that preserves unsaved drafts and modal flows, and single-file unreadable cache isolation (`EACCES`) on both startup and read paths.
+- Unify top-bar navigation on `/`, `/decks`, and `/binders` into fixed-position segmented tabs (`单卡` / `套牌` / `牌册`) with `aria-current="page"` and zero layout shift when switching views.
+- Include upstream direct read-only vault queries (avoiding full DB copy on routine reads), new snapshot command support, and Node 20 test timeout fixes (#22).
+
+## [1.5.1] - 2026-12-11
+
+- Enforce Scryfall tiered rate limits (`500 ms` on search/named/random/collection, `100 ms` on standard API endpoints) and shared `HTTP 429` cooldowns across Node and Python, decouple `cards.scryfall.io` image downloads into a bounded concurrency pool, block cross-origin HTTP redirects in Python Scryfall fetches, and batch `deck import --fetch-scryfall` Chinese lookups by `oracle_id` (#11).
+- Decouple MCP session initialization from HTTP server binding with lightweight `notifications/initialized` warm bind, in-process HTTP self-recovery that preserves write tokens and Scryfall cooldowns, `0600` rotating sanitized lifecycle logs, explicit `port_fallback` reporting, and cross-project-safe disconnect recovery with `VIEWER_TOKEN_INVALID` reload guidance across `/`, `/decks`, and `/binders` (#18).
+- Include upstream empty-shell Chinese cache self-healing, deck-ownership lookup fixes, interrupted first-init recovery (#16), and Python 3.10 engine test compatibility in the marketplace package.
+
 ## [1.5.0] - 2026-12-11
 
 - Manage physical binders in list, image grid, and paged pocket views. Preview and save a session draft across binders, with per-change conflict resolution.

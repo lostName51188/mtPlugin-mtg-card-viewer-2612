@@ -1,4 +1,5 @@
 """CLI acceptance tests. Optional real corpus inputs are always copied before use."""
+import gzip
 import hashlib
 import io
 import json
@@ -9,7 +10,11 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 if os.name != "nt":
     import fcntl
@@ -21,7 +26,7 @@ from unittest.mock import patch
 ENGINE_ROOT = Path(__file__).resolve().parents[2] / "plugins/mtg-card-viewer/engine"
 sys.path.insert(0, str(ENGINE_ROOT))
 
-from card_vault import cli, db, formats, projections
+from card_vault import cli, colors, db, formats, projections
 from card_vault.deck_input import RENAME_TABLES, rename_card
 from card_vault.colors import fetch_scryfall_colors, normalize_color_identity
 from card_vault.config import GC, Paths, USER_AGENT
@@ -256,24 +261,132 @@ class ColorIdentityTest(unittest.TestCase):
         dfc = "Front // Back"
         names = [f"Card {n}" for n in range(75)] + [dfc, "Missing"]
         batches = []
+        starts = []
+        clock = FakeClock()
 
         def respond(request, timeout):
+            starts.append(clock.now)
             self.assertEqual(request.full_url, "https://api.scryfall.com/cards/collection")
             self.assertEqual(request.get_method(), "POST")
             self.assertEqual(request.get_header("User-agent"), USER_AGENT)
+            self.assertEqual(request.get_header("Accept"), "application/json")
+            self.assertEqual(request.get_header("Content-type"), "application/json")
+            self.assertEqual(request.get_header("Accept-encoding"), "gzip")
             batch = [i["name"] for i in json.loads(request.data)["identifiers"]]
             batches.append(batch)
             data = [{"name": dfc if name == "Front" else name,
                      "color_identity": ["U", "W"] if name == "Front" else []}
                     for name in batch if name not in (dfc, "Missing")]
-            return io.BytesIO(json.dumps({"data": data}).encode())
+            response = io.BytesIO(gzip.compress(json.dumps({"data": data}).encode()))
+            response.headers = {"Content-Encoding": "gzip"}
+            return response
 
-        with patch("card_vault.colors.urllib.request.urlopen", respond), patch("card_vault.colors.time.sleep") as pause:
+        with patch("card_vault.colors.urllib.request.urlopen", respond), patch.object(colors, "_LAST_SCRYFALL_AT", None), \
+                patch("card_vault.colors.time.monotonic", clock.monotonic), patch("card_vault.colors.time.sleep", clock.sleep):
             result = fetch_scryfall_colors(names)
         self.assertEqual(batches, [names[:75], names[75:], ["Front"]])
-        self.assertEqual(len(pause.call_args_list), 2)
-        self.assertTrue(all(call.args[0] >= 0.1 for call in pause.call_args_list))
+        self.assertEqual(starts, [0, 0.505, 1.010])
         self.assertEqual(result, {"cards": {**dict.fromkeys(names[:75], "C"), dfc: "WU"}, "not_found": ["Missing"]})
+
+    def test_scryfall_retry_after_and_last_retry_timestamp(self):
+        now = 1800000000
+        for value, seconds in [(None, 30), ("invalid", 30), ("19", 19), ("0", 5), ("999", 120),
+                               (formatdate(now + 42, usegmt=True), 42)]:
+            with self.subTest(value=value), patch.object(colors, "_LAST_SCRYFALL_AT", None), \
+                    patch.object(colors, "_SCRYFALL_COOLDOWN_UNTIL", 0.0), \
+                    patch.object(colors.time, "time", return_value=now):
+                clock = FakeClock()
+                starts = []
+
+                def respond(req, timeout):
+                    starts.append(clock.now)
+                    if len(starts) == 1:
+                        headers = {"Retry-After": value} if value else {}
+                        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", headers, None)
+                    return io.BytesIO(b'{"data":[]}')
+
+                for _ in range(2):
+                    result = colors.scryfall_json_request("https://api.scryfall.com/cards/random", urlopen=respond,
+                                                          monotonic=clock.monotonic, sleep=clock.sleep)
+                    self.assertEqual(result, {"data": []})
+                self.assertEqual(starts, [0, seconds, seconds + 0.505])
+
+    def test_scryfall_second_429_delays_next_call(self):
+        clock = FakeClock()
+        starts = []
+
+        def respond(req, timeout):
+            starts.append(clock.now)
+            if len(starts) < 3:
+                headers = {} if len(starts) == 1 else {"Retry-After": "90"}
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", headers, None)
+            return io.BytesIO(b'{"data":[]}')
+
+        options = dict(urlopen=respond, sleep=clock.sleep, monotonic=clock.monotonic)
+        with patch.object(colors, "_LAST_SCRYFALL_AT", None), patch.object(colors, "_SCRYFALL_COOLDOWN_UNTIL", 0.0):
+            with self.assertRaisesRegex(RuntimeError, "Scryfall 请求过于频繁（HTTP 429），请稍后重试") as failure:
+                colors.scryfall_json_request("https://api.scryfall.com/cards/random", **options)
+            self.assertEqual(starts, [0, 30])
+            self.assertEqual(colors.scryfall_json_request("https://api.scryfall.com/cards/random", **options), {"data": []})
+        self.assertEqual(failure.exception.__cause__.code, 429)
+        self.assertEqual(starts, [0, 30, 120])
+
+    def test_scryfall_default_transport_never_follows_redirects(self):
+        target_hits = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.server is target:
+                    target_hits.append(self.path)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{}')
+                else:
+                    self.send_response(int(self.path[1:]))
+                    self.send_header("Location", f"http://127.0.0.1:{target.server_port}/target")
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        def serve():
+            server = HTTPServer(("127.0.0.1", 0), Handler)
+            self.addCleanup(server.server_close)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+            return server
+
+        target, source = serve(), serve()
+        with patch.object(colors, "_LAST_SCRYFALL_AT", None), patch("urllib.request.proxy_bypass", return_value=True):
+            for code in (301, 302, 303, 307, 308):
+                with self.subTest(code=code), self.assertRaises(urllib.error.HTTPError) as failure:
+                    colors.scryfall_json_request(f"http://127.0.0.1:{source.server_port}/{code}", min_interval=0)
+                with closing(failure.exception) as error:
+                    self.assertEqual(error.code, code)
+                self.assertEqual(target_hits, [])
+
+    def test_scryfall_custom_transport_checks_final_origin_before_read(self):
+        url = "https://api.scryfall.com/cards/search"
+        for origin in ("http://api.scryfall.com", "https://example.test", "https://api.scryfall.com:443",
+                       "https://user:pass@api.scryfall.com"):
+            response = io.BytesIO(b"unreadable JSON")
+            response.geturl = lambda: origin + "/cards/search"
+            with self.subTest(origin=origin), self.assertRaisesRegex(ValueError, "来源"):
+                colors.scryfall_json_request(url, urlopen=lambda *a, **kw: response, min_interval=0)
+            self.assertTrue(response.closed)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
 
 
 class VaultTest(unittest.TestCase):
@@ -486,8 +599,9 @@ class VaultTest(unittest.TestCase):
         def observe(src, dest):
             if dest == destination:
                 self.assertIn("PRAGMA wal_checkpoint(TRUNCATE)", statements)
-                self.assertFalse(any(Path(str(src)+suffix).exists() for suffix in ("-wal", "-shm")))
-                with closing(sqlite3.connect(Path(src).as_uri()+"?immutable=1", uri=True)) as db_conn:
+                self.assertFalse(any(Path(str(src)+suffix).exists() for suffix in ("-wal", "-shm", "-journal")))
+                with closing(sqlite3.connect(Path(src).as_uri()+"?mode=ro", uri=True)) as db_conn:
+                    self.assertEqual(db_conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
                     observed.append(db_conn.execute("SELECT COUNT(*) FROM decks").fetchone()[0])
             return real_replace(src, dest)
 
@@ -989,7 +1103,7 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(self.call("deck", "show", "14")["deck"]["num_commanders"], 2)
         self.assertEqual(self.call("audit")["errors"], [])
         with closing(connect(self.db)) as c:
-            self.assertEqual(c.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(c.execute("PRAGMA journal_mode").fetchone()[0], "delete")
             self.assertEqual(c.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         self.assertIn("未注册", self.call("deck", "import", "01", str(
             self.repo/"01_test.txt"), "--author", "本人", ok=False))
