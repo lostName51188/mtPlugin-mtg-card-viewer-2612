@@ -173,6 +173,9 @@ def parser():
     arg("deck import|deck meta|deck copy", "--source-json", type=Path)
     arg("deck import", "--metadata-json", type=Path)
     arg("deck import", "--fetch-scryfall", action="store_true")
+    arg("deck import", "--import-printings", action="store_true",
+        help="把牌表里的 (系列) 收藏编号登记为套牌印次，不覆盖已继承的库存印次")
+    arg("deck import", "--default-lang", help="--import-printings 使用的默认语言代码，如 zhs")
     arg("deck import", "--commanders", type=int, choices=[1, 2], default=1)
     arg("deck import", "--repo-txt-file")
     for flag in ("--title", "--short-name"):
