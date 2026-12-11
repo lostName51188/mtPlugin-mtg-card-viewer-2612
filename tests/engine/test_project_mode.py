@@ -274,6 +274,91 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(commander(clone)["printings"][0]["set_code"], "lea")
         self.audit()
 
+    def slot_printings(self, deck_id):
+        cards = self.call("deck", "show", deck_id)["data"]["cards"]
+        return {c["en_name"]: {(p["set_code"], p["collector_number"], p["lang"], p["finish"]): p["qty"]
+                               for p in c["printings"]} for c in cards}
+
+    def import_listing(self, listing, *args, ok=True):
+        return self.call("deck", "import", "--deck-id", "auto", "--file", listing, "--commander", "Front",
+                         "--metadata-json", self.metadata, *args, ok=ok)
+
+    def test_import_printings_is_off_by_default_and_rejects_friend_deck(self):
+        self.call("init")
+        did = self.import_deck("--owner", "--default-source", "new")["data"]["deck_id"]
+        self.assertEqual({k: v for k, v in self.slot_printings(did).items() if v}, {})
+        self.assertIn("--import-printings 与 --friend 互斥",
+                      str(self.import_deck("--friend", "牌友", "--import-printings", ok=False)["errors"]))
+        self.assertIn("--default-lang 需要与 --import-printings 同用",
+                      str(self.import_deck("--owner", "--default-source", "new", "--default-lang", "zhs",
+                                           ok=False)["errors"]))
+        self.assertIn("--default-lang 需要两到三位语言代码",
+                      str(self.import_deck("--owner", "--default-source", "new", "--import-printings",
+                                           "--default-lang", "zhongwen", ok=False)["errors"]))
+        self.audit()
+
+    def test_import_printings_reads_set_collector_number_and_finish(self):
+        self.call("init")
+        did = self.import_deck("--owner", "--default-source", "new", "--import-printings")["data"]["deck_id"]
+        slots = self.slot_printings(did)
+        self.assertEqual(slots["Forest"], {("m21", "12", "", ""): 97})
+        self.assertEqual(slots["Sol Ring"], {("cmm", "123", "", "foil"): 1})
+        self.assertEqual(slots["Chrome Mox"], {})
+        self.assertEqual(slots["Front // Back"], {})
+        self.audit()
+
+    def test_import_printings_skips_unowned_slots_without_raising(self):
+        self.call("init")
+        result = self.import_deck("--owner", "--default-source", "unowned", "--import-printings")
+        did = result["data"]["deck_id"]
+        self.assertEqual(result["data"]["imported_printings"], {"imported": 0, "skipped": 2})
+        self.assertIn("槽位为未持有", str(result["warnings"]))
+        self.assertEqual({k: v for k, v in self.slot_printings(did).items() if v}, {})
+        self.audit()
+
+    def test_import_printings_warns_instead_of_aborting_on_unusable_lines(self):
+        self.call("init")
+        listing = self.base/"incomplete.txt"
+        listing.write_text("Commander:\n1 Front\nDeck:\n97x Forest (M21) 12\n"
+                           "1x Sol Ring (CMM) 123 *X*\n1 Chrome Mox (CMM)\n")
+        result = self.import_listing(listing, "--owner", "--default-source", "new", "--import-printings")
+        warnings = str(result["warnings"])
+        self.assertIn("只有系列没有收藏编号", warnings)
+        self.assertIn("标记无法识别", warnings)
+        slots = self.slot_printings(result["data"]["deck_id"])
+        self.assertEqual(slots["Forest"], {("m21", "12", "", ""): 97})
+        self.assertEqual(slots["Sol Ring"], {})
+        self.assertEqual(slots["Chrome Mox"], {})
+        self.audit()
+
+    def test_import_printings_never_overwrites_inherited_stock(self):
+        self.call("init")
+        self.call("binder", "add", "Forest", "--qty", "97")
+        self.call("printing", "set", "Forest", "--location", "binder", "--set", "eld",
+                  "--collector-number", "269", "--qty", "97")
+        sources = self.base/"sources.json"
+        sources.write_text(json.dumps({"Forest": "binder"}))
+        result = self.import_deck("--owner", "--default-source", "new", "--source-json", sources,
+                                  "--import-printings")
+        slots = self.slot_printings(result["data"]["deck_id"])
+        self.assertEqual(slots["Forest"], {("eld", "269", "", ""): 97})
+        self.assertEqual(result["data"]["imported_printings"], {"imported": 1, "skipped": 1})
+        self.assertIn("不覆盖既有归属", str(result["warnings"]))
+        self.audit()
+
+    def test_import_printings_accumulates_same_name_lines_within_slot(self):
+        self.call("init")
+        listing = self.base/"basics.txt"
+        listing.write_text("Commander:\n1 Front\nDeck:\n50x Forest (M21) 12\n47x Forest (ELD) 269\n"
+                           "1x Sol Ring (CMM) 123 *F*\n1 Chrome Mox\n")
+        result = self.import_listing(listing, "--owner", "--default-source", "new",
+                                     "--import-printings", "--default-lang", "ZHS")
+        slots = self.slot_printings(result["data"]["deck_id"])
+        self.assertEqual(slots["Forest"], {("m21", "12", "zhs", ""): 50, ("eld", "269", "zhs", ""): 47})
+        self.assertEqual(slots["Sol Ring"], {("cmm", "123", "zhs", "foil"): 1})
+        self.assertEqual(result["data"]["imported_printings"], {"imported": 98, "skipped": 0})
+        self.audit()
+
     def test_migration_rejects_pending_and_missing_lock_without_publication(self):
         self.old_project()
         backup = next((self.database.parent/"backups").iterdir())
