@@ -354,6 +354,7 @@ def printing_set_batch(conn, args):
     specs = read_json(args.batch_json)
     if not isinstance(specs, list) or not specs or not all(isinstance(s, dict) for s in specs):
         raise ValueError("--batch-json 需要非空对象数组")
+    cleared = set()
     for index, spec in enumerate(specs, 1):
         label = f"--batch-json 第 {index} 条"
         unknown = sorted(set(spec) - set(BATCH_PRINTING_KEYS))
@@ -382,10 +383,15 @@ def printing_set_batch(conn, args):
             ref = deck_printing_ref(conn, args.location, name, role)
         else:
             ref = args.location
+        target_key = (ref, name)
+        # Clear existing printings at most once per card/slot in a --replace batch.
+        should_replace = replace and target_key not in cleared
+        if should_replace:
+            cleared.add(target_key)
         if ref == "binder":
-            binders.entries_set_printing(conn, name, printing, qty, replace=replace)
+            binders.entries_set_printing(conn, name, printing, qty, replace=should_replace)
         else:
-            if replace:
+            if should_replace:
                 printings.clear(conn, ref, name)
             printings.assign(conn, ref, name, printing, qty)
     return {"printing_batch": len(specs)}
