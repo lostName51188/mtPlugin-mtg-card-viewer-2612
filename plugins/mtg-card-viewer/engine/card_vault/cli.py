@@ -43,6 +43,7 @@ binder create
 binder update
 binder delete
 binder apply
+viewer snapshot
 binder add
 binder remove
 binder set
@@ -65,7 +66,7 @@ backup create
 rollback""".splitlines()
 
 READ = {"status", "doctor", "schema status", "printing list", "card lookup", "deck list", "deck show",
-        "deck diff", "binder list", "binder show", "inventory search", "history", "audit", "backup list"}
+        "deck diff", "binder list", "binder show", "inventory search", "viewer snapshot", "history", "audit", "backup list"}
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -251,6 +252,10 @@ def inspect(conn, a, p):
     if cmd == "inventory search":
         return queries.inventory(conn, a.term, scope=a.scope, include_unowned=a.include_unowned, gc=a.gc, unverified=a.unverified,
                                  source=a.source, bucket=a.bucket, color=a.color, within_colors=a.within_colors)
+    if cmd == "viewer snapshot":
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        return queries.viewer_snapshot(conn)
     if cmd == "history":
         return queries.history(conn, a.tx_id, a.deck, a.card, a.limit)
     if cmd == "audit":
@@ -303,6 +308,39 @@ def checkpoint(conn, path):
     busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
     wal = Path(str(path) + "-wal")
     return not busy and not (wal.exists() and wal.stat().st_size)
+
+
+def checkpoint_database(conn, path):
+    journal = Path(f"{path}-journal")
+    wal = Path(f"{path}-wal")
+    error = None
+    try:
+        checkpointed = conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        if not checkpointed:
+            checkpointed = checkpoint(conn, path)
+            delete_mode = db.switch_to_delete(conn, raise_on_error=True)
+            checkpointed = checkpointed and delete_mode
+        if checkpointed and journal.exists():
+            # Rewrite the same header value so SQLite removes the journal at commit.
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            conn.execute(f"PRAGMA user_version={version}")
+    except (sqlite3.Error, OSError) as exc:
+        checkpointed = False
+        error = str(exc)
+
+    remaining_files = [str(sidecar) for sidecar in (journal, wal) if sidecar.exists()]
+    if checkpointed and not remaining_files:
+        return {"checkpointed": True}
+
+    details = dict(checkpointed=False, remaining_files=remaining_files)
+    messages = []
+    if error is not None:
+        details["checkpoint_error"] = error
+        messages.append(error)
+    if remaining_files:
+        messages.append("仍存在数据库附属文件 " + "、".join(remaining_files))
+    messages.append("停止所有写入程序后重跑 checkpoint。")
+    raise VaultError("WAL_NOT_CHECKPOINTED", "。".join(messages), **details)
 
 
 def pending_entries(folder, files, p):
@@ -509,13 +547,12 @@ def run(a):
                 db.validate_database(conn, p)
                 if write:
                     recover(conn, p)
-                    conn.execute("PRAGMA journal_mode=WAL")
                 if cmd == "backup list":
                     return None, [f.name for f in proj.backups(p, db.meta(conn, "vault_id"))]
                 if cmd == "checkpoint":
-                    if not a.dry_run and not checkpoint(conn, p.db):
-                        raise ValueError("WAL_NOT_CHECKPOINTED")
-                    return None, {"checkpointed": not a.dry_run}
+                    if a.dry_run:
+                        return None, {"checkpointed": False}
+                    return None, checkpoint_database(conn, p.db)
                 if checking:
                     outputs, _ = sync_outputs(conn, p, a, generate=True)
                     changes, issues = proj.changes(conn, p, outputs, check=True, check_unrendered=a.target == "all")
@@ -527,10 +564,21 @@ def run(a):
                 with closing(db.connect(":memory:")) as prior:
                     conn.backup(prior)
                     result = transaction(conn, prior, p, a, write, publication if creating else None)
-                if write and not checkpoint(conn, stage if creating else p.db):
-                    if creating:
+                if write:
+                    try:
+                        checkpointed = checkpoint(conn, stage if creating else p.db)
+                        delete_mode = db.switch_to_delete(conn, raise_on_error=not creating)
+                    except (sqlite3.Error, OSError) as exc:
+                        if creating:
+                            raise
+                        checkpointed = delete_mode = False
+                        result[1]["checkpoint_error"] = str(exc)
+                    if creating and not checkpointed:
                         raise ValueError("首次建库 WAL checkpoint 未完成")
-                    result[1].setdefault("warnings", []).append("WAL_NOT_CHECKPOINTED")
+                    if not (checkpointed and delete_mode):
+                        warnings = result[1].setdefault("warnings", [])
+                        if "WAL_NOT_CHECKPOINTED" not in warnings:
+                            warnings.append("WAL_NOT_CHECKPOINTED")
             if creating:
                 os.replace(stage, p.db)
                 publication.pop_all()
@@ -579,7 +627,7 @@ def transaction(conn, prior, p, a, write, publication=None):
                     "registry_source": "DECK_REGISTRY = [\n]\n"}.items():
                 db.set_meta(conn, key, value)
             result["gitignore_recommended"] = [".mtg-vault/migrations/", ".mtg-vault/backups/", ".mtg-vault/*.lock",
-                                               ".mtg-vault/*-wal", ".mtg-vault/*-shm"]
+                                               ".mtg-vault/*-wal", ".mtg-vault/*-shm", ".mtg-vault/*-journal"]
         elif cmd == "rollback":
             folder_to_restore = next((f for f in proj.backups(p, db.meta(conn, "vault_id")) if f.name == a.backup_id), None)
             if not folder_to_restore:

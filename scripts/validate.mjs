@@ -35,7 +35,7 @@ const FORBIDDEN_FILE_RES = [
   new RegExp('^\\.net' + 'rc$', 'i'),
   new RegExp('\\.py[co]$', 'i'),
   new RegExp('^__py' + 'cache__$', 'i'),
-  new RegExp('\\.sqlite3(?:-wal|-shm|\\.lock)?$', 'i'),
+  new RegExp('\\.sqlite3(?:-wal|-shm|-journal|\\.lock)?$', 'i'),
   /^\.DS_Store$/,
   /^\._/,
 ];
