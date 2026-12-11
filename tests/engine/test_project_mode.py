@@ -363,6 +363,33 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(result["data"]["imported_printings"], {"imported": 98, "skipped": 0})
         self.audit()
 
+    def test_import_printings_deducts_partially_inherited_allocations(self):
+        self.call("init")
+        sources = self.base/"sources.json"
+        sources.write_text(json.dumps({"Forest": "in_transit"}))
+        cases = (
+            ("forward", "50x Forest (M21) 12\n47x Forest (ELD) 269",
+             {("m21", "12", "", ""): 50, ("eld", "269", "", ""): 47}, 48),
+            ("reversed", "47x Forest (ELD) 269\n50x Forest (M21) 12",
+             {("m21", "12", "", ""): 50, ("eld", "269", "", ""): 47}, 48),
+            ("extra_same_printing", "60x Forest (M21) 12\n37x Forest (ELD) 269",
+             {("m21", "12", "", ""): 60, ("eld", "269", "", ""): 37}, 48),
+        )
+        for name, forest_lines, expected, imported_count in cases:
+            with self.subTest(case=name):
+                self.call("transit", "add", "Forest", "--qty", "50", "--set", "m21", "--collector-number", "12")
+                listing = self.base/f"{name}.txt"
+                listing.write_text(f"Commander:\n1 Front\nDeck:\n{forest_lines}\n"
+                                   "1x Sol Ring (CMM) 123 *F*\n1 Chrome Mox\n")
+                result = self.import_listing(listing, "--owner", "--default-source", "new",
+                                             "--source-json", sources, "--import-printings")
+                slots = self.slot_printings(result["data"]["deck_id"])
+                self.assertEqual(slots["Forest"], expected)
+                self.assertEqual(slots["Sol Ring"], {("cmm", "123", "", "foil"): 1})
+                self.assertEqual(result["data"]["imported_printings"], {"imported": imported_count, "skipped": 0})
+                self.assertEqual(result["warnings"], [])
+                self.audit()
+
     def test_migration_rejects_pending_and_missing_lock_without_publication(self):
         self.old_project()
         backup = next((self.database.parent/"backups").iterdir())
