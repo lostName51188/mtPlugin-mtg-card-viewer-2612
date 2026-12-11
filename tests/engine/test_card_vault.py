@@ -473,6 +473,79 @@ class VaultTest(unittest.TestCase):
         with closing(connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM card_printings").fetchone()[0], 0)
 
+    def test_printing_set_batch_json(self):
+        self.call("binder", "set", "Beta", "--qty", "4")
+        batch = [dict(en_name="Beta", set_code="cmm", collector_number="410", qty=2, set_name="Masters"),
+                 dict(name="Academy Ruins", set_code="cmm", collector_number="411", lang="zhs", finish="foil")]
+        dry = self.call("printing", "set", "--location", "binder", "--batch-json", json.dumps(batch), "--dry-run")
+        self.assertEqual((dry["dry_run"], dry["printing_batch"]), (True, 2))
+        self.assertEqual(self.lookup("Beta")["binder_items"][0]["printings"], [])
+        result = self.call("printing", "set", "--location", "binder", "--batch-json", json.dumps(batch))
+        self.assertEqual(result["printing_batch"], 2)
+        self.assertEqual([(r["set_code"], r["collector_number"], r["lang"], r["finish"], r["qty"], r["set_name"])
+                          for r in self.lookup("Beta")["binder_items"][0]["printings"]],
+                         [("cmm", "410", "", "", 2, "Masters")])
+        self.assertEqual([(r["collector_number"], r["lang"], r["finish"], r["qty"])
+                          for r in self.lookup("Academy Ruins")["binder_items"][0]["printings"]],
+                         [("411", "zhs", "foil", 1)])
+        # 命令行给出的是整批默认值，单条可以覆盖。
+        defaults = [dict(en_name="Beta", set_code="cmm", collector_number="412"),
+                    dict(en_name="Beta", set_code="cmm", collector_number="413", lang="ja")]
+        self.call("printing", "set", "--location", "binder", "--lang", "zhs", "--finish", "foil",
+                  "--batch-json", json.dumps(defaults))
+        self.assertEqual([(r["collector_number"], r["lang"], r["finish"], r["qty"])
+                          for r in self.lookup("Beta")["binder_items"][0]["printings"]],
+                         [("410", "", "", 2), ("412", "zhs", "foil", 1), ("413", "ja", "foil", 1)])
+        self.call("printing", "set", "--location", "binder", "--batch-json", json.dumps(
+            [dict(en_name="Beta", set_code="cmm", collector_number="414", replace=True)]))
+        self.assertEqual([(r["collector_number"], r["qty"])
+                          for r in self.lookup("Beta")["binder_items"][0]["printings"]], [("414", 1)])
+        # 批量是单事务：任何一条失败都不得留下前面几条的写入。
+        before = tree(self.root)
+        overflow = [dict(en_name="Beta", set_code="cmm", collector_number="415"),
+                    dict(en_name="Academy Ruins", set_code="cmm", collector_number="416", qty=5)]
+        self.assertIn("PRINTING_OVERFLOW", self.call("printing", "set", "--location", "binder",
+                                                     "--batch-json", json.dumps(overflow), ok=False))
+        self.assertEqual(tree(self.root), before)
+        path = self.root/"printings.json"
+        path.write_text(json.dumps([dict(en_name="Captain", set_code="cmm", collector_number="1", role="commander"),
+                                    dict(en_name="Alpha", set_code="cmm", collector_number="2"),
+                                    dict(en_name="Forest", set_code="cmm", collector_number="3", qty=3)]),
+                        encoding="utf-8")
+        self.call("printing", "set", "--location", "deck:01", "--batch-json", str(path))
+        self.assertEqual([(r["set_code"], r["collector_number"], r["qty"])
+                          for r in self.lookup("Captain")["deck_cards"][0]["printings"]], [("cmm", "1", 1)])
+        self.assertEqual([r["collector_number"] for r in self.lookup("Alpha")["deck_cards"][0]["printings"]], ["2"])
+        self.assertEqual([(r["collector_number"], r["qty"])
+                          for r in self.lookup("Forest")["deck_cards"][0]["printings"]], [("3", 3)])
+        self.assertEqual(self.call("audit")["errors"], [])
+        self.assertIn("FRIEND_DECK_PRINTING", self.call(
+            "printing", "set", "--location", "deck:14", "--batch-json",
+            json.dumps([dict(en_name="Forest", set_code="cmm", collector_number="1")]), ok=False))
+
+    def test_printing_set_rejects_incomplete_arguments(self):
+        batch = json.dumps([dict(en_name="Beta", set_code="cmm", collector_number="410")])
+        self.assertIn("--batch-json", self.call("printing", "set", "Beta", "--location", "binder", "--set", "cmm",
+                                                "--collector-number", "410", "--batch-json", batch, ok=False))
+        self.assertIn("--location", self.call("printing", "set", "--batch-json", batch, ok=False))
+        for entry, message in (([], "非空"),
+                               ([dict(en_name="Beta", set_code="cmm")], "collector_number"),
+                               ([dict(set_code="cmm", collector_number="410")], "en_name"),
+                               ([dict(en_name="Beta", set_code="cmm", collector_number="410", rarity=5)], "字符串"),
+                               ([dict(en_name="Beta", set_code="cmm", collector_number="410", qty=0)], "正整数"),
+                               ([dict(en_name="Beta", set_code="cmm", collector_number="410", role="side")], "role"),
+                               ([dict(en_name="Beta", set_code="cmm", collector_number="410", collectorNumber="410")],
+                                "未知字段")):
+            with self.subTest(entry=entry):
+                self.assertIn(message, self.call("printing", "set", "--location", "binder",
+                                                 "--batch-json", json.dumps(entry), ok=False))
+        for args in (["--location", "binder", "--set", "cmm", "--collector-number", "410"],
+                     ["Beta", "--location", "binder", "--collector-number", "410"],
+                     ["Beta", "--location", "binder", "--set", "cmm"]):
+            with self.subTest(args=args):
+                self.assertIn("printing set 需要", self.call("printing", "set", *args, ok=False))
+        self.assertEqual(self.lookup("Beta")["binder_items"][0]["printings"], [])
+
     def test_swap_moves_before_cascade_and_explicit_selection(self):
         version = ["--set", "tst", "--collector-number", "7", "--lang", "zhs", "--finish", "foil"]
         self.call("printing", "set", "Alpha", "--location", "deck:01", *version)

@@ -36,4 +36,4 @@ description: 当用户说“检查项目牌册”“创建本地牌册”“初�
 
 **旧库与副本版本。** 检查 `mtg_vault_status` 返回的 `vault_schema_version` 和 `migration_required`。需要迁移时用项目引擎前缀执行 `doctor`、`schema migrate --dry-run`。核对预览后，用同一前缀和审计参数执行 `schema migrate --apply`，再回读状态。撞号库保留错误码和诊断详情。
 
-查询副本分配用 `printing list <英文名>`。例如用 `printing set "Sol Ring" --location binder --set cmm --collector-number 410 --lang zhs --finish foil --qty 1` 登记一张有实物依据的简中闪卡，并附上写入审计参数。用 `card lookup` 回读所在位置的分配和余量；未绑定在途版本单独汇总。描述库存时，仅对有分配记录的副本说明版本、语言和工艺。
+查询副本分配用 `printing list <英文名>`。例如用 `printing set "Sol Ring" --location binder --set cmm --collector-number 410 --lang zhs --finish foil --qty 1` 登记一张有实物依据的简中闪卡，并附上写入审计参数。多张一起登记用 `printing set --location <位置> --batch-json '<JSON 数组或文件路径>'`，每条给 `en_name`（或 `name`）、`set_code`、`collector_number`，可选 `qty`、`role`、`replace` 与版本元数据；`--lang`、`--finish`、`--qty` 等命令行值作为整批默认值，单条可覆盖。整批是单事务，任一条失败则全部回滚；先加 `--dry-run` 预览。用 `card lookup` 回读所在位置的分配和余量；未绑定在途版本单独汇总。描述库存时，仅对有分配记录的副本说明版本、语言和工艺。
