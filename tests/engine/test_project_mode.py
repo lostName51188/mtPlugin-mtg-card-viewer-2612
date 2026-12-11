@@ -1287,9 +1287,20 @@ sys.exit(cli.main(sys.argv[1:]))
         self.assertEqual(error["errors"], [
             f"孤立 pending {pending.parent.name}: 检测到旧格式中断记录，记录目录为 {pending.parent}。"
             "若确认这是旧版本留下的首次建册中断记录，且该目录里的投影没有需要保留的内容，"
-            "请删除本次建册留下的投影文件、配置文件和这个备份目录，再重新执行 init。"
+            "请删除本次建册留下的投影文件、配置文件和这个备份目录，并由内向外删除本次建册创建、现已为空的投影目录（如 套牌 及其上级），再重新执行 init。"
         ])
         self.assertEqual(project_snapshot(), before)
+
+        # Following the printed manual steps must let init succeed in place.
+        shutil.rmtree(pending.parent)
+        for path in list(self.repo.rglob("*")):
+            if path.is_file() and ".mtg-vault" not in path.relative_to(self.repo).parts:
+                path.unlink()  # every projection and the config came from the interrupted init
+        for directory in sorted((d for d in self.repo.rglob("*") if d.is_dir()),
+                                key=lambda d: len(d.parts), reverse=True):
+            if ".mtg-vault" not in directory.parts and not any(directory.iterdir()):
+                directory.rmdir()
+        self.call("init")
 
     def test_init_preserves_projections_owned_by_other_published_db(self):
         docs = self.repo/"vault"

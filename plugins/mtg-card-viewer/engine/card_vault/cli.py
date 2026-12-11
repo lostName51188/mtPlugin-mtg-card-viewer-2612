@@ -340,7 +340,7 @@ def recover_unpublished_init(p):
                 raise ValueError(
                     f"检测到旧格式中断记录，记录目录为 {folder}。"
                     "若确认这是旧版本留下的首次建册中断记录，且该目录里的投影没有需要保留的内容，"
-                    "请删除本次建册留下的投影文件、配置文件和这个备份目录，再重新执行 init。"
+                    "请删除本次建册留下的投影文件、配置文件和这个备份目录，并由内向外删除本次建册创建、现已为空的投影目录（如 套牌 及其上级），再重新执行 init。"
                 )
             if m["operation"] != "init" or "init_destination" not in m:
                 raise ValueError("无法确认事务属于首次建册")
