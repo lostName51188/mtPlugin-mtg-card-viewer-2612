@@ -523,6 +523,31 @@ class VaultTest(unittest.TestCase):
             "printing", "set", "--location", "deck:14", "--batch-json",
             json.dumps([dict(en_name="Forest", set_code="cmm", collector_number="1")]), ok=False))
 
+    def test_printing_set_batch_replace_preserves_multiple_entries_for_same_card(self):
+        self.call("binder", "set", "Beta", "--qty", "4")
+        self.call("printing", "set", "Beta", "--location", "binder", "--set", "cmm", "--collector-number", "414")
+        binder_batch = [dict(en_name="Beta", set_code="cmm", collector_number="415", qty=2),
+                        dict(en_name="Beta", set_code="cmm", collector_number="416", qty=2)]
+        self.call("printing", "set", "--location", "binder", "--replace", "--batch-json", json.dumps(binder_batch))
+        self.assertEqual([(r["collector_number"], r["qty"])
+                          for r in self.lookup("Beta")["binder_items"][0]["printings"]],
+                         [("415", 2), ("416", 2)])
+        before = tree(self.root)
+        overflow = [dict(en_name="Beta", set_code="cmm", collector_number="417", qty=2),
+                    dict(en_name="Beta", set_code="cmm", collector_number="418", qty=3)]
+        self.assertIn("PRINTING_OVERFLOW", self.call("printing", "set", "--location", "binder", "--replace",
+                                                     "--batch-json", json.dumps(overflow), ok=False))
+        self.assertEqual(tree(self.root), before)
+        self.call("printing", "set", "Forest", "--location", "deck:01", "--set", "cmm", "--collector-number", "3",
+                  "--qty", "3")
+        deck_batch = [dict(en_name="Forest", set_code="cmm", collector_number="10", qty=1),
+                      dict(en_name="Forest", set_code="cmm", collector_number="11", qty=2)]
+        self.call("printing", "set", "--location", "deck:01", "--replace", "--batch-json", json.dumps(deck_batch))
+        self.assertEqual([(r["collector_number"], r["qty"])
+                          for r in self.lookup("Forest")["deck_cards"][0]["printings"]],
+                         [("10", 1), ("11", 2)])
+        self.assertEqual(self.call("audit")["errors"], [])
+
     def test_printing_set_rejects_incomplete_arguments(self):
         batch = json.dumps([dict(en_name="Beta", set_code="cmm", collector_number="410")])
         self.assertIn("--batch-json", self.call("printing", "set", "Beta", "--location", "binder", "--set", "cmm",
