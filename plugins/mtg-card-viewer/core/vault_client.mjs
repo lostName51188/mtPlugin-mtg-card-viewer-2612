@@ -351,10 +351,8 @@ export class VaultClient {
           in_transit_items: (data.in_transit_items || []).filter(row => row.status === 'ordered'),
         });
         for (const row of data.deck_cards || []) {
-          const deck = this.decks.get(row.deck_id);
-          if (!deck) throw new Error('缺少套牌归属，请刷新库存');
-          const group = deck.is_owner_deck === 1 ? value.own_deck_cards : value.friend_deck_cards;
-          group.push({ ...row, deck_title: deck.title, deck_short_name: deck.short_name, deck_author: deck.author });
+          const group = row.is_owner_deck === 1 ? value.own_deck_cards : value.friend_deck_cards;
+          group.push(row);
         }
         value.owned = value.binder_items.some(row => row.qty >= 1) || value.own_deck_cards.some(row => row.physical_status === 'genuine');
       }

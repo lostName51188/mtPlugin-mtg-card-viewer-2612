@@ -46,6 +46,14 @@ def parse_list(text):
     return entries
 
 
+def _printed_zh_name(record):
+    top = (record.get("printed_name") or "").strip()
+    if top:
+        return top
+    faces = [(f.get("printed_name") or "").strip() for f in record.get("card_faces") or ()]
+    return " // ".join(faces) if faces and all(faces) else ""
+
+
 def fetch_metadata(names):
     last = None
 
@@ -76,9 +84,10 @@ def fetch_metadata(names):
             if exc.code != 404:
                 raise
             prints = []
-        chinese = next((r for r in prints if r.get("lang") == "zhs" and r["name"] == name), {})
-        faces = [f.get("printed_name", "") for f in chinese.get("card_faces", [])]
-        card["zh_name"] = chinese.get("printed_name") or (" // ".join(faces) if faces and all(faces) else "")
+        card["zh_name"] = next(
+            (zh for r in prints if r.get("lang") == "zhs" and r.get("name") == name and (zh := _printed_zh_name(r))),
+            "",
+        )
     return {"data": list(cards.values())}
 
 
