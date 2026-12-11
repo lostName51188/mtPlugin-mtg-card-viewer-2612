@@ -730,6 +730,96 @@ def deck_meta(conn, args):
     return {k: target[k] for k in ("deck_id", "title", "author", "is_owner_deck")}
 
 
+PRINTING_MARKS = {"F": "foil", "E": "etched"}
+
+
+def import_list_printings(conn, did, args, entries, commanders):
+    """Attach printings parsed from the deck list to freshly imported slots.
+
+    Existing attributions inherited from binder / proxy / transit stock are never overwritten;
+    only the unallocated remainder of a slot can receive a list printing.
+    """
+    stats = {"imported": 0, "skipped": 0}
+    inherited = {}
+    for (name, qty, _), hint in zip(entries, args.printing_hints):
+        if hint is None:
+            continue
+        role = "commander" if name in commanders else "main"
+        ref = (did, role)
+        label = f"{name} ({hint['set_code']})"
+        if not hint["collector_number"]:
+            args._warnings.append(f"{label} 只有系列没有收藏编号，跳过印次导入")
+            stats["skipped"] += 1
+            continue
+        mark = (hint["mark"] or "").strip().upper()
+        finish = PRINTING_MARKS.get(mark, "")
+        if mark and not finish:
+            args._warnings.append(f"{label} 的 *{hint['mark']}* 标记无法识别，跳过印次导入")
+            stats["skipped"] += 1
+            continue
+        spec = dict(set_code=hint["set_code"], collector_number=hint["collector_number"],
+                    lang=args.default_lang, finish=finish)
+        try:
+            attrs = printings.attributes(spec)
+        except VaultError as error:
+            args._warnings.append(f"{label} 印次字段无效（{error}），跳过印次导入")
+            stats["skipped"] += 1
+            continue
+        slot = one(conn, "SELECT physical_status FROM deck_cards WHERE deck_id=? AND en_name=? AND role=?",
+                   (did, name, role))
+        if slot["physical_status"] in ("untracked", "unowned"):
+            args._warnings.append(f"{label} 槽位为{'未追踪' if slot['physical_status'] == 'untracked' else '未持有'}，"
+                                  "跳过印次导入")
+            stats["skipped"] += 1
+            continue
+        slot_key = (ref, name)
+        if slot_key not in inherited:
+            counts = {}
+            for row in printings.allocations(conn, ref, name):
+                pkey = tuple(row[k] for k in printings.ATTRS)
+                counts[pkey] = counts.get(pkey, 0) + row["qty"]
+            inherited[slot_key] = counts
+        counts = inherited[slot_key]
+        pkey = tuple(attrs[k] for k in printings.ATTRS)
+        needed = qty
+        if counts.get(pkey, 0):
+            covered = min(needed, counts[pkey])
+            counts[pkey] -= covered
+            needed -= covered
+        if needed > 0:
+            for row_key, avail in counts.items():
+                if avail <= 0:
+                    continue
+                r_set, r_cn, r_lang, r_finish = row_key
+                if r_set != attrs["set_code"] or r_cn != attrs["collector_number"]:
+                    continue
+                if attrs["lang"] and r_lang != attrs["lang"]:
+                    continue
+                if attrs["finish"]:
+                    if r_finish != attrs["finish"]:
+                        continue
+                elif r_finish not in ("", "nonfoil"):
+                    continue
+                covered = min(needed, avail)
+                counts[row_key] -= covered
+                needed -= covered
+                if needed <= 0:
+                    break
+        if needed <= 0:
+            continue
+        room = printings.capacity(conn, ref, name) - sum(r["qty"] for r in printings.allocations(conn, ref, name))
+        if room <= 0:
+            args._warnings.append(f"{label} 槽位已继承库存印次，不覆盖既有归属")
+            stats["skipped"] += 1
+            continue
+        take = min(needed, room)
+        printings.assign(conn, ref, name, spec, take)
+        stats["imported"] += take
+        if take < needed:
+            args._warnings.append(f"{label} 仅导入 {take}/{needed} 张，其余不覆盖既有归属")
+    return stats
+
+
 def deck_import(conn, args):
     from .deck_input import apply_metadata, metadata_classification
     auto = args.deck_id == "auto"
@@ -822,6 +912,8 @@ def deck_import(conn, args):
             binder_section_label=cat, physical_status=status, note=slot_notes.get(name, "")))
         credit(conn, did, name, role, pending)
     result = {"deck_id": did}
+    if getattr(args, "import_printings", False):
+        result["imported_printings"] = import_list_printings(conn, did, args, entries, commanders)
     if auto and args.dry_run:
         result["preview_deck_id_ephemeral"] = True
     if hasattr(args, "metadata_snapshot"):

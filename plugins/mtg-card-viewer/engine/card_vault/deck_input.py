@@ -18,7 +18,12 @@ from .formats import infer_bucket, normalize_slot_note
 from .queries import exact_cards
 
 
-def parse_list(text):
+PRINTING_SUFFIX = re.compile(
+    r"\s+\((?P<set_code>[\w-]+)\)(?:\s+(?P<collector_number>[^\s*]+))?"
+    r"(?:\s+\*(?P<mark>[^*]+)\*)?$|\s+\*(?P<bare_mark>F)\*$")
+
+
+def _parse_lines(text):
     section = "deck"
     entries = []
     for line in text.lstrip("\ufeff").splitlines():
@@ -41,9 +46,22 @@ def parse_list(text):
         card_text = re.sub(r"(?:\s+\[[^]]+\])+$", "", card_text)
         commander_tag = "*CMDR*" in card_text or any(tag.casefold().startswith("commander") for tag in tags)
         card_text = card_text.replace(" *CMDR*", "")
-        name = re.sub(r"\s+\([\w-]+\)(?:\s+[^\s*]+)?(?:\s+\*[^*]+\*)?$|\s+\*F\*$", "", card_text)
-        entries.append((name, int(match[1]), commander_tag or section.startswith("commander")))
+        suffix = PRINTING_SUFFIX.search(card_text)
+        name = PRINTING_SUFFIX.sub("", card_text)
+        hint = None
+        if suffix and suffix["set_code"]:
+            hint = {"set_code": suffix["set_code"], "collector_number": suffix["collector_number"],
+                    "mark": suffix["mark"] or suffix["bare_mark"] or ""}
+        entries.append((name, int(match[1]), commander_tag or section.startswith("commander"), hint))
     return entries
+
+
+def parse_list(text):
+    return [(name, qty, head) for name, qty, head, _ in _parse_lines(text)]
+
+
+def parse_list_with_printings(text):
+    return _parse_lines(text)
 
 
 def _printed_zh_name(record):
@@ -169,7 +187,21 @@ def prepare_import(a, paths):
         raise ValueError("牌友套牌不能指定实体来源")
     if len(a.commander) > 2:
         raise ValueError("需要一至两位主将")
-    a.list_entries = parse_list(Path(a.file).read_text(encoding="utf-8-sig"))
+    if a.import_printings and a.author != "本人":
+        raise ValueError("--import-printings 与 --friend 互斥，牌友套牌不能导入印次")
+    if a.default_lang and not a.import_printings:
+        raise ValueError("--default-lang 需要与 --import-printings 同用")
+    a.default_lang = (a.default_lang or "").strip().lower()
+    if a.default_lang and not re.fullmatch(r"[a-z]{2,3}", a.default_lang):
+        raise ValueError("--default-lang 需要两到三位语言代码")
+    text = Path(a.file).read_text(encoding="utf-8-sig")
+    if a.import_printings:
+        parsed = parse_list_with_printings(text)
+        a.list_entries = [(name, qty, head) for name, qty, head, _ in parsed]
+        a.printing_hints = [hint for _, _, _, hint in parsed]
+    else:
+        a.list_entries = parse_list(text)
+        a.printing_hints = []
     a.sources = (json.loads(a.source_json.read_text(encoding="utf-8"),
                             object_pairs_hook=unique_json_object("source-json")) if a.source_json else {})
     if not isinstance(a.sources, dict):
