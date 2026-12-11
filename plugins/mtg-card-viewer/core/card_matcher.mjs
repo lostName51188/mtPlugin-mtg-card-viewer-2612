@@ -7,7 +7,8 @@ const mana = /\{(?:[WUBRGCXYZST\d]+(?:\/[WUBRGP\d]+)?)\}/i;
 const jargon = /指挥官|套牌|换入|换出|抓牌|反击|法术力|施放/;
 const han = /\p{Script=Han}/u;
 const front = s => s.split(' // ')[0];
-const cleanZh = s => s.replace(/\*+$/, '');
+export const cleanZh = value => typeof value === 'string' ? value.trim().replace(/\*+$/, '').trim() : '';
+export const preferredZh = (cachedZh, vaultZh) => cleanZh(cachedZh) || cleanZh(vaultZh);
 
 function lines(text) {
   const result = [];
@@ -50,18 +51,25 @@ export class CardMatcher {
       if (!this.buckets.has(prefix)) this.buckets.set(prefix, new Set());
       this.buckets.get(prefix).add(key.length);
     };
+    const metaByFront = new Map();
+    for (const item of meta.values()) {
+      if (!item.en_name?.includes(' // ')) continue;
+      const key = front(item.en_name).toLowerCase();
+      metaByFront.set(key, metaByFront.has(key) ? null : item);
+    }
     const add = (en_name, source, row = {}) => {
       const key = en_name.toLowerCase();
       if (this.cards.has(key)) return this.cards.get(key);
-      const cached = meta.get(key);
-      const card = { en_name, source, zh_name: '', in_vault_hint: 'none', ...row,
+      const cached = meta.get(key) || (!en_name.includes(' // ') && metaByFront.get(key));
+      const cachedZh = cleanZh(cached?.zh_name), vaultZh = cleanZh(row.zh_name);
+      const card = { en_name, source, in_vault_hint: 'none', ...row, zh_name: preferredZh(cachedZh, vaultZh),
         color_identity: row.color_identity || cached?.color_identity || '',
         is_game_changer: row.is_game_changer ?? cached?.is_game_changer ?? false };
       this.cards.set(key, card);
-      for (const name of [en_name, front(en_name), card.zh_name, front(card.zh_name)]) addName(cleanZh(name), card);
+      for (const name of [en_name, front(en_name), cachedZh, front(cachedZh), vaultZh, front(vaultZh)]) addName(name, card);
       return card;
     };
-    for (const row of vault) add(row.en_name, 'vault', { ...row, zh_name: cleanZh(row.zh_name || '') });
+    for (const row of vault) add(row.en_name, 'vault', row);
     for (const { en_name } of meta.values()) {
       if (en_name?.includes(' // ')) add(en_name, 'catalog');
     }
@@ -74,8 +82,9 @@ export class CardMatcher {
     }
     for (const [zh, en] of Object.entries(aliases)) {
       const card = this.cards.get(en.toLowerCase()) || add(en, 'catalog');
-      if (!card.zh_name) card.zh_name = zh;
-      addName(zh, card);
+      const clean = cleanZh(zh);
+      if (!card.zh_name) card.zh_name = clean;
+      addName(clean, card);
     }
     for (const [key, lengths] of this.buckets) this.buckets.set(key, [...lengths].sort((a, b) => b - a));
   }

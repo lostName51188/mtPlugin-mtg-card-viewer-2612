@@ -42,7 +42,7 @@ function element(tag) {
   };
 }
 const reply = (data,status = 200) => ({ok:status < 400,status,json:async () => structuredClone(data)});
-async function panel({state = snapshot(),storage = new Map(),id = bid,loopback = '',response,binderServer,health = assert.fail,skipSse = true} = {}) {
+async function panel({state = snapshot(),storage = new Map(),id = bid,loopback = '',response,binderServer,readDetail,cardDetail,health = assert.fail,skipSse = true} = {}) {
   const nodes = new Map();
   for (const [tagMarkup, tag, id] of html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
     const node = element(tag);
@@ -69,7 +69,7 @@ async function panel({state = snapshot(),storage = new Map(),id = bid,loopback =
   const storageAPI = {getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
   const timer = (fn,ms) => { timers.push({fn,ms}); return timers.length; };
   const ctx = {window,document,location,URL,URLSearchParams,crypto:{randomUUID},AbortController,TextDecoder,Blob,
-    setInterval:timer,clearInterval(){},setTimeout:timer,clearTimeout(){},sessionStorage:storageAPI,localStorage:storageAPI,
+    setInterval:timer,clearInterval(){},setTimeout:timer,clearTimeout(id){ if (timers[id-1]) timers[id-1].cleared = true; },sessionStorage:storageAPI,localStorage:storageAPI,
     history:{replaceState(a,b,url) { location.href = url.href; }},
     IntersectionObserver:class { constructor(fn) { observe = fn; } observe(n) { observed.add(n); } disconnect() { observed.clear(); } },
     async fetch(path,opts) {
@@ -77,7 +77,7 @@ async function panel({state = snapshot(),storage = new Map(),id = bid,loopback =
       requests.push({url,opts,body});
       if (binderServer && route.startsWith('/api/binder')) return fetch(new URL(path,binderServer),opts);
       if (route === '/api/binders') return reply({binders:state.binders,state_revision:state.state_revision,migration_required:state.migration_required});
-      if (route === '/api/binder') { assert.equal(url.searchParams.get('id'),'all'); return reply(state); }
+      if (route === '/api/binder') { assert.equal(url.searchParams.get('id'),'all'); return reply(readDetail ? await readDetail() : state); }
       if (route === '/api/binders/apply') {
         assert.equal(opts.headers['X-Viewer-Token'],token); assert.equal(body._viewer_token,token);
         validateBatch(body,token,token);
@@ -94,7 +94,7 @@ async function panel({state = snapshot(),storage = new Map(),id = bid,loopback =
         imageSignals.push(opts.signal);
         return new Promise((_,reject) => opts.signal.addEventListener('abort',()=>reject(Error('aborted'))));
       }
-      if (route === '/api/card') return reply({card:{id:'id',en_name:'Sol Ring',faces:[{name:'Sol Ring',oracle_text:'Add mana.'}],scryfall_uri:'https://scryfall.com/card/cmm/410'},
+      if (route === '/api/card') return reply({card:cardDetail || {id:'id',en_name:'Sol Ring',faces:[{name:'Sol Ring',oracle_text:'Add mana.'}],scryfall_uri:'https://scryfall.com/card/cmm/410'},
         vault:{found:false}});
       assert.fail('Unhandled '+route);
     }};
@@ -571,4 +571,132 @@ test('令牌失效后重载仍保留上次写入结果待核对的标记', async
   };
   p.get('save-token-reload').click();
   assert.equal(reloads, 1);
+});
+
+test('预热按活动牌册优先，仅合并同修订展示字段；保存前的草稿与数量、位置保留', async () => {
+  const state = { ...snapshot(), prefetching:true };
+  const ui = await panel({state});
+  const value = expr => runInNewContext(expr,ui.ctx);
+  value("stage([{op:'update_entry',entry_id:'be_aa',qty:7}])");
+  const draft = ui.storage.get(storageKey);
+  const before = ui.requests.length;
+  ui.get('add-card').click();
+  assert.equal(ui.get('entry-modal').open,true);
+  await ui.timers.find(t => t.ms === 1500).fn();
+  assert.equal(ui.requests.length, before);
+  ui.get('entry-modal').close();
+  Object.assign(state.entries[0], { zh_name:'缓存译名', qty:99, page:4, note:'外部备注' });
+  state.prefetching = false;
+  await ui.timers.find(t => t.ms === 3000).fn();
+  assert.equal(ui.requests.at(-1).url.searchParams.get('priority'), bid);
+  assert.equal(ui.storage.get(storageKey), draft);
+  assert.deepEqual(Array.from(value('[model.entries[0].zh_name,model.entries[0].qty,server.entries[0].qty,server.entries[0].page,server.entries[0].note]')),
+    ['缓存译名',7,2,1,'']);
+  assert.equal(ui.timers.filter(t => t.ms === 5000).length, 0);
+  assert.ok(ui.rendered().some(node => node.textContent === '缓存译名 · Island Sanctuary'));
+});
+
+for (const change of ['revision','dialog','suspend','saving','reload']) test('增量响应返回期间拒绝过时合并 · ' + change, async () => {
+  const state = { ...snapshot(), prefetching:true };
+  let finish, slow = false;
+  const ui = await panel({state,readDetail:() => slow ? new Promise(resolve => { finish = resolve; }) : state});
+  const read = expr => runInNewContext(expr,ui.ctx);
+  slow = true;
+  const timer = ui.timers.find(t => t.ms === 1500);
+  const job = timer.fn();
+  await wait();
+  if (change === 'dialog') ui.get('edit-binder').click();
+  if (change === 'suspend') ui.owner.onSuspend();
+  if (change === 'saving') read('saving = true');
+  if (change === 'reload') { slow = false; state.prefetching = false; await ui.ctx.reload(); }
+  const detail = structuredClone(state);
+  if (change === 'revision') detail.state_revision = 'b'.repeat(64);
+  detail.entries[0].zh_name = '不能合并';
+  finish(detail); await job;
+  assert.equal(read('server.entries[0].zh_name'), entries[0].zh_name);
+  assert.equal(read('server.state_revision'), state.state_revision);
+  if (change === 'dialog') {
+    assert.equal(ui.get('binder-modal').open,true);
+    ui.get('binder-modal').close();
+    slow = false;
+    state.entries[0].zh_name = '关窗后译名';
+    await ui.timers.find(t => t.ms === 3000).fn();
+    assert.equal(read('model.entries[0].zh_name'),'关窗后译名');
+  } else assert.equal(ui.timers.filter(t => t.ms === 3000).length, 0);
+});
+
+test('缺少 prefetching 时不调度；挂起取消预热，恢复重启，弹窗最多等待八轮', async () => {
+  const idle = await panel();
+  assert.equal(idle.timers.filter(t => t.ms === 1500).length, 0);
+  const ui = await panel({state:{...snapshot(),prefetching:true}, id:'all'});
+  const first = ui.timers.find(t => t.ms === 1500);
+  ui.owner.onSuspend();
+  assert.ok(first.cleared);
+  const before = ui.requests.length;
+  await first.fn(); assert.equal(ui.requests.length, before);
+  ui.owner.onResume(); await wait();
+  const rounds = () => ui.timers.filter(t => t.ms <= 6000 && !t.cleared);
+  assert.equal(rounds().length, 1);
+  assert.equal(ui.requests.at(-1).url.searchParams.has('priority'), false);
+  ui.get('binder-modal').showModal();
+  const count = ui.requests.length;
+  for (let i=0; i<8; i++) await rounds()[i].fn();
+  assert.equal(rounds().length, 8);
+  assert.equal(ui.requests.length, count);
+});
+
+test('持续预热且展示字段无变化时，八次实拉后无待运行定时器，全程不重绘', async t => {
+  const ui = await panel({state:{...snapshot(),prefetching:true}});
+  const render = t.mock.method(ui.ctx,'render');
+  const detailReads = () => ui.requests.filter(r => r.url.pathname === '/api/binder').length;
+  const start = detailReads();
+  const queue = () => ui.timers.filter(timer => timer.ms !== 60000 && !timer.cleared);
+  for (const delay of [1500,3000,5000,6000,6000,6000,6000,6000]) {
+    const timers = queue();
+    assert.equal(timers.length,1);
+    const [timer] = timers;
+    assert.equal(timer.ms,delay);
+    timer.cleared = true; // A one-shot timer leaves the queue before its callback runs.
+    await timer.fn();
+  }
+  assert.equal(detailReads() - start,8);
+  assert.equal(queue().length,0);
+  assert.equal(render.mock.callCount(),0);
+});
+
+for (const separate of [false,true]) test('牌册详情 · ' + (separate ? '冷缓存补齐指定版本双面图并按面显示标题' : '共图多面牌显示完整中英文名'), async () => {
+  const card = {en_name:'Front // Back',zh_name:'正面 // 背面',separate_images:separate,
+    faces:[{name:'Front',printed_name:'正面',image_url_en:'/api/image?id=generic-front'},
+      {name:'Back',printed_name:'背面',image_url_en:'/api/image?id=generic-back'}]};
+  const state = {...snapshot(),prefetching:separate};
+  const entry = makeEntry('ac',card.en_name,1,{set_code:'tst',collector_number:'42',
+    separate_images:false,printing_image_url:null,printing_image_url_back:null});
+  state.entries = [entry];
+  const ui = await panel({state,cardDetail:card});
+  ui.ctx.window.__MTG_HOST__.imageFetch = async path => {
+    const q = new URL(path,ui.ctx.location).searchParams;
+    return new Response([q.get('set'),q.get('cn'),q.get('face')].join('/'));
+  };
+  if (separate) {
+    const front = '/api/image?set=tst&cn=42&face=';
+    Object.assign(entry,{separate_images:true,printing_image_url:front+'0',printing_image_url_back:front+'1'});
+    state.prefetching = false;
+    await ui.timers.find(t => t.ms === 1500).fn();
+    assert.equal(runInNewContext('model.entries[0].separate_images',ui.ctx),true);
+  }
+  await ui.find(card.en_name).click();
+  assert.equal(ui.get('card-modal').open,true);
+  const titles = () => ['title','subtitle'].map(id => ui.get(id).textContent);
+  assert.equal(ui.get('flip').hidden,!separate);
+  if (separate) {
+    assert.deepEqual(titles(),['正面','Front']);
+    await wait();
+    assert.equal(await (await fetch(ui.get('art').src)).text(),'tst/42/0');
+    ui.get('flip').click();
+    assert.deepEqual(titles(),['背面','Back']);
+    await wait();
+    assert.equal(ui.get('art-printing').attrs['aria-pressed'],'true');
+    assert.equal(await (await fetch(ui.get('art').src)).text(),'tst/42/1');
+  } else assert.deepEqual(titles(),[card.zh_name,card.en_name]);
+  ui.get('dismiss').click();
 });

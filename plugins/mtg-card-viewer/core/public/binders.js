@@ -16,7 +16,7 @@ const connection = window.createViewerConnection({
   project, host, meta, inactive: () => hiddenPage || singleton?.isDormant(),
   interruptStream: () => eventController?.abort(),
   stop() {
-    clearInterval(pollTimer); clearTimeout(reconnect); eventController?.abort();
+    cancelMetaRefresh(); clearInterval(pollTimer); clearTimeout(reconnect); eventController?.abort();
     $('token-notice').hidden = $('save-token-reload').hidden = true;
   },
   recover() {
@@ -362,9 +362,11 @@ function renderDetail() {
   $('rules').hidden = !card;
   rulingsBox.hidden = !card?.id;
   const f = card?.faces[face];
-  $('title').textContent = f?.printed_name || card?.zh_name || vault.zh_name || card?.en_name || selected;
+  const multiFaceShared = card?.faces?.length > 1 && !card.separate_images;
+  $('title').textContent = (multiFaceShared ? card.zh_name || f?.printed_name : f?.printed_name || card?.zh_name)
+    || vault.zh_name || card?.en_name || selected;
   const manaCost = card?.faces.length > 1 ? f?.mana_cost : f?.mana_cost || card?.mana_cost || vault.mana_cost;
-  $('subtitle').textContent = f?.name || selected;
+  $('subtitle').textContent = (multiFaceShared ? card.en_name || f?.name : f?.name) || selected;
   $('mana').textContent = manaCost || '';
   $('mana').hidden = !manaCost;
   $('type-line').textContent = [f?.printed_type_line, f?.type_line].filter(Boolean).join(' · ');
@@ -576,7 +578,8 @@ const initialBinder = params('binder');
 let scope = initialBinder || 'pool', view = 'list', pageNumber = 1;
 let server = { binders:[], entries:[], state_revision:null };
 let model = server, readOnly = true, dormant = false, saving = false, snapshotRequest = 0;
-let quick = 'all', pageGroups = [], external = false, verified = '', pollTimer;
+let quick = 'all', pageGroups = [], external = false, verified = '', pollTimer, metaTimer;
+let metaGeneration = 0;
 const colors = new Set(), cmcs = new Set();
 const draftKey = 'mtg-binder-draft:' + (project || 'default');
 let draft = { revision:null, items:[] };
@@ -745,6 +748,7 @@ function stage(operations, metadata, baseCtx = null) {
   persist(); render();
 }
 function clearDraft() {
+  cancelMetaRefresh();
   draft = {revision:null,items:[],uncertain:false}; external = false; persist(); render();
 }
 const tempId = kind => 'tmp_' + kind + '_' + crypto.randomUUID().replaceAll('-','');
@@ -1200,17 +1204,60 @@ function openSlot(loc) {
 }
 
 
+const metaDelays = [1500,3000,5000,6000,6000,6000,6000,6000];
+const metadataFields = ['zh_name','mana_cost','cmc','color_identity','type_line','image_url_en','image_url_zh',
+  'printing_image_url','printing_image_url_back','separate_images','has_zh_print','scryfall_uri'];
+const readEntries = () => api('binder', scope === 'all' ? { id: 'all' } : { id: 'all', priority: scope });
+function cancelMetaRefresh() {
+  ++metaGeneration;
+  clearTimeout(metaTimer);
+}
+function scheduleMetaRefresh(generation, attempt) {
+  if (attempt >= metaDelays.length) return;
+  const revision = server.state_revision;
+  const inactive = () => generation !== metaGeneration || revision !== server.state_revision || hiddenPage || connection.offline
+    || connection.conflict || singleton?.isDormant();
+  const deferForDialog = () => {
+    if (!document.querySelector('dialog[open]')) return false;
+    scheduleMetaRefresh(generation, attempt + 1);
+    return true;
+  };
+  metaTimer = setTimeout(async () => {
+    if (inactive() || deferForDialog() || saving) return;
+    try {
+      const detail = await readEntries();
+      if (inactive() || detail.state_revision !== server.state_revision || deferForDialog() || saving) return;
+      const byId = new Map(detail.entries.map(entry => [entry.entry_id, entry]));
+      let changed = false;
+      for (const entry of server.entries) {
+        const update = byId.get(entry.entry_id);
+        if (!update) continue;
+        for (const key of metadataFields) {
+          if (key in update && entry[key] !== update[key]) {
+            entry[key] = update[key];
+            changed = true;
+          }
+        }
+      }
+      if (changed) render();
+      if (detail.prefetching) scheduleMetaRefresh(generation, attempt + 1);
+    } catch (error) { if (!inactive() && !saving) $('binder-status').textContent = error.message; }
+  }, metaDelays[attempt]);
+}
+
 async function readSnapshot() {
   for (let attempt=0;attempt<3;attempt++) {
     const list = await api('binders');
     if (list.vault_initialized === false) return {...list,entries:[]};
-    const detail = await api('binder',{id:'all'});
-    if (detail.state_revision === list.state_revision) return {...list,entries:detail.entries};
+    const detail = await readEntries();
+    if (detail.state_revision === list.state_revision) return {...list,entries:detail.entries,prefetching:Boolean(detail.prefetching)};
   }
   throw Error('读取期间牌册持续变化，请刷新重试。');
 }
 function useSnapshot(state) {
+  cancelMetaRefresh();
   server = state; readOnly = !!state.migration_required || !state.state_revision;
+  if (state.prefetching) scheduleMetaRefresh(metaGeneration, 0);
   $('binder-status').textContent = state.vault_initialized === false ? '当前项目尚未创建牌册，请先运行 /mtg-init。' : '';
 }
 async function reload() {
@@ -1447,7 +1494,7 @@ async function subscribe() {
   }
 }
 function onSuspend() {
-  hiddenPage = true; ++snapshotRequest; clearInterval(pollTimer); clearTimeout(reconnect); eventController?.abort(); clearImages();
+  hiddenPage = true; ++snapshotRequest; cancelMetaRefresh(); clearInterval(pollTimer); clearTimeout(reconnect); eventController?.abort(); clearImages();
   for (const id of ['lightbox','card-modal','slot-modal','binder-modal','entry-modal']) if ($(id).open) $(id).close();
 }
 function start() {

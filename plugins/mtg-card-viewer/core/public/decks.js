@@ -395,7 +395,7 @@ function drawTactics(changed) {
 function resetFilters() {
   filter = 'all'; manaFilter = ''; $('category').value = ''; $('physical').value = ''; $('color').value = ''; $('search').value = '';
 }
-const delays = [1500,3000,6000,6000,6000];
+const delays = [1500,3000,5000,6000,6000,6000,6000,6000];
 const metadataFields = ['printing_image_url_back','separate_images','card_id','image_url_en','image_url_zh','cmc','zh_name'];
 function enrich(seq, result, attempt = 0) {
   const pending = (result.prefetching || result.missing_meta_count > 0) && attempt < delays.length;
@@ -785,9 +785,11 @@ function renderDetail() {
   $('rules').hidden = !card;
   rulingsBox.hidden = !card?.id;
   const f = card?.faces[face];
-  $('title').textContent = f?.printed_name || card?.zh_name || vault.zh_name || card?.en_name || selected;
+  const multiFaceShared = card?.faces?.length > 1 && !card.separate_images;
+  $('title').textContent = (multiFaceShared ? card.zh_name || f?.printed_name : f?.printed_name || card?.zh_name)
+    || vault.zh_name || card?.en_name || selected;
   const manaCost = card?.faces.length > 1 ? f?.mana_cost : f?.mana_cost || card?.mana_cost || vault.mana_cost;
-  $('subtitle').textContent = f?.name || selected;
+  $('subtitle').textContent = (multiFaceShared ? card.en_name || f?.name : f?.name) || selected;
   $('mana').textContent = manaCost || '';
   $('mana').hidden = !manaCost;
   $('type-line').textContent = [f?.printed_type_line, f?.type_line].filter(Boolean).join(' · ');

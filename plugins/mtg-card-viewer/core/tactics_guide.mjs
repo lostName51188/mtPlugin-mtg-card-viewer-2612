@@ -79,7 +79,7 @@ export function tokenContext(cards = [], explicit = [], names = new Map()) {
     lengths.get(key[0]).add(key.length);
   }
   for (const c of cards) {
-    for (const name of [c.en_name,c.zh_name,c.full_name].filter(Boolean)) {
+    for (const name of [c.en_name,c.zh_name,c.full_name,c.vault_zh_name].filter(Boolean)) {
       add(name,c.en_name,1);
       add(name.split(' // ')[0],c.en_name,1);
     }
