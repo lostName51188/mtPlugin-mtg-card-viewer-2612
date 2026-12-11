@@ -291,7 +291,11 @@ def preflight_pending(pending, source, p):
     # Digest each file must still have when the original database is opened.
     expected = {path: after for path, _, after in restore or ()}
     if db.STATE_TABLE in info["tables"]:
+        marker = proj.digest(proj.DIRECTORY_MARKER)
         for path, sha in db.load_state(source, p).items():
+            # Git does not carry empty directories; a missing registered directory is not drift.
+            if sha == marker and not path.exists() and not path.is_symlink():
+                continue
             if path != config and proj.digest(expected_file(path)) != sha:
                 raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
             if path != config:
