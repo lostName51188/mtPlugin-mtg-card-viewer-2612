@@ -641,6 +641,7 @@ def import_list_printings(conn, did, args, entries, commanders):
     only the unallocated remainder of a slot can receive a list printing.
     """
     stats = {"imported": 0, "skipped": 0}
+    inherited = {}
     for (name, qty, _), hint in zip(entries, args.printing_hints):
         if hint is None:
             continue
@@ -660,7 +661,7 @@ def import_list_printings(conn, did, args, entries, commanders):
         spec = dict(set_code=hint["set_code"], collector_number=hint["collector_number"],
                     lang=args.default_lang, finish=finish)
         try:
-            printings.attributes(spec)
+            attrs = printings.attributes(spec)
         except VaultError as error:
             args._warnings.append(f"{label} 印次字段无效（{error}），跳过印次导入")
             stats["skipped"] += 1
@@ -672,16 +673,30 @@ def import_list_printings(conn, did, args, entries, commanders):
                                   "跳过印次导入")
             stats["skipped"] += 1
             continue
+        slot_key = (ref, name)
+        if slot_key not in inherited:
+            counts = {}
+            for row in printings.allocations(conn, ref, name):
+                pkey = tuple(row[k] for k in printings.ATTRS)
+                counts[pkey] = counts.get(pkey, 0) + row["qty"]
+            inherited[slot_key] = counts
+        pkey = tuple(attrs[k] for k in printings.ATTRS)
+        covered = min(qty, inherited[slot_key].get(pkey, 0))
+        if covered:
+            inherited[slot_key][pkey] -= covered
+        needed = qty - covered
+        if needed <= 0:
+            continue
         room = printings.capacity(conn, ref, name) - sum(r["qty"] for r in printings.allocations(conn, ref, name))
         if room <= 0:
             args._warnings.append(f"{label} 槽位已继承库存印次，不覆盖既有归属")
             stats["skipped"] += 1
             continue
-        take = min(qty, room)
+        take = min(needed, room)
         printings.assign(conn, ref, name, spec, take)
         stats["imported"] += take
-        if take < qty:
-            args._warnings.append(f"{label} 仅导入 {take}/{qty} 张，其余不覆盖既有归属")
+        if take < needed:
+            args._warnings.append(f"{label} 仅导入 {take}/{needed} 张，其余不覆盖既有归属")
     return stats
 
 
