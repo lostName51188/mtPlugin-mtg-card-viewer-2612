@@ -28,7 +28,7 @@ description: 当用户说“检查项目牌册”“创建本地牌册”“初�
 
 **换牌。** 用 `deck show <编号>` 核对当前槽位，与用户确认换入来源和换出去向。使用 `deck swap <编号> --out <牌名> --in <牌名> --source <来源> --out-dest <去向> --dry-run` 预演，确认后去掉 `--dry-run` 执行，并回读套牌和库存。
 
-**查库存（`/mtg-vault`）**。查牌选牌用 `mtg_vault_search`，可传 `color` 或 `within_colors`。卡本、本人套牌、代牌、在途和牌友槽位要按来源说明。预组行必须写「可能存在（预组出处）」并列具体出处，找到实物后才用 `precon promote`。卡本用 `binder add`，闲置代牌用 `proxy add`，订单用 `transit add/arrive/cancel`。每个写操作均沿用状态返回的前缀和审计参数。提交前确认 `.mtg-vault/vault.sqlite3-wal` 不存在或为空。有内容或收到 `WAL_NOT_CHECKPOINTED` 时用同一前缀运行 `checkpoint` 再检查。将项目数据库、配置和投影一起提交，忽略 backups、lock、wal、shm。
+**查库存（`/mtg-vault`）**。查牌选牌用 `mtg_vault_search`，可传 `color` 或 `within_colors`。卡本、本人套牌、代牌、在途和牌友槽位要按来源说明。预组行必须写「可能存在（预组出处）」并列具体出处，找到实物后才用 `precon promote`。卡本用 `binder add`，闲置代牌用 `proxy add`，订单用 `transit add/arrive/cancel`。每个写操作均沿用状态返回的前缀和审计参数。将项目数据库、配置和投影一起提交，忽略 backups、lock、wal、shm、journal。提交或拷贝 `vault.sqlite3` 前，停止面板、代理和命令行等所有会写入此牌册的程序，等正在运行的写命令结束。用同一前缀运行 `checkpoint`，确认回执为 `checkpointed: true`，且库文件旁没有 `-journal` 或 `-wal`。旧库若遇到 `checkpoint` 返回 `SCHEMA_MIGRATION_REQUIRED`，或 `checkpoint`、`status` 返回 `UNSUPPORTED_SCHEMA`（如 `3-local`），停写后确认 `-journal` 和 `-wal` 均不存在即可直接拷贝。如果任一种仍存在，保留日志文件并先运行 `schema migrate --apply`，迁移会自动备份迁移前的库。迁移后用 `schema status` 核对版本，用 `audit --check-projections` 核验投影，再运行 `checkpoint` 确认日志已清除。库文件、配置和投影全部复制完或完成 `git add` 后，才恢复写入。`status` 可先从临时副本回读恢复结果。
 
 **卡表名称默认带链接。** 输出或列举已入库套牌时，先调用 `mtg_list_decks`，把名称本身写成 `[套牌名称](<deck_url>)`，使用该行返回的真实链接。同名套牌按 `deck_id` 和作者区分。需要聚焦某套时调用 `mtg_open_deck_viewer` 并传 `deck_id`。链接以当前服务会话为准，服务重启后端口可能变化，应重新调用 `mtg_list_decks`。
 
