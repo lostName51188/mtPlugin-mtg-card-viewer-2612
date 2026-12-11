@@ -155,12 +155,26 @@ export async function startHttp({ projectId, api, token = randomBytes(32).toStri
       if (query.name) cooldown.set(query.name.trim().toLowerCase(), now + 10000);
     }
     const imageRequest = path === '/api/image' ? new AbortController() : null;
+    let imageTimeout, imageTimedOut = false, clientClosed = false;
     if (imageRequest) {
-      const timeout = setTimeout(() => imageRequest.abort(), 12000);
-      res.once('close', () => { clearTimeout(timeout); imageRequest.abort(); });
+      imageTimeout = setTimeout(() => { imageTimedOut = true; imageRequest.abort(); }, 12000);
+      res.once('close', () => { clearTimeout(imageTimeout); clientClosed = true; imageRequest.abort(); });
     }
-    const result = await handler(req.method === 'POST' ? await readBody(req, binderWrite ? binderBodyLimit : undefined) : query,
-      binderWrite ? { token: req.headers['x-viewer-token'] } : imageRequest?.signal, readiness);
+    let result;
+    try {
+      result = await handler(req.method === 'POST' ? await readBody(req, binderWrite ? binderBodyLimit : undefined) : query,
+        binderWrite ? { token: req.headers['x-viewer-token'] } : imageRequest?.signal, readiness);
+    } catch (error) {
+      clearTimeout(imageTimeout);
+      if (!imageRequest) throw error;
+      if (clientClosed || res.destroyed) return;
+      // downloadImage 内部另有 12 秒 AbortSignal.timeout，与这里的定时器存在竞态，两侧的超时都要认。
+      if (error?.name === 'TimeoutError' || (imageTimedOut && error?.name === 'AbortError')) {
+        throw Object.assign(new Error('卡图下载超时，请稍后重试'), { status: 504, code: 'IMAGE_TIMEOUT' });
+      }
+      throw error;
+    }
+    clearTimeout(imageTimeout);
     if (res.destroyed) return;
     // A first lookup can resolve an unknown name to a printing ID.
     if (expires && result?.card?.id) cooldown.set(result.card.id, expires);
