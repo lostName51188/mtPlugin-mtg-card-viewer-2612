@@ -604,6 +604,23 @@ os._exit(0)
         self.assertEqual((result["error_code"], result["path"]), ("EXTERNAL_DRIFT", key))
         self.assert_migration_files_unchanged(before)
 
+    def test_migration_retry_keeps_projection_saved_after_preflight(self):
+        from card_vault import migrate
+        pending = self.interrupt_migration_at_commit("before", spill=True)
+        edited = self.repo / "vault" / "我的牌册.md"
+        original = migrate.preflight_pending
+
+        def save_after_preflight(*args):
+            restore = original(*args)
+            edited.write_bytes(edited.read_bytes() + b"\nsaved after preflight\n")
+            return restore
+
+        with patch.object(migrate, "preflight_pending", save_after_preflight):
+            result = self.call("schema", "migrate", "--apply", ok=False)["data"]
+        self.assertEqual(result["error_code"], "EXTERNAL_DRIFT")
+        self.assertTrue(edited.read_bytes().endswith(b"saved after preflight\n"))
+        self.assertTrue(pending.is_file())
+
     def test_migration_rolls_back_ddl_and_files_on_commit_error(self):
         self.local_project()
         path = self.repo / CONFIG_NAME
