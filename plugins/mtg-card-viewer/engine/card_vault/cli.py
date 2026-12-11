@@ -310,6 +310,39 @@ def checkpoint(conn, path):
     return not busy and not (wal.exists() and wal.stat().st_size)
 
 
+def checkpoint_database(conn, path):
+    journal = Path(f"{path}-journal")
+    wal = Path(f"{path}-wal")
+    error = None
+    try:
+        checkpointed = conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        if not checkpointed:
+            checkpointed = checkpoint(conn, path)
+            delete_mode = db.switch_to_delete(conn, raise_on_error=True)
+            checkpointed = checkpointed and delete_mode
+        if checkpointed and journal.exists():
+            # Rewrite the same header value so SQLite removes the journal at commit.
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            conn.execute(f"PRAGMA user_version={version}")
+    except (sqlite3.Error, OSError) as exc:
+        checkpointed = False
+        error = str(exc)
+
+    remaining_files = [str(sidecar) for sidecar in (journal, wal) if sidecar.exists()]
+    if checkpointed and not remaining_files:
+        return {"checkpointed": True}
+
+    details = dict(checkpointed=False, remaining_files=remaining_files)
+    messages = []
+    if error is not None:
+        details["checkpoint_error"] = error
+        messages.append(error)
+    if remaining_files:
+        messages.append("仍存在数据库附属文件 " + "、".join(remaining_files))
+    messages.append("停止所有写入程序后重跑 checkpoint。")
+    raise VaultError("WAL_NOT_CHECKPOINTED", "。".join(messages), **details)
+
+
 def pending_entries(folder, files, p):
     entries = []
     seen = set()
@@ -519,12 +552,7 @@ def run(a):
                 if cmd == "checkpoint":
                     if a.dry_run:
                         return None, {"checkpointed": False}
-                    if conn.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
-                        checkpointed = checkpoint(conn, p.db)
-                        delete_mode = db.switch_to_delete(conn)
-                        if not (checkpointed and delete_mode):
-                            raise ValueError("WAL_NOT_CHECKPOINTED")
-                    return None, {"checkpointed": True}
+                    return None, checkpoint_database(conn, p.db)
                 if checking:
                     outputs, _ = sync_outputs(conn, p, a, generate=True)
                     changes, issues = proj.changes(conn, p, outputs, check=True, check_unrendered=a.target == "all")

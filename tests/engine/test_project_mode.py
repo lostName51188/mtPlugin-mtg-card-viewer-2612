@@ -379,6 +379,23 @@ class ProjectTest(unittest.TestCase):
         with closing(db.connect(self.database)) as conn:
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
 
+    def test_migration_clears_pending_when_reader_blocks_delete_mode(self):
+        self.old_project()
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        with closing(db.connect(self.database.as_uri() + "?mode=ro")) as reader:
+            self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertFalse(reader.in_transaction)
+            migrated = self.call("schema", "migrate", "--apply")
+            self.assertTrue(migrated["tx_id"])
+            self.assertEqual(migrated["data"]["schema_version"], "5")
+            self.assertIn("WAL_NOT_CHECKPOINTED", migrated["warnings"])
+            self.assertIn("locked", migrated["data"]["checkpoint_error"])
+            self.assertEqual(Path(f"{self.database}-wal").stat().st_size, 0)
+            retry = self.call("schema", "migrate", "--apply")
+            self.assertTrue(retry["data"]["already_migrated"])
+            self.assertFalse((self.database.parent / "migrations" / "pending").exists())
+
     def test_migration_survives_checkpoint_error(self):
         self.old_project()
         with self.fail_live_pragma("PRAGMA wal_checkpoint(TRUNCATE)"):
@@ -1048,7 +1065,51 @@ sys.exit(cli.main(sys.argv[1:]))
             self.assertEqual(conn.execute("SELECT qty FROM binder_items").fetchone()[0], 1)
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual(Path(str(self.database) + "-wal").stat().st_size, 0)
-            self.assertEqual(self.call("checkpoint", ok=False)["errors"], ["WAL_NOT_CHECKPOINTED"])
+            checkpoint_data = self.call("checkpoint", ok=False)["data"]
+            self.assertEqual(checkpoint_data["error_code"], "WAL_NOT_CHECKPOINTED")
+            self.assertFalse(checkpoint_data["checkpointed"])
+            self.assertEqual(checkpoint_data["remaining_files"], [f"{self.database}-wal"])
+
+    def leave_non_hot_journal(self):
+        self.call("init")
+        self.call("binder", "add", "Forest")
+        self.interrupt_replace(self.repo / "vault" / "我的牌册.md", "binder", "add", "Forest")
+        journal = Path(f"{self.database}-journal")
+        self.assertGreater(journal.stat().st_size, 512)
+        with journal.open("rb") as handle:
+            self.assertEqual(handle.read(8), bytes(8))
+        return journal
+
+    def test_checkpoint_clears_non_hot_journal_after_binder_interrupt(self):
+        journal = self.leave_non_hot_journal()
+        result = self.call("checkpoint")
+        self.assertTrue(result["data"]["checkpointed"])
+        self.assertFalse(journal.exists(), f"checkpointed=true but {journal} remains")
+        self.assertFalse(Path(f"{self.database}-wal").exists())
+        self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 1)
+        self.audit()
+
+    def test_checkpoint_reports_non_hot_journal_when_cleanup_has_no_effect(self):
+        journal = self.leave_non_hot_journal()
+        connect = db.connect
+
+        def ignore_header_write(action, name, value, *_):
+            if action == sqlite3.SQLITE_PRAGMA and name == "user_version" and value is not None:
+                return sqlite3.SQLITE_IGNORE
+            return sqlite3.SQLITE_OK
+
+        def connect_without_header_write(database):
+            conn = connect(database)
+            if database == self.database:
+                conn.set_authorizer(ignore_header_write)
+            return conn
+
+        with patch.object(db, "connect", side_effect=connect_without_header_write):
+            result = self.call("checkpoint", ok=False)
+        self.assertFalse(result["data"]["checkpointed"])
+        self.assertEqual(result["data"]["remaining_files"], [str(journal)])
+        self.assertIn("停止所有写入程序后重跑 checkpoint", result["errors"][0])
+        self.assertTrue(journal.is_file())
 
     def fail_live_pragma(self, pragma):
         connect = sqlite3.connect
