@@ -267,7 +267,7 @@ def pending_restore_plan(pending, conn, p):
         if actual != old:
             if proj.digest(actual) != entry["after"]:
                 raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
-            restore.append((path, old))
+            restore.append((path, old, entry["after"]))
     return restore
 
 
@@ -278,7 +278,7 @@ def check_backup_pending(conn, p):
 
 def preflight_pending(pending, source, p):
     restore = pending_restore_plan(pending, source, p)
-    restored = dict(restore or ())
+    restored = {path: old for path, old, _ in restore or ()}
 
     # Check the database's registered hashes against the files recovery would leave behind.
     def expected_file(path):
@@ -301,13 +301,19 @@ def preflight_pending(pending, source, p):
     return restore
 
 
-def recover_pending(pending, conn, restore, result):
+def recover_pending(pending, conn, restore, result, p):
     # Let SQLite recover a hot journal before restoring files or removing pending.
     conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
     if restore is None:
         checkpoint(conn, pending, result)
         return
-    for path, old in reversed(restore):
+    # Files may have been saved after the private-copy preflight: verify all, then compare before each write.
+    for path, _, after in restore:
+        if proj.digest(proj.disk(path)) != after:
+            raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
+    for path, old, after in reversed(restore):
+        if proj.digest(proj.disk(path)) != after:
+            raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
         proj.atomic(path, old)
     pending.unlink()
 
@@ -349,7 +355,7 @@ def apply(p, args, current, result, pending):
             conn.rollback()
             if pending.exists():
                 restore = pending_restore_plan(pending, conn, p)
-                recover_pending(pending, conn, restore, result)
+                recover_pending(pending, conn, restore, result, p)
             raise
         conn.execute("PRAGMA foreign_keys=ON")
         checkpoint(conn, pending, result)
@@ -397,7 +403,7 @@ def run(p, args, *, precheck_retry=False):
                         return None, dict(dry_run=True, pending_migration=True, blocking_issues=[],
                                           warnings=["检测到未完成迁移，运行 schema migrate --apply 恢复后继续。"])
                     with closing(db.connect(p.db)) as live:
-                        recover_pending(pending, live, restore, result)
+                        recover_pending(pending, live, restore, result, p)
                     if pending.exists():
                         raise ValueError("未完成迁移仍在等待 WAL checkpoint，请稍后重试")
             source = stack.enter_context(closing(db.raw_read_connection(p, tmp)))
