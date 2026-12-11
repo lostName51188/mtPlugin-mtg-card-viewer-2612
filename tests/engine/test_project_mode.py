@@ -379,6 +379,35 @@ class ProjectTest(unittest.TestCase):
         with closing(db.connect(self.database)) as conn:
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
 
+    def test_migration_survives_checkpoint_error(self):
+        self.old_project()
+        with self.fail_live_pragma("PRAGMA wal_checkpoint(TRUNCATE)"):
+            result = self.call("schema", "migrate", "--apply")
+        self.assertIn("WAL_NOT_CHECKPOINTED", result["warnings"])
+        self.assertEqual(result["data"]["checkpoint_error"], "disk I/O error")
+        pending = self.database.parent / "migrations" / "pending"
+        self.assertTrue(result["tx_id"])
+        self.assertEqual(json.loads(pending.read_bytes())["tx_id"], result["tx_id"])
+        self.assertEqual(self.call("schema", "status")["data"]["schema_version"], "5")
+        self.assertTrue(self.call("schema", "migrate", "--apply")["data"]["already_migrated"])
+        self.assertFalse(pending.exists())
+
+    def test_migration_restore_steps_move_database_and_sidecars_before_restore(self):
+        self.old_project()
+        result = self.call("schema", "migrate", "--apply")["data"]
+        steps = result["restore_steps"]
+        move_steps = [i for i, step in enumerate(steps) if "移到" in step]
+        self.assertEqual(len(move_steps), 1, steps)
+        move = move_steps[0]
+        restore, = [i for i, step in enumerate(steps)
+                    if result["backup_path"] in step and "复制至" in step]
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            self.assertIn(f"{self.database}{suffix}", steps[move])
+        self.assertLess(0, move)
+        self.assertLess(move, restore)
+        self.assertIn("schema", "\n".join(steps[restore + 1:]))
+        self.assertIn("integrity_check", "\n".join(steps[restore + 1:]))
+
     def test_local_conversion_and_index_recreation(self):
         self.local_project()
         before = tree(self.repo)
@@ -1021,6 +1050,42 @@ sys.exit(cli.main(sys.argv[1:]))
             self.assertEqual(Path(str(self.database) + "-wal").stat().st_size, 0)
             self.assertEqual(self.call("checkpoint", ok=False)["errors"], ["WAL_NOT_CHECKPOINTED"])
 
+    def fail_live_pragma(self, pragma):
+        connect = sqlite3.connect
+
+        class FailingPragma(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                if sql == pragma:
+                    raise sqlite3.OperationalError("disk I/O error")
+                return super().execute(sql, parameters)
+
+        def connect_with_error(database, *args, **kwargs):
+            if database == self.database:
+                kwargs["factory"] = FailingPragma
+            return connect(database, *args, **kwargs)
+
+        return patch.object(sqlite3, "connect", side_effect=connect_with_error)
+
+    def test_binder_add_survives_checkpoint_error(self):
+        self.call("init")
+        with self.fail_live_pragma("PRAGMA wal_checkpoint(TRUNCATE)"):
+            result = self.call("binder", "add", "Forest")
+        self.assertTrue(result["tx_id"])
+        self.assertIn("WAL_NOT_CHECKPOINTED", result["warnings"])
+        self.assertEqual(result["data"]["checkpoint_error"], "disk I/O error")
+        self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 1)
+
+    def test_binder_add_reports_delete_mode_error(self):
+        self.call("init")
+        with closing(db.connect(self.database)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        with self.fail_live_pragma("PRAGMA journal_mode=DELETE"):
+            result = self.call("binder", "add", "Forest")
+        self.assertTrue(result["tx_id"])
+        self.assertIn("WAL_NOT_CHECKPOINTED", result["warnings"])
+        self.assertEqual(result["data"].get("checkpoint_error"), "disk I/O error")
+        self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 1)
+
     def test_legacy_wal_read_write_read_switches_to_delete(self):
         self.call("init")
         self.call("binder", "add", "Forest")
@@ -1624,6 +1689,61 @@ sys.exit(cli.main(sys.argv[1:]))
         copy.assert_not_called()
         self.assertEqual([call.args for call in connect.call_args_list], [(self.database.as_uri() + "?mode=ro",)] * 2)
         self.assertEqual(tree(self.database.parent), before)
+
+    def test_delete_lookup_with_shared_lock_uses_one_read_transaction(self):
+        self.call("init")
+        self.call("binder", "add", "Forest")
+        query_rows = cli.queries.rows
+        reads = []
+
+        def observe_binder_queries(conn, sql, params=()):
+            if "FROM binder_items" in sql or "FROM binder_entries" in sql:
+                reads.append((conn, conn.in_transaction))
+            return query_rows(conn, sql, params)
+
+        with patch.object(cli.queries, "rows", observe_binder_queries):
+            self.call("card", "lookup", "Forest")
+        summary, details = reads
+        self.assertIs(summary[0], details[0])
+        self.assertEqual((summary[1], details[1]), (True, True))
+
+    def test_lookup_stays_consistent_when_first_writer_commits_between_queries(self):
+        self.call("init")
+        self.call("binder", "add", "Forest")
+        lock_file = Path(str(self.database) + ".lock")
+        lock_file.unlink()
+        query_rows = cli.queries.rows
+        writes = []
+
+        def add_after_summary(conn, sql, params=()):
+            result = query_rows(conn, sql, params)
+            if "FROM binder_items" in sql:
+                writer = subprocess.run(
+                    [sys.executable, "-B", str(ROOT / "mtg_cards.py"), "--repo-dir", str(self.repo),
+                     "--json", "--agent", "test", "--reason", "concurrent lookup", "binder", "add", "Forest"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(writer.returncode, 0, writer.stdout + writer.stderr)
+                writes.append(json.loads(writer.stdout))
+            return result
+
+        with patch.object(cli.queries, "rows", add_after_summary):
+            data = self.call("card", "lookup", "Forest")["data"]
+        write, = writes
+        self.assertTrue(write["tx_id"])
+        self.assertEqual((data["binder_items"][0]["qty"], sum(row["qty"] for row in data["binder_entries"])),
+                         (1, 1))
+        self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 2)
+
+    def test_delete_read_without_lock_copies_without_changing_source(self):
+        self.call("init")
+        Path(str(self.database) + ".lock").unlink()
+        self.assertEqual(self.database.read_bytes()[18:20], b"\x01\x01")
+        before = tree(self.database.parent)
+        with patch.object(shutil, "copyfile", wraps=shutil.copyfile) as copy:
+            self.assertEqual(self.call("status")["data"]["binder_items"], 0)
+        self.assertEqual(tree(self.database.parent), before)
+        self.assertEqual([call.args[0] for call in copy.call_args_list], [self.database])
 
     def test_read_copies_uncheckpointed_wal_without_changing_workspace(self):
         self.call("init")

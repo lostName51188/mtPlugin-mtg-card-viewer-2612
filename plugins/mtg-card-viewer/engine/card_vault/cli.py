@@ -253,7 +253,8 @@ def inspect(conn, a, p):
         return queries.inventory(conn, a.term, scope=a.scope, include_unowned=a.include_unowned, gc=a.gc, unverified=a.unverified,
                                  source=a.source, bucket=a.bucket, color=a.color, within_colors=a.within_colors)
     if cmd == "viewer snapshot":
-        conn.execute("BEGIN")
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
         return queries.viewer_snapshot(conn)
     if cmd == "history":
         return queries.history(conn, a.tx_id, a.deck, a.card, a.limit)
@@ -536,8 +537,14 @@ def run(a):
                     conn.backup(prior)
                     result = transaction(conn, prior, p, a, write, publication if creating else None)
                 if write:
-                    checkpointed = checkpoint(conn, stage if creating else p.db)
-                    delete_mode = db.switch_to_delete(conn)
+                    try:
+                        checkpointed = checkpoint(conn, stage if creating else p.db)
+                        delete_mode = db.switch_to_delete(conn, raise_on_error=not creating)
+                    except (sqlite3.Error, OSError) as exc:
+                        if creating:
+                            raise
+                        checkpointed = delete_mode = False
+                        result[1]["checkpoint_error"] = str(exc)
                     if creating and not checkpointed:
                         raise ValueError("首次建库 WAL checkpoint 未完成")
                     if not (checkpointed and delete_mode):
