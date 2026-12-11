@@ -55,27 +55,27 @@ test('Scryfall 默认间隔和图片并发数', t => {
 
 test('慢端点按实际发包打点，等待慢端点的间隔时普通端点仍可启动', async t => {
   const starts = [];
+  let normalJob;
   const { client, calls } = setup(t, url => {
     starts.push({ path: url.pathname, all: client.lastStart, slow: client.lastSlowStart });
+    if (url.pathname === '/cards/random') normalJob = client.json('/cards/tst/7');
     return {};
-  }, undefined, { scryfallIntervalMs: 4, scryfallSlowIntervalMs: 24 });
+  }, undefined, { scryfallIntervalMs: 4, scryfallSlowIntervalMs: 120 });
   const gate = deferred();
   client.turn = gate.promise;
   const slowPaths = ['/cards/random', '/cards/named', '/cards/search', '/cards/collection'];
   const jobs = slowPaths.map(path => client.json(path));
-  await new Promise(resolve => setTimeout(resolve, 32)); // First slow request is waiting in the general queue.
+  await new Promise(resolve => setTimeout(resolve, 130)); // First slow request is waiting in the general queue.
   gate.resolve();
-  await jobs[0];
-  await client.json('/cards/tst/7');
-  await Promise.all(jobs);
+  await Promise.all([...jobs, jobs[0].then(() => normalJob)]);
   assert.deepEqual(starts.map(s => s.path), [slowPaths[0], '/cards/tst/7', ...slowPaths.slice(1)]);
   const slow = starts.filter(s => slowPaths.includes(s.path));
   const slowCalls = calls.filter(c => slowPaths.includes(c.url.pathname));
   for (const [i, start] of slow.entries()) {
     assert.equal(start.slow, start.all);
     if (i) {
-      assert.ok(start.slow - slow[i - 1].slow >= 24);
-      assert.ok(slowCalls[i].time - slowCalls[i - 1].time >= 23);
+      assert.ok(start.slow - slow[i - 1].slow >= 120);
+      assert.ok(slowCalls[i].time - slowCalls[i - 1].time >= 115);
     }
   }
   for (let i = 1; i < starts.length; i++) {
