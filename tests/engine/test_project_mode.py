@@ -1175,7 +1175,7 @@ sys.exit(cli.main(sys.argv[1:]))
         self.call("init")
         self.audit()
 
-    def interrupt_replace(self, target, *args, engine=ROOT):
+    def interrupt_replace(self, target, *args):
         script = """
 import os, sys
 from pathlib import Path
@@ -1194,7 +1194,7 @@ sys.exit(cli.main(sys.argv[2:]))
 """
         result = subprocess.run([sys.executable, "-B", "-c", script, str(target),
                                  "--repo-dir", str(self.repo), "--agent", "test", "--reason", "故障注入", *map(str, args)],
-                                cwd=engine, capture_output=True, text=True)
+                                cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
         pending = list(self.database.parent.glob("backups/*/pending"))
         self.assertEqual(len(pending), 1, pending)
@@ -1256,18 +1256,20 @@ sys.exit(cli.main(sys.argv[1:]))
         self.audit()
         projection_paths = [self.repo/CONFIG_NAME, self.repo/"deck_lists.py", *docs.glob("*.md")]
         projections_before = {path: path.read_bytes() for path in projection_paths}
-        pending_before = tree(pending.parent)
+        pending_before = pending.read_bytes()
+        backup_before = tree(pending.parent)
         error = self.call("init", "--db", second, "--docs-dir", docs, ok=False)
         for path, content in projections_before.items():
             with self.subTest(projection=path.name):
                 self.assertEqual(path.read_bytes(), content)
-        self.assertEqual(tree(pending.parent), pending_before)
-        self.assertIn("无法确认事务属于首次建册", str(error["errors"]))
+        self.assertEqual(pending.read_bytes(), pending_before)
+        self.assertEqual(tree(pending.parent), backup_before)
+        self.assertTrue(error["errors"][0].startswith(f"孤立 pending {pending.parent.name}: "))
         self.assertFalse(second.exists())
         self.audit()
 
-    def legacy_init_pending(self, *args):
-        pending = self.interrupt_replace(self.database, "init", *args)
+    def test_init_preserves_legacy_pending_and_reports_manual_recovery(self):
+        pending = self.interrupt_first_publication()
         manifest = pending.parent/"manifest.json"
         record = json.loads(manifest.read_text())
         # The 108daa6 manifest has no init metadata or per-file temp path.
@@ -1275,48 +1277,19 @@ sys.exit(cli.main(sys.argv[1:]))
         manifest.write_text(json.dumps(dict({k: record[k] for k in legacy}, files=[
             {k: entry[k] for k in ("key", "copy", "after")} for entry in record["files"]
         ])))
-        return pending
 
-    def test_init_retries_after_legacy_pending(self):
-        pending = self.legacy_init_pending()
-        self.call("init")
-        self.audit()
-        self.assertFalse(pending.exists())
+        def project_snapshot():
+            return {path.relative_to(self.repo): path.read_bytes() if path.is_file() else None
+                    for path in self.repo.rglob("*")}
 
-    def test_init_rejects_legacy_pending_without_snapshot(self):
-        pending = self.legacy_init_pending()
-        (pending.parent/"vault.sqlite3").unlink()
-        before = tree(self.repo)
+        before = project_snapshot()
         error = self.call("init", ok=False)
-        self.assertIn("无法确认事务属于首次建册", str(error["errors"]))
-        self.assertEqual(tree(self.repo), before)
-
-    def test_init_retries_after_legacy_nested_projection_publication(self):
-        docs = self.repo/"vault/notes"
-        args = ("--db", self.database, "--docs-dir", docs)
-        baseline = "108daa68c8fd2ca5d0711e4feb0e342a7daf4772"
-        project = ROOT.parents[2]
-        engine_path = ROOT.relative_to(project)
-        sources = subprocess.run(["git", "ls-tree", "-r", "--name-only", baseline, "--", str(engine_path)],
-                                 cwd=project, capture_output=True, text=True)
-        if sources.returncode == 0:
-            engine = self.base/"baseline"
-            for path in sources.stdout.splitlines():
-                target = engine/Path(path).relative_to(engine_path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(subprocess.check_output(["git", "show", f"{baseline}:{path}"], cwd=project))
-            pending = self.interrupt_replace(self.database, "init", *args, engine=engine)
-        else:
-            # Shallow CI checkouts do not contain the baseline commit.
-            pending = self.legacy_init_pending(*args)
-        self.assertNotIn("operation", json.loads((pending.parent/"manifest.json").read_text()))
-        self.assertFalse(self.database.exists())
-        self.assertTrue((docs/"套牌").is_dir())
-        self.call("init", *args)
-        self.audit()
-        self.assertFalse(pending.exists())
-        self.assertEqual({path for path in self.repo.rglob("*") if path.is_dir() and not any(path.iterdir())},
-                         {docs/"套牌"})
+        self.assertEqual(error["errors"], [
+            f"孤立 pending {pending.parent.name}: 检测到旧格式中断记录，记录目录为 {pending.parent}。"
+            "若确认这是旧版本留下的首次建册中断记录，且该目录里的投影没有需要保留的内容，"
+            "请删除本次建册留下的投影文件、配置文件和这个备份目录，再重新执行 init。"
+        ])
+        self.assertEqual(project_snapshot(), before)
 
     def test_init_preserves_projections_owned_by_other_published_db(self):
         docs = self.repo/"vault"

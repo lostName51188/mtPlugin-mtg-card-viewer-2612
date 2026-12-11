@@ -315,31 +315,10 @@ def remove_empty_init_dirs(dirs_created):
 
 
 def manifest_init_dirs(p, manifest):
-    if "init_dirs_created" in manifest:
-        names = manifest["init_dirs_created"]
-        if not isinstance(names, list):
-            raise ValueError("无效首次建册目录清单")
-        return {p.repo / name for name in names}
-    before = manifest["init_dirs_before"]
-    if not isinstance(before, list) or any(name not in (".", "套牌") for name in before):
+    names = manifest["init_dirs_created"]
+    if not isinstance(names, list):
         raise ValueError("无效首次建册目录清单")
-    return {p.docs / name for name in (".", "套牌") if name not in before} - {p.repo}
-
-
-def check_legacy_init_snapshot(folder, manifest, p):
-    snapshot = folder/"vault.sqlite3"
-    error = "无法确认事务属于首次建册"
-    try:
-        if snapshot.resolve() != snapshot:
-            raise ValueError("备份数据库路径重定向")
-        # A backup is a standalone copy. Open it without writable sidecars.
-        with closing(db.connect(snapshot.as_uri() + "?mode=ro&immutable=1")) as conn:
-            db.validate_database(conn, p)
-            is_first_init = db.meta(conn, "vault_id") == manifest.get("vault_id") and not db.initialized_at(conn)
-    except (ValueError, OSError, sqlite3.Error) as exc:
-        raise ValueError(error) from exc
-    if not is_first_init:
-        raise ValueError(error)
+    return {p.repo / name for name in names}
 
 
 def check_init_projection_owner(p):
@@ -357,33 +336,27 @@ def recover_unpublished_init(p):
             continue
         try:
             m = proj.read_manifest(folder)
-            legacy = "operation" not in m
-            if legacy:
-                check_legacy_init_snapshot(folder, m, p)
-            else:
-                if m["operation"] != "init" or "init_destination" not in m:
-                    raise ValueError("无法确认事务属于首次建册")
-                if m["init_destination"] != proj.init_destination(p):
-                    raise ValueError("首次建册的数据库、项目或投影路径不匹配")
-                if not re.fullmatch("[0-9a-f]{32}", m["tx_id"]):
-                    raise ValueError("无效首次建册事务编号")
+            if "operation" not in m:
+                raise ValueError(
+                    f"检测到旧格式中断记录，记录目录为 {folder}。"
+                    "若确认这是旧版本留下的首次建册中断记录，且该目录里的投影没有需要保留的内容，"
+                    "请删除本次建册留下的投影文件、配置文件和这个备份目录，再重新执行 init。"
+                )
+            if m["operation"] != "init" or "init_destination" not in m:
+                raise ValueError("无法确认事务属于首次建册")
+            if m["init_destination"] != proj.init_destination(p):
+                raise ValueError("首次建册的数据库、项目或投影路径不匹配")
+            if not re.fullmatch("[0-9a-f]{32}", m["tx_id"]):
+                raise ValueError("无效首次建册事务编号")
             entries = pending_entries(folder, m["files"], p)
             temps = []
-            if legacy:
-                if any(not path.is_relative_to(p.repo) for path, _, _ in entries):
-                    raise ValueError("无法确认事务属于首次建册")
-                dirs_created = set()
-                if any(path == p.repo/CONFIG_NAME and old is None for path, old, _ in entries):
-                    dirs_created = {p.docs/"套牌", p.docs} - {p.repo}
-                    dirs_created.update(parent for parent in p.docs.parents if parent.is_relative_to(p.repo/"vault"))
-            else:
-                dirs_created = manifest_init_dirs(p, m)
-                for i, (record, (path, _, after)) in enumerate(zip(m["files"], entries)):
-                    temp = proj.init_temp(path, m["tx_id"], i) if after is not None else None
-                    if record["temp"] != (db.state_key(temp, p) if temp is not None else None):
-                        raise ValueError("无效首次建册投影临时文件")
-                    if temp is not None:
-                        temps.append(temp)
+            dirs_created = manifest_init_dirs(p, m)
+            for i, (record, (path, _, after)) in enumerate(zip(m["files"], entries)):
+                temp = proj.init_temp(path, m["tx_id"], i) if after is not None else None
+                if record["temp"] != (db.state_key(temp, p) if temp is not None else None):
+                    raise ValueError("无效首次建册投影临时文件")
+                if temp is not None:
+                    temps.append(temp)
             projection_dirs = init_projection_dirs(p, (path for path, _, after in entries if after is not None))
             if not dirs_created <= projection_dirs or any(path.resolve() != path for path in dirs_created):
                 raise ValueError("无效首次建册目录清单")
