@@ -122,13 +122,19 @@ def parser():
     payload.add_argument("--payload-file", type=Path)
     arg("binder set", "--replace", action="store_true", help="按指定数量覆盖现货")
     arg("schema migrate", "--apply", action="store_true")
-    arg("printing list|printing set|printing remove", "card")
-    arg("printing set|printing remove", "--location", required=True)
+    arg("printing list|printing remove", "card")
+    # 单条模式仍要求牌名与版本三要素；批量模式由 --batch-json 逐条提供，缺参在 operations 中显式报错。
+    arg("printing set", "card", nargs="?")
+    arg("printing remove", "--location", required=True)
+    arg("printing set", "--location")
     arg("printing set|printing remove", "--role", choices=("commander", "main"), default="main")
     arg("printing set|printing remove", "--qty", default="1")
-    arg("printing set|printing remove", "--set", dest="set_code", required=True)
-    arg("printing set|printing remove", "--collector-number", required=True)
+    arg("printing remove", "--set", dest="set_code", required=True)
+    arg("printing set", "--set", dest="set_code")
+    arg("printing remove", "--collector-number", required=True)
+    arg("printing set", "--collector-number")
     arg("printing set", "--replace", action="store_true")
+    arg("printing set", "--batch-json")
     for flag in ("--set-name", "--released-at", "--scryfall-id", "--rarity"):
         arg("printing set", flag)
     versioned = "binder add|binder set|precon promote|deck set-slot|proxy add|transit add|deck swap"
