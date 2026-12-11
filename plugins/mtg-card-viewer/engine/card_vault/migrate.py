@@ -286,10 +286,14 @@ def preflight_pending(pending, source, p):
 
     info = db.raw_schema_info(source)
     config = p.repo / CONFIG_NAME
+    # Digest each file must still have when the original database is opened.
+    expected = {path: after for path, _, after in restore or ()}
     if db.STATE_TABLE in info["tables"]:
         for path, sha in db.load_state(source, p).items():
             if path != config and proj.digest(expected_file(path)) != sha:
                 raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
+            if path != config:
+                expected.setdefault(path, sha)
 
     check_backup_pending(source, p)
     if info["schema_version"] == db.SCHEMA_VERSION:
@@ -298,7 +302,14 @@ def preflight_pending(pending, source, p):
         latest_backup_receipt(p, pending.parent)
     else:
         preflight(source, p, read_file=expected_file)
-    return restore
+    return restore, expected
+
+
+def verify_unchanged(expected, p):
+    # Re-read every checked file right before opening the original database read-write.
+    for path, sha in expected.items():
+        if proj.digest(proj.disk(path)) != sha:
+            raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
 
 
 def recover_pending(pending, conn, restore, result, p):
@@ -398,10 +409,11 @@ def run(p, args, *, precheck_retry=False):
                     if write or precheck_retry:
                         # The write path uses a private database copy under the write lock.
                         with closing(db.raw_read_connection(p, tmp)) as snapshot:
-                            restore = preflight_pending(pending, snapshot, p)
+                            restore, expected = preflight_pending(pending, snapshot, p)
                     if not write:
                         return None, dict(dry_run=True, pending_migration=True, blocking_issues=[],
                                           warnings=["检测到未完成迁移，运行 schema migrate --apply 恢复后继续。"])
+                    verify_unchanged(expected, p)
                     with closing(db.connect(p.db)) as live:
                         recover_pending(pending, live, restore, result, p)
                     if pending.exists():
