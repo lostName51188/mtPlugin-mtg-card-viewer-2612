@@ -61,6 +61,9 @@ dt { font-size:.8rem } dd { font-weight:700; font-size:1.45rem; margin:0; font-v
 ul:empty,p:empty { display:none }
 .filters { margin:18px 0 }
 .filters button,.filters select { border-radius:2rem; padding:.32rem .8rem }
+.status-filters { gap:6px }
+.status-chip { font-variant-numeric:tabular-nums }
+.status-chip.is-empty:not([aria-pressed=true]) { color:var(--dv-muted); border-style:dashed }
 #shown { margin-left:auto }
 .group { min-width:0; margin-bottom:24px }
 .group h2 { display:flex; align-items:center; gap:10px; padding-bottom:8px; border-bottom:1px solid var(--dv-line); margin-bottom:12px }

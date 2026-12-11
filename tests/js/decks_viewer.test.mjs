@@ -128,14 +128,16 @@ async function startPanel(detail, { imageResponse, urlClass = URL, deckList = ()
     return nodes.get(id);
   };
   let seen, eventSignal;
-  const filters = [...html.matchAll(/<button data-filter="([^"]+)">([^<]+)<\/button>/g)]
+  const filters = [...html.matchAll(/<button[^>]*data-filter="([^"]+)"[^>]*>([^<]+)<\/button>/g)]
     .map(([,filter,textContent]) => ({...element('button'),dataset:{filter},textContent}));
+  const statusFilters = [...html.matchAll(/<button[^>]*data-status="([^"]+)"[^>]*>([^<]+)<\/button>/g)]
+    .map(([,status,textContent]) => ({...element('button'),dataset:{status},textContent}));
   const modes = ['en','zh'].map(mode => ({...element('button'),dataset:{mode}}));
   const window = {__MTG_HOST__:host, addEventListener(){},matchMedia:()=>({matches:false,addEventListener(){}})};
   const context = { AbortController, Blob, URL:urlClass, URLSearchParams, window, history:{replaceState(){}},
     location:{search,href:'http://localhost/decks?deck=01&project=p',origin:'http://localhost'},
     document:{getElementById:get,documentElement:element('html'),createTextNode:text=>({...element('text'),textContent:text}),createElement:element,addEventListener(){},
-      querySelector:q=>q.startsWith('meta')?{content:metaValue}:get(q),querySelectorAll:q=>({'[data-mode]':modes,'[data-filter]':filters}[q] || [])},
+      querySelector:q=>q.startsWith('meta')?{content:metaValue}:get(q),querySelectorAll:q=>({'[data-mode]':modes,'[data-filter]':filters,'[data-status]':statusFilters}[q] || [])},
     IntersectionObserver:class {
       constructor(cb,opts) { seen=cb; assert.equal(opts.rootMargin,'250px'); }
       observe(n) { observed.add(n); } disconnect() { observed.clear(); }
@@ -164,7 +166,7 @@ async function startPanel(detail, { imageResponse, urlClass = URL, deckList = ()
   if (singleton) window.MTGViewerSingleton.createController = singleton;
   runInNewContext(script,context);
   await wait();
-  return {context,get,observed,timers,calls,signals,pending,seen,modes,filters,eventSignal};
+  return {context,get,observed,timers,calls,signals,pending,seen,modes,filters,statusFilters,eventSignal};
 }
 
 test('未持有按张数统计、筛选和分组，两种卡表视图均显示槽位备注', async () => {
@@ -173,11 +175,11 @@ test('未持有按张数统计、筛选和分组，两种卡表视图均显示�
   assert.equal(stats.unowned_count,3);
   assert.equal(stats.proxy_count,0);
   assert.equal(stats.in_transit_count,0);
-  const {get,filters} = await startPanel({deck,cards,stats,tactics:[]});
+  const {get,statusFilters} = await startPanel({deck,cards,stats,tactics:[]});
   const metric = get('numbers').children.find(row=>row.children[0].textContent === '未持有');
   assert.equal(metric.children[1].textContent,3);
-  const button = filters.find(b=>b.dataset.filter === 'unowned');
-  assert.equal(button.textContent,'仅未持有');
+  const button = statusFilters.find(b=>b.dataset.status === 'unowned');
+  assert.equal(button.textContent,'未持有 3');
   button.onclick();
   assert.equal(get('shown').textContent,'3 张');
   get('group').value = 'state'; get('group').onchange();
@@ -703,15 +705,16 @@ test('未纳入套牌但在牌册中的牌展示为在牌册中与位置，支�
   assert.equal(apiDeck.stats.unowned_count, 2);
   assert.equal(apiDeck.cards[0].binder_entries[0].binder_name, '主牌册');
 
-  const { context, get, filters, pending } = await startPanel({ deck, cards: binderCards, stats: apiDeck.stats, tactics: [] });
+  const { context, get, statusFilters, pending } = await startPanel({ deck, cards: binderCards, stats: apiDeck.stats, tactics: [] });
   const numbers = Object.fromEntries(get('numbers').children.map(row => [row.children[0].textContent, row.children[1].textContent]));
   assert.equal(numbers['在牌册中'], 3);
   assert.equal(numbers['未持有'], 2);
 
-  // Quick filter: 仅在牌册中 vs 仅未持有.
-  const inBinderBtn = filters.find(b => b.dataset.filter === 'in_binder');
-  const unownedBtn = filters.find(b => b.dataset.filter === 'unowned');
-  assert.equal(inBinderBtn.textContent, '仅在牌册中');
+  // Status filter chips: 在牌册中 vs 未持有.
+  const inBinderBtn = statusFilters.find(b => b.dataset.status === 'in_binder');
+  const unownedBtn = statusFilters.find(b => b.dataset.status === 'unowned');
+  assert.equal(inBinderBtn.textContent, '在牌册中 3');
+  assert.equal(unownedBtn.textContent, '未持有 2');
   inBinderBtn.onclick();
   assert.equal(get('shown').textContent, '3 张');
 
@@ -733,15 +736,14 @@ test('未纳入套牌但在牌册中的牌展示为在牌册中与位置，支�
     assert.equal(multiLoc.title, '主牌册 P1-#1 ×2 · 备牌册 P3-#2 ×1 · 未入册牌仓 ×1');
   }
 
-  // Only truly unowned cards match 仅未持有.
+  // Multi-select 在牌册中 + 未持有, then clear and test ONLY 未持有.
   unownedBtn.onclick();
+  assert.equal(get('shown').textContent, '5 张');
+  inBinderBtn.onclick();
   assert.equal(get('shown').textContent, '2 张');
   assert.equal(get('groups').children[0].children[0].textContent, '未持有');
 
-  // Physical select dropdown & binder name search.
-  get('clear').onclick();
-  get('physical').value = 'in_binder'; get('physical').onchange();
-  assert.equal(get('shown').textContent, '3 张');
+  // Binder name search.
   get('clear').onclick();
   get('search').value = '主牌册'; get('search').oninput();
   assert.equal(get('shown').textContent, '2 张');
@@ -811,4 +813,68 @@ test('弹窗打开期间收到 binder_updated 事件延后至关闭弹窗后刷�
   await wait();
   assert.equal(deckCalls(), 3);
   assert.equal(get('groups').children[0].querySelector('.unowned').textContent, '未持有');
+});
+
+test('存在状态支持多选组合、与仅 GC 自由叠加，牌友套牌隐藏状态芯片且实时同步张数', async () => {
+  const binder = [{ entry_id: 'be_1', binder_id: 'bd_1', binder_name: '主牌册', page: 1, pocket: 1, qty: 1 }];
+  const ownerCards = [
+    slot('GenGC', '神器', 1, { physical_status: 'genuine', is_game_changer: 1 }),
+    slot('GenPlain', '生物', 2, { physical_status: 'genuine' }),
+    slot('ProxyCard', '结界', 3, { physical_status: 'proxy' }),
+    slot('BinderGC', '神器', 2, { physical_status: 'unowned', is_game_changer: 1, binder_entries: binder }),
+    slot('BinderPlain', '生物', 3, { physical_status: 'unowned', binder_entries: binder }),
+    slot('UnownedGC', '神器', 4, { physical_status: 'unowned', is_game_changer: 1, binder_entries: [] }),
+    slot('UnownedPlain', '地牌', 0, { qty: 2, physical_status: 'unowned', binder_entries: [] }),
+  ];
+  const friendDeck = { ...deck, deck_id: '02', author: '朋友', title: '牌友套牌', is_owner_deck: 0 };
+  const friendCards = [slot('FriendCard', '生物', 2, { physical_status: 'untracked' })];
+  const ui = await startPanel(null, {
+    deckList: () => [deck, friendDeck],
+    deckDetail: id => id === '02'
+      ? { deck: friendDeck, cards: friendCards, stats: deckStats(friendCards), tactics: [] }
+      : { deck, cards: ownerCards, stats: deckStats(ownerCards), tactics: [] },
+  });
+  const byStatus = key => ui.statusFilters.find(b => b.dataset.status === key);
+  const allBtn = ui.filters.find(b => b.dataset.filter === 'all');
+  const gcBtn = ui.filters.find(b => b.dataset.filter === 'gc');
+
+  // Verify dynamic counts and empty-status class.
+  assert.equal(ui.get('status-filters').hidden, false);
+  assert.equal(byStatus('genuine').textContent, '正版 2');
+  assert.equal(byStatus('proxy').textContent, '代牌 1');
+  assert.equal(byStatus('in_transit').textContent, '在途 0');
+  assert.match(byStatus('in_transit').className, /\bis-empty\b/);
+  assert.equal(byStatus('in_binder').textContent, '在牌册中 2');
+  assert.equal(byStatus('unowned').textContent, '未持有 3');
+  assert.equal(allBtn.attrs['aria-pressed'], 'true');
+  assert.equal(ui.get('shown').textContent, '8 张');
+
+  // Multi-select 在牌册中 + 未持有 -> 5 张.
+  byStatus('in_binder').onclick();
+  byStatus('unowned').onclick();
+  assert.equal(allBtn.attrs['aria-pressed'], 'false');
+  assert.equal(byStatus('in_binder').attrs['aria-pressed'], 'true');
+  assert.equal(byStatus('unowned').attrs['aria-pressed'], 'true');
+  assert.equal(ui.get('shown').textContent, '5 张');
+
+  // Combine with 仅 GC -> 2 张 (BinderGC + UnownedGC).
+  gcBtn.onclick();
+  assert.equal(gcBtn.attrs['aria-pressed'], 'true');
+  assert.equal(ui.get('shown').textContent, '2 张');
+
+  // Toggle off 未持有 while keeping 仅 GC + 在牌册中 -> 1 张 (BinderGC).
+  byStatus('unowned').onclick();
+  assert.equal(ui.get('shown').textContent, '1 张');
+
+  // Click 全部 -> resets all status chips and 仅 GC.
+  allBtn.onclick();
+  assert.equal(allBtn.attrs['aria-pressed'], 'true');
+  assert.equal(gcBtn.attrs['aria-pressed'], 'false');
+  assert.ok(ui.statusFilters.every(b => b.attrs['aria-pressed'] === 'false'));
+  assert.equal(ui.get('shown').textContent, '8 张');
+
+  // Switch to friend deck -> hides #status-filters.
+  await ui.context.selectDeck('02');
+  assert.equal(ui.get('status-filters').hidden, true);
+  assert.equal(ui.get('shown').textContent, '1 张');
 });
