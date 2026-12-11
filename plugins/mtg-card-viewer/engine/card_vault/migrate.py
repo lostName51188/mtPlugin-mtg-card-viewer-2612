@@ -233,9 +233,9 @@ def save_pending(pending, conn, p, tx, changes):
 def checkpoint(conn, pending, result):
     try:
         checkpointed = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
-        delete_mode = db.switch_to_delete(conn, raise_on_error=True)
         if checkpointed:
             pending.unlink()
+        delete_mode = db.switch_to_delete(conn, raise_on_error=True)
         if checkpointed and delete_mode:
             return
     except (sqlite3.Error, OSError) as exc:

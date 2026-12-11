@@ -8,8 +8,8 @@
 
 **PASS**
 
-已逐文件审完 `docs/ARCHITECTURE.md`、`cli.py`、`projections.py`、`test_binder_suite.py` 和 `test_project_mode.py` 的全部差异。`git rev-parse HEAD` 与 `date -u '+%Y-%m-%dT%H:%M:%SZ'` 的输出见上。`git merge-base HEAD a124b53e09ede3282025a30625000a0d1c100773` 返回基线原值，`git diff --stat a124b53e09ede3282025a30625000a0d1c100773 HEAD` 显示 5 个文件、增加 412 行、删除 54 行。  
-实测新版 `init` 在嵌套投影替换前强退、正式库发布前强退，以及回滚途中再次强退后，均可重跑建册。手改投影得到含路径的 `EXTERNAL_DRIFT`，编辑内容和 pending 均保留。`init --no-sync` 在恢复前退出。另一个独立项目执行 `init` 后，带已提交 pending 的自定义库及其投影内容逐文件相同；原库随后正常清除 pending，库存仍为 3 张。合并后，回滚和写入处的 `VaultError`、`binder apply` 输入读取、首次建册具名临时文件写入均保留。用真实基线程序制造的两处中断现场，HEAD 均返回记录目录和手动处理步骤，逐项比对路径、文件内容及修改时间全部相同。  
+已逐文件审完 `docs/ARCHITECTURE.md`、`cli.py`、`projections.py`、`test_binder_suite.py` 和 `test_project_mode.py` 的全部差异。`git rev-parse HEAD` 与 `date -u '+%Y-%m-%dT%H:%M:%SZ'` 的输出见上。`git merge-base HEAD a124b53e09ede3282025a30625000a0d1c100773` 返回基线原值，`git diff --stat a124b53e09ede3282025a30625000a0d1c100773 HEAD` 显示 5 个文件、增加 412 行、删除 54 行。
+实测新版 `init` 在嵌套投影替换前强退、正式库发布前强退，以及回滚途中再次强退后，均可重跑建册。手改投影得到含路径的 `EXTERNAL_DRIFT`，编辑内容和 pending 均保留。`init --no-sync` 在恢复前退出。另一个独立项目执行 `init` 后，带已提交 pending 的自定义库及其投影内容逐文件相同；原库随后正常清除 pending，库存仍为 3 张。合并后，回滚和写入处的 `VaultError`、`binder apply` 输入读取、首次建册具名临时文件写入均保留。用真实基线程序制造的两处中断现场，HEAD 均返回记录目录和手动处理步骤，逐项比对路径、文件内容及修改时间全部相同。
 `8d59b74` 至 HEAD 仅新增一个测试收集修复提交。已复现基线在 Python 3.10 收集时的 `AssertionError`。在隔离检出运行 `npm run test:py` 及其等价的指定解释器命令，Python 3.10、3.11、3.12、3.13、3.14 各通过 130 项。逐一对照源码用例 ID，含 12 项 binder 测试，每项恰好收集一次。`npm run test:js` 通过 210 项，`npm run validate` 扫描 93 个文件、0 违规。原工作树审查前后均干净。
 
 ## P0/P1 findings

@@ -75,7 +75,7 @@
 
 ## SQLite 读写与日志模式
 
-新库使用 SQLite 默认的 `DELETE` 日志模式。写入和迁移提交后执行 checkpoint，再尝试将旧库切回 `DELETE`。这两步未完成时，已提交的操作照常返回成功和原事务号，回执附 `WAL_NOT_CHECKPOINTED`。如有异常，`data.checkpoint_error` 记录底层错误。显式执行 `checkpoint` 会恢复主库热日志，必要时重试 checkpoint 和模式切换。
+新库使用 SQLite 默认的 `DELETE` 日志模式。写入和迁移提交后执行 checkpoint，再尝试将旧库切回 `DELETE`。迁移在 checkpoint 成功后即清理 `pending`。任一步未完成时，已提交的操作照常返回成功和原事务号，回执附 `WAL_NOT_CHECKPOINTED`。如有异常，`data.checkpoint_error` 记录底层错误。显式执行 `checkpoint` 会恢复主库热日志，必要时重试 checkpoint 和模式切换，并核实 `-journal` 和 `-wal` 是否已清除。
 
 读命令取得共享文件锁后，检查主库文件头的两个版本字节是否均为 `1`，并确认主库旁没有 `-wal` 或 `-journal`。满足这两个条件才以只读和 `query_only` 模式直接打开主库，并立即开启贯穿整条命令的读事务。其他情况将主库与存在的 `-wal`、`-journal` 复制到临时目录。带 `-journal` 的副本先由 SQLite 恢复热日志，再设为 `query_only`。旧 WAL 库读取期间可能产生的 `-shm` 也留在临时目录。
 
@@ -85,7 +85,7 @@
 
 ## 灾备与撤销分工
 
-- **跨机器与完整灾备**：将 `.mtg-vault.json`、`.mtg-vault/vault.sqlite3`、`vault/` 与套牌 `.txt` 提交进项目的 Git 仓库。写入前先 `git pull`。Git 忽略 `.mtg-vault/` 下的 `*.lock`、`*-wal`、`*-shm` 和 `*-journal`。提交或拷贝 `vault.sqlite3` 前，确认旁边没有 `-journal` 或 `-wal`。发现日志或收到 `WAL_NOT_CHECKPOINTED` 时，运行 `checkpoint` 并确认日志已消失。`status` 可先从临时副本回读恢复结果。
+- **跨机器与完整灾备**：将 `.mtg-vault.json`、`.mtg-vault/vault.sqlite3`、`vault/` 与套牌 `.txt` 提交进项目的 Git 仓库。写入前先 `git pull`。Git 忽略 `.mtg-vault/` 下的 `*.lock`、`*-wal`、`*-shm` 和 `*-journal`。提交或拷贝 `vault.sqlite3` 前，停止面板、代理和命令行等所有会写入此牌册的程序，等正在运行的写命令结束。运行 `checkpoint`，确认回执为 `checkpointed: true`，且库文件旁没有 `-journal` 或 `-wal`。库文件、配置和投影全部复制完或完成 `git add` 后，才恢复写入。`status` 可先从临时副本回读恢复结果。
 - **本机误操作撤销**：使用 `backup list` 与 `rollback <backup_id> --sync` 从 `.mtg-vault/backups/` 还原。
 
 首次建册在数据库发布前中断时，重跑 `init` 会在确认事务归属后回滚投影和配置文件，清理已登记的临时文件，并保留所有目录。确认项目可以重试后移除 `pending`。建册检查递归查找 `vault/` 和实际投影目录中的文件，只有空目录及空子目录时允许建册。
