@@ -308,17 +308,18 @@ test('单卡刷新请求共用一次就绪检查，后续请求可重试', async
 });
 
 test('SSE 订阅注册抛错时清理已注册句柄、移出活跃流并经 onError 上报', { timeout: 5000 }, async t => {
+  const projectId = 'aaaf';
   const calls = [];
   const errors = [];
   const api = {
     onFocusChange: () => { calls.push('focus'); return () => calls.push('focus:off'); },
     onDeckFocusChange: () => { calls.push('deck'); throw new Error('订阅注册失败'); },
   };
-  const http = await startHttp({ projectId: 'aaaa', api, onError: error => errors.push(error) });
+  const http = await startHttp({ projectId, api, onError: error => errors.push(error) });
   t.after(() => http.server.close());
   const page = await (await fetch(http.baseUrl)).text();
   const headers = { 'X-Viewer-Token': page.match(/name="viewer-token" content="([^"]+)"/)[1] };
-  const res = await fetch(http.baseUrl + '/api/events?project=aaaa', { headers });
+  const res = await fetch(http.baseUrl + '/api/events?project=' + projectId, { headers });
   assert.equal(res.headers.get('content-type'), 'text/event-stream');
   await res.text().catch(() => {});
   assert.deepEqual(calls, ['focus', 'deck', 'focus:off']);
@@ -328,14 +329,15 @@ test('SSE 订阅注册抛错时清理已注册句柄、移出活跃流并经 onE
 });
 
 test('SSE 首个订阅注册抛错时不留句柄与活跃流', { timeout: 5000 }, async t => {
+  const projectId = 'aaag';
   const calls = [];
   const errors = [];
   const api = { onFocusChange: () => { calls.push('focus'); throw new Error('首个订阅失败'); } };
-  const http = await startHttp({ projectId: 'aaaa', api, onError: error => errors.push(error) });
+  const http = await startHttp({ projectId, api, onError: error => errors.push(error) });
   t.after(() => http.server.close());
   const page = await (await fetch(http.baseUrl)).text();
   const headers = { 'X-Viewer-Token': page.match(/name="viewer-token" content="([^"]+)"/)[1] };
-  const res = await fetch(http.baseUrl + '/api/events?project=aaaa', { headers });
+  const res = await fetch(http.baseUrl + '/api/events?project=' + projectId, { headers });
   await res.text().catch(() => {});
   assert.deepEqual(calls, ['focus']);
   assert.equal(http.server.streams.size, 0);
