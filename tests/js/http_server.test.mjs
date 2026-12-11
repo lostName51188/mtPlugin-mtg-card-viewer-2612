@@ -307,6 +307,42 @@ test('单卡刷新请求共用一次就绪检查，后续请求可重试', async
   assert.equal(attempts, 3);
 });
 
+test('SSE 订阅注册抛错时清理已注册句柄、移出活跃流并经 onError 上报', { timeout: 5000 }, async t => {
+  const calls = [];
+  const errors = [];
+  const api = {
+    onFocusChange: () => { calls.push('focus'); return () => calls.push('focus:off'); },
+    onDeckFocusChange: () => { calls.push('deck'); throw new Error('订阅注册失败'); },
+  };
+  const http = await startHttp({ projectId: 'aaaa', api, onError: error => errors.push(error) });
+  t.after(() => http.server.close());
+  const page = await (await fetch(http.baseUrl)).text();
+  const headers = { 'X-Viewer-Token': page.match(/name="viewer-token" content="([^"]+)"/)[1] };
+  const res = await fetch(http.baseUrl + '/api/events?project=aaaa', { headers });
+  assert.equal(res.headers.get('content-type'), 'text/event-stream');
+  await res.text().catch(() => {});
+  assert.deepEqual(calls, ['focus', 'deck', 'focus:off']);
+  assert.equal(http.server.streams.size, 0);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /订阅注册失败/);
+});
+
+test('SSE 首个订阅注册抛错时不留句柄与活跃流', { timeout: 5000 }, async t => {
+  const calls = [];
+  const errors = [];
+  const api = { onFocusChange: () => { calls.push('focus'); throw new Error('首个订阅失败'); } };
+  const http = await startHttp({ projectId: 'aaaa', api, onError: error => errors.push(error) });
+  t.after(() => http.server.close());
+  const page = await (await fetch(http.baseUrl)).text();
+  const headers = { 'X-Viewer-Token': page.match(/name="viewer-token" content="([^"]+)"/)[1] };
+  const res = await fetch(http.baseUrl + '/api/events?project=aaaa', { headers });
+  await res.text().catch(() => {});
+  assert.deepEqual(calls, ['focus']);
+  assert.equal(http.server.streams.size, 0);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /首个订阅失败/);
+});
+
 test('所有牌库路由在读取或写入之前等待就绪，健康探活跳过刷新', async () => {
   const vault = {dictionary:[], checkInitialized:() => false};
   const waiting = Error('等候项目字典');
