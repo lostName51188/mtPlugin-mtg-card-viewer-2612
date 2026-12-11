@@ -599,8 +599,9 @@ class VaultTest(unittest.TestCase):
         def observe(src, dest):
             if dest == destination:
                 self.assertIn("PRAGMA wal_checkpoint(TRUNCATE)", statements)
-                self.assertFalse(any(Path(str(src)+suffix).exists() for suffix in ("-wal", "-shm")))
-                with closing(sqlite3.connect(Path(src).as_uri()+"?immutable=1", uri=True)) as db_conn:
+                self.assertFalse(any(Path(str(src)+suffix).exists() for suffix in ("-wal", "-shm", "-journal")))
+                with closing(sqlite3.connect(Path(src).as_uri()+"?mode=ro", uri=True)) as db_conn:
+                    self.assertEqual(db_conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
                     observed.append(db_conn.execute("SELECT COUNT(*) FROM decks").fetchone()[0])
             return real_replace(src, dest)
 
@@ -1102,7 +1103,7 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(self.call("deck", "show", "14")["deck"]["num_commanders"], 2)
         self.assertEqual(self.call("audit")["errors"], [])
         with closing(connect(self.db)) as c:
-            self.assertEqual(c.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(c.execute("PRAGMA journal_mode").fetchone()[0], "delete")
             self.assertEqual(c.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         self.assertIn("未注册", self.call("deck", "import", "01", str(
             self.repo/"01_test.txt"), "--author", "本人", ok=False))
