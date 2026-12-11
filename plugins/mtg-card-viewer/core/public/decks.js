@@ -57,7 +57,8 @@ const categories = ['主将','生物','鹏洛客','结界','神器','瞬间与�
 const buckets = ['0','1','2','3','4','5','6','7+'];
 const bucket = c => c.cmc >= 7 ? '7+' : String(Math.floor(c.cmc));
 const modal = $('card-modal');
-let decks = [], data, visible = [], modeView = 'visual', filter = 'all', manaFilter = '';
+let decks = [], data, visible = [], modeView = 'visual', gcOnly = false, manaFilter = '';
+const selectedStatuses = new Set();
 let deckSeq = 0, listSeq = 0, timer, eventController, reconnect, hiddenPage = false, pendingBinderRefresh = false;
 let selected = '', card, vault, face = 0, artLang = 'en', mode = 'zh', modalSeq = 0;
 try { modeView = localStorage.getItem('deck-viewer-mode') === 'text' ? 'text' : 'visual'; } catch {}
@@ -123,10 +124,11 @@ function matches(c) {
     ...(status === 'in_binder' ? binderLocationGroups(c.binder_entries).flatMap(g => [g.binder_name, g.label]) : [])]
     .some(s => s?.toLowerCase().includes(search))) return false;
   if ($('category').value && c.note_section_label !== $('category').value) return false;
-  if ($('physical').value && status !== $('physical').value) return false;
   if (color && !c.color_identity?.includes(color)) return false;
   if (manaFilter && (c.note_section_label === '地牌' || bucket(c) !== manaFilter)) return false;
-  return filter === 'all' || (filter === 'gc' ? c.is_game_changer : status === filter);
+  if (gcOnly && !c.is_game_changer) return false;
+  if (selectedStatuses.size && !selectedStatuses.has(status)) return false;
+  return true;
 }
 function grouped(cards, group) {
   const sections = new Map();
@@ -215,7 +217,30 @@ function drawCards() {
   $('shown').textContent = visible.reduce((sum,c) => sum + c.qty, 0) + ' 张';
   if (data && !visible.length) root.append(el('p', '没有符合筛选条件的牌。'));
   pressed($('visual'), modeView === 'visual'); pressed($('text'), modeView === 'text');
-  for (const b of document.querySelectorAll('[data-filter]')) pressed(b, b.dataset.filter === filter);
+  for (const b of document.querySelectorAll('[data-filter]')) {
+    pressed(b, b.dataset.filter === 'all' ? !gcOnly && !selectedStatuses.size : gcOnly);
+  }
+  for (const b of document.querySelectorAll('[data-status]')) {
+    pressed(b, selectedStatuses.has(b.dataset.status));
+  }
+}
+function drawStatusFilters() {
+  const box = $('status-filters');
+  if (!box) return;
+  const owner = Boolean(data?.deck?.is_owner_deck);
+  box.hidden = !owner;
+  if (!owner) { selectedStatuses.clear(); return; }
+  const counts = { genuine: 0, proxy: 0, in_transit: 0, in_binder: 0, unowned: 0 };
+  for (const c of data.cards || []) {
+    const s = displayStatus(c);
+    if (s in counts) counts[s] += c.qty;
+  }
+  for (const b of document.querySelectorAll('[data-status]')) {
+    const key = b.dataset.status;
+    const count = counts[key] || 0;
+    b.textContent = states[key] + ' ' + count;
+    b.className = count ? 'status-chip' : 'status-chip is-empty';
+  }
 }
 function drawCurve() {
   const curve = data.stats.mana_curve, max = Math.max(1,...Object.values(curve));
@@ -248,6 +273,7 @@ function drawOverview() {
   $('numbers').replaceChildren(...metrics.map(([key,value]) => {
     const group = el('div'); group.append(el('dt',key),el('dd',value)); return group;
   }));
+  drawStatusFilters();
   drawCurve();
 }
 const tacticsTabs = ['1. 核心思路','2. 起手调度','3. 导师策略','4. 针对策略','5. 组合技列表'];
@@ -435,7 +461,7 @@ function drawTactics(changed) {
 }
 
 function resetFilters() {
-  filter = 'all'; manaFilter = ''; $('category').value = ''; $('physical').value = ''; $('color').value = ''; $('search').value = '';
+  gcOnly = false; selectedStatuses.clear(); manaFilter = ''; $('category').value = ''; $('color').value = ''; $('search').value = '';
 }
 const delays = [1500,3000,5000,6000,6000,6000,6000,6000];
 const metadataFields = ['printing_image_url_back','separate_images','card_id','image_url_en','image_url_zh','cmc','zh_name'];
@@ -876,7 +902,7 @@ function resolveCardLink(cardName) {
   const raw = String(cardName || '');
   const name = raw.trim();
   if (!name || name.length > 200 || /[\r\n\t\0]/.test(raw)) return null;
-  const loopback = window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
+  const loopback = !host.inPlaceNav && window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
   if (loopback) return { href: loopback.cardUrl(name), external: true };
   return { href: '/?' + new URLSearchParams({ card: name, ...(project && { project }) }), external: false };
 }
@@ -892,6 +918,12 @@ function syncSingleLink(cardName) {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     link.title = '在浏览器单卡页打开';
+    return;
+  }
+  if (host.inPlaceNav) {
+    link.target = '_self';
+    link.removeAttribute('rel');
+    link.title = '在单卡页打开';
     return;
   }
   link.target = singleton?.isTopLevel() ? singleton.windowTarget('card') : '_blank';
@@ -1033,17 +1065,21 @@ for (const key of ['visual','text']) $(key).onclick = () => {
   try { localStorage.setItem('deck-viewer-mode', key); } catch {}
   drawCards();
 };
-for (const [id, options] of [['category', categories.map(s => [s,s])], ['physical', Object.entries(states)]]) {
-  for (const [value, label] of options) {
-    const opt = el('option', label); opt.value = value; $(id).append(opt);
-  }
-  $(id).onchange = drawCards;
+for (const s of categories) {
+  const opt = el('option', s); opt.value = s; $('category').append(opt);
 }
+$('category').onchange = drawCards;
 $('group').onchange = $('search').oninput = $('color').onchange = drawCards;
 for (const b of document.querySelectorAll('[data-filter]')) b.onclick = () => {
   if (b.dataset.filter === 'all') resetFilters();
-  else filter = filter === b.dataset.filter ? 'all' : b.dataset.filter;
+  else if (b.dataset.filter === 'gc') gcOnly = !gcOnly;
   drawCurve(); drawCards();
+};
+for (const b of document.querySelectorAll('[data-status]')) b.onclick = () => {
+  const key = b.dataset.status;
+  if (selectedStatuses.has(key)) selectedStatuses.delete(key);
+  else selectedStatuses.add(key);
+  drawCards();
 };
 $('clear').onclick = () => { resetFilters(); drawCurve(); drawCards(); };
 document.addEventListener('keydown', e => {
@@ -1156,7 +1192,7 @@ const singleton = window.MTGViewerSingleton?.createController({
 });
 function wireLink(link, kind, binderId) {
   window.MTGViewerSingleton?.wirePeerLink(link, kind, { project, controller: singleton,
-    browserUrl: host.browserUrl || meta('viewer-browser-url'), binderId });
+    browserUrl: host.browserUrl || meta('viewer-browser-url'), binderId, inPlace: Boolean(host.inPlaceNav) });
 }
 wireLink($('nav-binders'), 'binders');
 wireLink($('nav-card'), 'card');

@@ -170,7 +170,7 @@ function resolveDeckLink(deckId) {
           && new URL(raw, location.href).origin === location.origin) return { href: raw, external: false };
     } catch { /* Use the project route if the host cannot provide a link. */ }
   }
-  const loopback = window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
+  const loopback = !host.inPlaceNav && window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
   if (loopback) return { href: loopback.decksUrl(id), external: true };
   return { href: '/decks?' + new URLSearchParams({ deck: id, ...(project && { project }) }), external: false };
 }
@@ -188,6 +188,9 @@ function deckLink(id, label) {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     link.title = '在浏览器套牌页打开';
+  } else if (host.inPlaceNav) {
+    link.target = '_self';
+    link.title = '在套牌页打开';
   } else {
     link.target = singleton?.isTopLevel() ? singleton.windowTarget('decks') : '_blank';
     link.title = '在套牌页打开';
@@ -476,6 +479,7 @@ async function selectCard(name, manual = true, refresh = false) {
   pinned = manual;
   const same = selected === name;
   selected = name;
+  syncWideLink(name);
   if (refresh) {
     failedPrintingArt.clear();
     if (printingFallback) { printingFallback = false; artLang = 'printing'; }
@@ -491,6 +495,7 @@ async function selectCard(name, manual = true, refresh = false) {
     const data = await api('card', { name, refresh:refresh ? '1' : '0' });
     if (seq !== detailSeq) return;
     card = data.card;
+    syncWideLink(card?.en_name || selected);
     if (rulingsId !== card?.id) resetRulings(card?.id);
     vault = data.vault;
     if (!card?.faces[face]) face = 0;
@@ -657,12 +662,27 @@ const singleton = window.MTGViewerSingleton?.createController({
     }
   },
 });
+function syncWideLink(cardName = selected) {
+  const link = $('open-wide');
+  if (!link) return;
+  const loopback = window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
+  if (!loopback) {
+    link.hidden = true;
+    link.removeAttribute('href');
+    return;
+  }
+  link.href = loopback.cardUrl(cardName || '');
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.hidden = false;
+}
 function wireLink(link, kind, binderId) {
   window.MTGViewerSingleton?.wirePeerLink(link, kind, { project, controller: singleton,
-    browserUrl: host.browserUrl || meta('viewer-browser-url'), binderId });
+    browserUrl: host.browserUrl || meta('viewer-browser-url'), binderId, inPlace: Boolean(host.inPlaceNav) });
 }
 wireLink($('nav-binders'), 'binders');
 wireLink($('nav-decks'), 'decks');
+syncWideLink();
 const reclaim = $('singleton-reclaim');
 if (reclaim) reclaim.onclick = () => singleton?.reclaim();
 if (!singleton) {
