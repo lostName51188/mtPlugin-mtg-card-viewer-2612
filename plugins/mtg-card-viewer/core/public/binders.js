@@ -120,8 +120,14 @@ function showPrintings(node, rows = [], qty) {
 function deckLink(id, label) {
   if (!/^[A-Za-z0-9_]{1,32}$/.test(String(id))) return el('span', label);
   const link = el('a', label, 'deck-link');
+  const sameOrigin = '/decks?' + new URLSearchParams({ deck:id, ...(project && {project}) });
+  if (host.inPlaceNav) {
+    link.href = sameOrigin;
+    link.target = '_self';
+    return link;
+  }
   const urls = window.MTGViewerSingleton.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
-  link.href = urls ? urls.decksUrl(String(id)) : '/decks?' + new URLSearchParams({ deck:id, ...(project && {project}) });
+  link.href = urls ? urls.decksUrl(String(id)) : sameOrigin;
   link.target = urls || !singleton?.isTopLevel() ? '_blank' : singleton.windowTarget('decks');
   link.rel = 'noopener noreferrer';
   if (!urls) link.onclick = e => {
@@ -409,7 +415,7 @@ function resolveCardLink(cardName) {
   const raw = String(cardName || '');
   const name = raw.trim();
   if (!name || name.length > 200 || /[\r\n\t\0]/.test(raw)) return null;
-  const loopback = window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
+  const loopback = !host.inPlaceNav && window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
   if (loopback) return { href: loopback.cardUrl(name), external: true };
   return { href: '/?' + new URLSearchParams({ card: name, ...(project && { project }) }), external: false };
 }
@@ -425,6 +431,12 @@ function syncSingleLink(cardName) {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     link.title = '在浏览器单卡页打开';
+    return;
+  }
+  if (host.inPlaceNav) {
+    link.target = '_self';
+    link.removeAttribute('rel');
+    link.title = '在单卡页打开';
     return;
   }
   link.target = singleton?.isTopLevel() ? singleton.windowTarget('card') : '_blank';
@@ -1534,7 +1546,7 @@ const singleton = window.MTGViewerSingleton.createController({
   }
 });
 for (const kind of ['card','decks']) window.MTGViewerSingleton.wirePeerLink($('nav-'+kind),kind,{
-  project,controller:singleton,browserUrl:host.browserUrl || meta('viewer-browser-url')
+  project,controller:singleton,browserUrl:host.browserUrl || meta('viewer-browser-url'),inPlace:Boolean(host.inPlaceNav)
 });
 $('singleton-reclaim').onclick = () => singleton.reclaim();
 if (!singleton.isDormant()) start();

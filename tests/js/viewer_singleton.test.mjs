@@ -58,7 +58,7 @@ function browser() {
         }
       }
     };
-    runInNewContext(script, { window: win, location: win.location, URL, Date: { now: () => time } });
+    runInNewContext(script, { window: win, location: win.location, URL, URLSearchParams, Date: { now: () => time } });
     const api = win.MTGViewerSingleton;
     const controller = api.createController({ kind, scope, canYield, initialCommand,
       onSuspend: () => events.push('suspend'), onResume: () => events.push('resume'),
@@ -504,4 +504,19 @@ test('新页将聚焦意图交给有草稿的牌册；恢复的草稿页保留�
   assert.ok(!other.controller.isDormant());
   assert.ok(dirty.controller.isDormant());
   assert.deepEqual(dirty.events, ['suspend', 'superseded_dirty']);
+});
+
+test('wirePeerLink 在 inPlace=true 时强制走同源 _self 切换并清除 rel 与 onclick', () => {
+  const b = browser(), page = b.tab('card', 'card');
+  const link = {
+    href: '', target: '_blank', rel: 'noopener noreferrer', onclick: () => {},
+    removeAttribute(name) { delete this[name]; },
+  };
+  page.api.wirePeerLink(link, 'decks', {
+    project: 'p', browserUrl: origin + '/decks?project=p', controller: page.controller, inPlace: true,
+  });
+  assert.equal(link.href, '/decks?project=p');
+  assert.equal(link.target, '_self');
+  assert.equal(link.rel, undefined);
+  assert.equal(link.onclick, null);
 });

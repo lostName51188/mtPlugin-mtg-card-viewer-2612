@@ -336,13 +336,21 @@
       windowTarget: k => windowTarget(k, scope), openPeer, reclaim, destroy };
   }
 
-  function wirePeerLink(link, kind, { project, browserUrl, controller, binderId }) {
+  function wirePeerLink(link, kind, { project, browserUrl, controller, binderId, inPlace = false }) {
     if (!link || !validKind(kind)) return;
     const loopback = parseLoopbackBrowserUrls(browserUrl);
     const params = new URLSearchParams();
     if (project) params.set('project', project);
     if (validBinder(binderId)) params.set('binder', binderId);
-    link.href = loopback ? loopback[kind + 'Url'](binderId) : paths[kind] + (params.size ? '?' + params : '');
+    const sameOrigin = paths[kind] + (params.size ? '?' + params : '');
+    if (inPlace) {
+      link.href = sameOrigin;
+      link.target = '_self';
+      link.removeAttribute('rel');
+      link.onclick = null;
+      return;
+    }
+    link.href = loopback ? loopback[kind + 'Url'](binderId) : sameOrigin;
     if (loopback || !controller?.isTopLevel()) {
       link.target = '_blank';
       link.rel = 'noopener noreferrer';

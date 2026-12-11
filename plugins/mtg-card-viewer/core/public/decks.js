@@ -902,7 +902,7 @@ function resolveCardLink(cardName) {
   const raw = String(cardName || '');
   const name = raw.trim();
   if (!name || name.length > 200 || /[\r\n\t\0]/.test(raw)) return null;
-  const loopback = window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
+  const loopback = !host.inPlaceNav && window.MTGViewerSingleton?.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
   if (loopback) return { href: loopback.cardUrl(name), external: true };
   return { href: '/?' + new URLSearchParams({ card: name, ...(project && { project }) }), external: false };
 }
@@ -918,6 +918,12 @@ function syncSingleLink(cardName) {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     link.title = '在浏览器单卡页打开';
+    return;
+  }
+  if (host.inPlaceNav) {
+    link.target = '_self';
+    link.removeAttribute('rel');
+    link.title = '在单卡页打开';
     return;
   }
   link.target = singleton?.isTopLevel() ? singleton.windowTarget('card') : '_blank';
@@ -1186,7 +1192,7 @@ const singleton = window.MTGViewerSingleton?.createController({
 });
 function wireLink(link, kind, binderId) {
   window.MTGViewerSingleton?.wirePeerLink(link, kind, { project, controller: singleton,
-    browserUrl: host.browserUrl || meta('viewer-browser-url'), binderId });
+    browserUrl: host.browserUrl || meta('viewer-browser-url'), binderId, inPlace: Boolean(host.inPlaceNav) });
 }
 wireLink($('nav-binders'), 'binders');
 wireLink($('nav-card'), 'card');
