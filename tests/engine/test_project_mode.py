@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1174,7 +1175,7 @@ sys.exit(cli.main(sys.argv[1:]))
         self.call("init")
         self.audit()
 
-    def interrupt_replace(self, target, *args):
+    def interrupt_replace(self, target, *args, engine=ROOT):
         script = """
 import os, sys
 from pathlib import Path
@@ -1193,7 +1194,7 @@ sys.exit(cli.main(sys.argv[2:]))
 """
         result = subprocess.run([sys.executable, "-B", "-c", script, str(target),
                                  "--repo-dir", str(self.repo), "--agent", "test", "--reason", "故障注入", *map(str, args)],
-                                cwd=ROOT, capture_output=True, text=True)
+                                cwd=engine, capture_output=True, text=True)
         self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
         pending = list(self.database.parent.glob("backups/*/pending"))
         self.assertEqual(len(pending), 1, pending)
@@ -1226,9 +1227,9 @@ sys.exit(cli.main(sys.argv[2:]))
         self.assertFalse(self.database.exists())
         self.assertTrue(pending.exists())
 
-    def test_init_preserves_other_database_committed_pending(self):
+    def test_init_preserves_custom_db_committed_legacy_pending(self):
         docs = self.repo/"vault"
-        first = self.database.with_name("a.sqlite3")
+        first = self.database.with_name("a.db")
         second = self.database.with_name("b.sqlite3")
         self.call("init", "--db", first, "--docs-dir", docs)
         script = """
@@ -1249,19 +1250,24 @@ sys.exit(cli.main(sys.argv[1:]))
                                   "binder", "add", "Forest", "--qty", "3"], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
         pending, = first.parent.glob("backups/*/pending")
+        manifest = json.loads((pending.parent/"manifest.json").read_text())
+        self.assertNotIn("operation", manifest)
         self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 3)
         self.audit()
-        projections_before = tree(docs)
+        projection_paths = [self.repo/CONFIG_NAME, self.repo/"deck_lists.py", *docs.glob("*.md")]
+        projections_before = {path: path.read_bytes() for path in projection_paths}
         pending_before = tree(pending.parent)
         error = self.call("init", "--db", second, "--docs-dir", docs, ok=False)
-        self.assertEqual(tree(docs), projections_before)
+        for path, content in projections_before.items():
+            with self.subTest(projection=path.name):
+                self.assertEqual(path.read_bytes(), content)
         self.assertEqual(tree(pending.parent), pending_before)
-        self.assertIn("孤立 pending", str(error["errors"]))
+        self.assertIn("无法确认事务属于首次建册", str(error["errors"]))
         self.assertFalse(second.exists())
         self.audit()
 
-    def legacy_init_pending(self):
-        pending = self.interrupt_first_publication()
+    def legacy_init_pending(self, *args):
+        pending = self.interrupt_replace(self.database, "init", *args)
         manifest = pending.parent/"manifest.json"
         record = json.loads(manifest.read_text())
         # The 108daa6 manifest has no init metadata or per-file temp path.
@@ -1277,14 +1283,85 @@ sys.exit(cli.main(sys.argv[1:]))
         self.audit()
         self.assertFalse(pending.exists())
 
-    def test_init_rejects_legacy_pending_without_ownership(self):
-        self.legacy_init_pending()
-        with closing(db.connect(self.database.with_name("other.sqlite3"))) as conn:
-            db.initialize(conn)
+    def test_init_rejects_legacy_pending_without_snapshot(self):
+        pending = self.legacy_init_pending()
+        (pending.parent/"vault.sqlite3").unlink()
         before = tree(self.repo)
         error = self.call("init", ok=False)
-        self.assertIn("无法确认", str(error["errors"]))
+        self.assertIn("无法确认事务属于首次建册", str(error["errors"]))
         self.assertEqual(tree(self.repo), before)
+
+    def test_init_retries_after_legacy_nested_projection_publication(self):
+        docs = self.repo/"vault/notes"
+        args = ("--db", self.database, "--docs-dir", docs)
+        baseline = "108daa68c8fd2ca5d0711e4feb0e342a7daf4772"
+        project = ROOT.parents[2]
+        engine_path = ROOT.relative_to(project)
+        sources = subprocess.run(["git", "ls-tree", "-r", "--name-only", baseline, "--", str(engine_path)],
+                                 cwd=project, capture_output=True, text=True)
+        if sources.returncode == 0:
+            engine = self.base/"baseline"
+            for path in sources.stdout.splitlines():
+                target = engine/Path(path).relative_to(engine_path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(subprocess.check_output(["git", "show", f"{baseline}:{path}"], cwd=project))
+            pending = self.interrupt_replace(self.database, "init", *args, engine=engine)
+        else:
+            # Shallow CI checkouts do not contain the baseline commit.
+            pending = self.legacy_init_pending(*args)
+        self.assertNotIn("operation", json.loads((pending.parent/"manifest.json").read_text()))
+        self.assertFalse(self.database.exists())
+        self.assertTrue((docs/"套牌").is_dir())
+        self.call("init", *args)
+        self.audit()
+        self.assertFalse(pending.exists())
+        self.assertEqual({path for path in self.repo.rglob("*") if path.is_dir() and not any(path.iterdir())},
+                         {docs/"套牌"})
+
+    def test_init_preserves_projections_owned_by_other_published_db(self):
+        docs = self.repo/"vault"
+        second = self.repo/"storage-b/b.sqlite3"
+        config = self.repo/CONFIG_NAME
+        config.write_text(json.dumps(dict(DEFAULT_CONFIG, db=second.relative_to(self.repo).as_posix())))
+        pending = self.interrupt_replace(self.database, "init", "--db", self.database, "--docs-dir", docs)
+        self.assertFalse(self.database.exists())
+        self.call("init", "--db", second, "--docs-dir", docs, "--force-overwrite")
+        self.assertTrue(second.is_file())
+        self.audit()
+        history_before = self.call("history")["data"]
+        pending_before = tree(pending.parent)
+        projections_before = tree(docs), config.read_bytes(), (self.repo/"deck_lists.py").read_bytes()
+
+        with self.subTest(check="init rejects the occupied project"):
+            error = self.call("init", "--db", self.database, "--docs-dir", docs, ok=False)
+            self.assertIn("项目投影已归其他数据库", str(error["errors"]))
+        with self.subTest(check="pending is unchanged"):
+            self.assertEqual(tree(pending.parent), pending_before)
+        self.assertEqual((tree(docs), config.read_bytes(), (self.repo/"deck_lists.py").read_bytes()),
+                         projections_before)
+        self.assertTrue((docs/"套牌").is_dir())
+        self.assertEqual(self.call("history")["data"], history_before)
+        self.audit()
+        self.assertFalse(self.database.exists())
+
+    def test_init_no_sync_preserves_interrupted_publication(self):
+        pending = self.interrupt_first_publication()
+        before = tree(self.repo)
+        error = self.call("init", "--no-sync", ok=False)
+        self.assertIn("init 必须同步初始投影", error["errors"])
+        self.assertTrue(pending.is_file(), "init --no-sync removed the pending record")
+        self.assertEqual(tree(self.repo), before)
+        self.assertTrue((self.repo/"vault/套牌").is_dir())
+        self.assertFalse(self.database.exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file permissions")
+    def test_init_registry_keeps_baseline_file_permissions(self):
+        previous_umask = os.umask(0o022)
+        try:
+            self.call("init")
+        finally:
+            os.umask(previous_umask)
+        self.assertEqual(oct(stat.S_IMODE((self.repo/"deck_lists.py").stat().st_mode)), "0o600")
 
     def test_init_rejects_pending_for_other_database_or_docs(self):
         for mismatch in ("database", "docs"):

@@ -408,8 +408,11 @@ def atomic(path, data, *, temp=None):
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    f = temp.open("xb") if temp is not None else tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-    temp = Path(f.name)
+    if temp is None:
+        f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        temp = Path(f.name)
+    else:
+        f = os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb")
     try:
         with f:
             f.write(data)

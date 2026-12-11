@@ -326,6 +326,30 @@ def manifest_init_dirs(p, manifest):
     return {p.docs / name for name in (".", "套牌") if name not in before} - {p.repo}
 
 
+def check_legacy_init_snapshot(folder, manifest, p):
+    snapshot = folder/"vault.sqlite3"
+    error = "无法确认事务属于首次建册"
+    try:
+        if snapshot.resolve() != snapshot:
+            raise ValueError("备份数据库路径重定向")
+        # A backup is a standalone copy. Open it without writable sidecars.
+        with closing(db.connect(snapshot.as_uri() + "?mode=ro&immutable=1")) as conn:
+            db.validate_database(conn, p)
+            is_first_init = db.meta(conn, "vault_id") == manifest.get("vault_id") and not db.initialized_at(conn)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise ValueError(error) from exc
+    if not is_first_init:
+        raise ValueError(error)
+
+
+def check_init_projection_owner(p):
+    config = p.repo/CONFIG_NAME
+    if config.is_file():
+        configured_db = (p.repo / json.loads(config.read_text(encoding="utf-8"))["db"]).resolve()
+        if configured_db != p.db and configured_db.is_file():
+            raise ValueError(f"项目投影已归其他数据库 {configured_db}")
+
+
 def recover_unpublished_init(p):
     for folder in p.backups.glob("*"):
         pending = folder/"pending"
@@ -335,8 +359,7 @@ def recover_unpublished_init(p):
             m = proj.read_manifest(folder)
             legacy = "operation" not in m
             if legacy:
-                if any(path != p.db and path.is_file() for path in p.db.parent.glob("*.sqlite3")):
-                    raise ValueError("无法确认事务属于首次建册")
+                check_legacy_init_snapshot(folder, m, p)
             else:
                 if m["operation"] != "init" or "init_destination" not in m:
                     raise ValueError("无法确认事务属于首次建册")
@@ -352,6 +375,7 @@ def recover_unpublished_init(p):
                 dirs_created = set()
                 if any(path == p.repo/CONFIG_NAME and old is None for path, old, _ in entries):
                     dirs_created = {p.docs/"套牌", p.docs} - {p.repo}
+                    dirs_created.update(parent for parent in p.docs.parents if parent.is_relative_to(p.repo/"vault"))
             else:
                 dirs_created = manifest_init_dirs(p, m)
                 for i, (record, (path, _, after)) in enumerate(zip(m["files"], entries)):
@@ -363,6 +387,7 @@ def recover_unpublished_init(p):
             projection_dirs = init_projection_dirs(p, (path for path, _, after in entries if after is not None))
             if not dirs_created <= projection_dirs or any(path.resolve() != path for path in dirs_created):
                 raise ValueError("无效首次建册目录清单")
+            check_init_projection_owner(p)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             raise ValueError(f"孤立 pending {folder.name}: {exc}") from exc
         rollback_pending_entries(entries, "未完成建册")
@@ -429,6 +454,8 @@ def run(a):
     cmd = a.command
     if cmd == "doctor":
         return doctor.run(a)
+    if cmd == "init" and a.no_sync:
+        raise ValueError("init 必须同步初始投影")
     p = Paths.from_args(a)
     for suffix in (".lock", "-wal", "-shm", "-journal"):
         if Path(str(p.db) + suffix).is_symlink():
@@ -465,8 +492,6 @@ def run(a):
             if write and not init_database_exists(p):
                 recover_unpublished_init(p)
             check_init_destination(p)
-            if a.no_sync:
-                raise ValueError("init 必须同步初始投影")
         creating = write and not p.db.exists()
         # Build a new vault on the destination volume. A rejected import must
         # never publish a partly initialized database under the final name.
