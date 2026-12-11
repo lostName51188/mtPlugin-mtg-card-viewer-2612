@@ -326,6 +326,99 @@ def read_json(value):
     return json.loads(Path(value).read_text(encoding="utf-8"))
 
 
+BATCH_PRINTING_KEYS = ("en_name", "name", "qty", "role", "replace", *printings.ATTRS, *printings.METADATA)
+
+
+def deck_printing_ref(conn, location, name, role):
+    """Resolve a deck location for printing set, rejecting slots that cannot carry a printing."""
+    d = deck(conn, location[5:])
+    if not d["is_owner_deck"]:
+        raise VaultError("FRIEND_DECK_PRINTING", "牌友套牌不能分配版本")
+    s = one(conn, "SELECT physical_status FROM deck_cards WHERE deck_id=? AND en_name=? AND role=?",
+            (d["deck_id"], name, role))
+    if not s:
+        raise ValueError(f"{d['deck_id']} 没有 {role} 槽位 {name}")
+    if s["physical_status"] == "untracked":
+        raise VaultError("FRIEND_DECK_PRINTING", "未追踪槽位不能分配版本")
+    if s["physical_status"] == "unowned":
+        raise VaultError("UNOWNED_DECK_PRINTING", "未持有槽位不能分配印刷版本")
+    return (d["deck_id"], role)
+
+
+def printing_set_batch(conn, args):
+    """Assign one printing per entry to a single location inside the caller's transaction."""
+    if args.card or args.set_code or args.collector_number:
+        raise ValueError("--batch-json 不能与牌名、--set 或 --collector-number 同用")
+    if not args.location:
+        raise ValueError("--batch-json 需要 --location")
+    specs = read_json(args.batch_json)
+    if not isinstance(specs, list) or not specs or not all(isinstance(s, dict) for s in specs):
+        raise ValueError("--batch-json 需要非空对象数组")
+    for index, spec in enumerate(specs, 1):
+        label = f"--batch-json 第 {index} 条"
+        unknown = sorted(set(spec) - set(BATCH_PRINTING_KEYS))
+        if unknown:
+            raise ValueError(f"{label} 含未知字段 {unknown}")
+        raw = spec.get("en_name") or spec.get("name")
+        if not isinstance(raw, str) or not raw:
+            raise ValueError(f"{label} 需要 en_name 或 name")
+        if not spec.get("set_code") or not spec.get("collector_number"):
+            raise VaultError("INVALID_PRINTING_ATTR", f"{label} 需要 set_code 与 collector_number")
+        name = resolve(conn, raw)
+        role = spec.get("role", args.role)
+        if role not in ("commander", "main"):
+            raise ValueError(f"{label} 的 role 无效")
+        replace = spec.get("replace", args.replace)
+        if not isinstance(replace, bool):
+            raise ValueError(f"{label} 的 replace 需要布尔值")
+        qty = positive(spec.get("qty", args.qty))
+        fields = {**vars(args), **spec}
+        for key in (*printings.ATTRS, *printings.METADATA):
+            if fields.get(key) is not None and not isinstance(fields[key], str):
+                raise VaultError("INVALID_PRINTING_ATTR", f"{label} 的 {key} 需要字符串")
+        printing = {k: v for k, v in ((k, fields.get(k)) for k in (*printings.ATTRS, *printings.METADATA))
+                    if v is not None}
+        if args.location.startswith("deck:"):
+            ref = deck_printing_ref(conn, args.location, name, role)
+        else:
+            ref = args.location
+        if ref == "binder":
+            binders.entries_set_printing(conn, name, printing, qty, replace=replace)
+        else:
+            if replace:
+                printings.clear(conn, ref, name)
+            printings.assign(conn, ref, name, printing, qty)
+    return {"printing_batch": len(specs)}
+
+
+def printing_command(conn, args, command):
+    if command == "printing set":
+        if args.batch_json:
+            return printing_set_batch(conn, args)
+        missing = [flag for flag, value in (("牌名", args.card), ("--location", args.location),
+                                            ("--set", args.set_code), ("--collector-number", args.collector_number))
+                   if not value]
+        if missing:
+            raise ValueError("printing set 需要 " + "、".join(missing) + "，或改用 --batch-json")
+    name = resolve(conn, args.card)
+    if args.location.startswith("deck:"):
+        ref = deck_printing_ref(conn, args.location, name, args.role) if command == "printing set" \
+            else (deck(conn, args.location[5:])["deck_id"], args.role)
+    else:
+        ref = args.location
+    qty = positive(args.qty)
+    if ref == "binder":
+        spec = {k: v for k, v in vars(args).items() if v is not None and k in (*printings.ATTRS, *printings.METADATA)}
+        if command == "printing remove":
+            return binders.entries_remove_printing(conn, name, spec, qty)
+        return binders.entries_set_printing(conn, name, spec, qty, replace=args.replace)
+    if command == "printing remove":
+        return printings.deduct(conn, ref, name, vars(args), qty)
+    if args.replace:
+        printings.clear(conn, ref, name)
+    return printings.assign(conn, ref, name, vars(args), qty)
+
+
 def category_for(conn, c, explicit=""):
     category = explicit or c["primary_category"]
     if not category:
@@ -844,38 +937,13 @@ def mutate(conn, args, command):
                 mode = args.merge_mode if command == "binder add" else "add"
                 assign_binder_printings(conn, name, groups, mode, old_qty, new_qty)
         return
+    if command.startswith("printing "):
+        return printing_command(conn, args, command)
     if command in ("precon add", "proxy add"):
         name = register(conn, args.card, bucket=getattr(args, "bucket", ""),
                         color_identity=getattr(args, "color_identity", None))
     else:
         name = resolve(conn, args.card)
-    if command.startswith("printing "):
-        ref = args.location
-        if ref.startswith("deck:"):
-            d = deck(conn, ref[5:])
-            ref = (d["deck_id"], args.role)
-            if command == "printing set":
-                if not d["is_owner_deck"]:
-                    raise VaultError("FRIEND_DECK_PRINTING", "牌友套牌不能分配版本")
-                s = one(conn, "SELECT physical_status FROM deck_cards WHERE deck_id=? AND en_name=? AND role=?",
-                        (d["deck_id"], name, args.role))
-                if not s:
-                    raise ValueError(f"{d['deck_id']} 没有 {args.role} 槽位 {name}")
-                if s["physical_status"] == "untracked":
-                    raise VaultError("FRIEND_DECK_PRINTING", "未追踪槽位不能分配版本")
-                if s["physical_status"] == "unowned":
-                    raise VaultError("UNOWNED_DECK_PRINTING", "未持有槽位不能分配印刷版本")
-        qty = positive(args.qty)
-        if ref == "binder":
-            spec = {k: v for k, v in vars(args).items() if v is not None and k in (*printings.ATTRS, *printings.METADATA)}
-            if command == "printing remove":
-                return binders.entries_remove_printing(conn, name, spec, qty)
-            return binders.entries_set_printing(conn, name, spec, qty, replace=args.replace)
-        if command == "printing remove":
-            return printings.deduct(conn, ref, name, vars(args), qty)
-        if getattr(args, "replace", False):
-            printings.clear(conn, ref, name)
-        return printings.assign(conn, ref, name, vars(args), qty)
     if command == "binder remove":
         return consume(conn, "binder_items", name, args.qty, args._warnings)
     if command == "proxy add":
