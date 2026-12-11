@@ -460,20 +460,16 @@ for (const [trigger, code, event] of [
   const file = join(env.WORKBUDDY_MTG_CACHE_DIR, 'mcp-lifecycle.log');
   writeFileSync(file, ' '.repeat(256 * 1024), {mode:0o644});
   const client = openClient(t, {cwd:tmp, env:{...env,WORKBUDDY_WORKSPACE_DIR:repo}, expectedExit:code, preload:`
-    // Watch chunks as they enter the stream; a 'data' listener here would switch stdin to
-    // flowing mode before the server attaches its reader, which drops initialize on Node 20.
-    const push = process.stdin.push.bind(process.stdin);
-    process.stdin.push = (chunk, ...rest) => {
-      if (chunk && String(chunk).includes('fixture-fault')) fault();
-      return push(chunk, ...rest);
-    };
-    function fault() {
+    process.stdin.on('data', chunk => {
+      if (!chunk.toString().includes('fixture-fault')) return;
       const fields = ${JSON.stringify(trigger)} === 'throw'
         ? {name:'abcdef01'.repeat(8), code:'ABCDEF01'.repeat(8)} : {name:'private/path', code:'private code'};
       const error = Object.assign(Error('private detail'), fields);
       if (${JSON.stringify(trigger)} === 'reject') Promise.reject(error);
       else setImmediate(() => { throw error; });
-    }`});
+    });
+    // Wait for the MCP reader to resume stdin before reading initialize.
+    process.stdin.pause();`});
   await client.init();
   const listening = await logged(env, 'http_listening');
   const token = await tokenFrom('http://127.0.0.1:' + listening.port);
