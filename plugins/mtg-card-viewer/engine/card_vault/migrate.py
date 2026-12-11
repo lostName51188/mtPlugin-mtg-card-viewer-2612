@@ -245,15 +245,15 @@ def checkpoint(conn, pending, result):
         warnings.append("WAL_NOT_CHECKPOINTED")
 
 
-def recover_pending(pending, conn, p, result):
+def pending_restore_plan(pending, conn, p):
+    """Return files to restore, or None if the migration already committed."""
     journal = json.loads(pending.read_bytes())
     info = origin(conn)
     if journal["vault_id"] != db.meta(conn, "vault_id"):
         raise ValueError("迁移 pending 清单与当前库不匹配")
     if "audit_log" in info["tables"] and conn.execute(
             "SELECT 1 FROM audit_log WHERE tx_id=? AND command='schema migrate'", (journal["tx_id"],)).fetchone():
-        checkpoint(conn, pending, result)
-        return
+        return None
     config = p.repo / CONFIG_NAME
     config_key = db.state_key(config, p)
     tracked = db.load_state(conn, p) if any(f["key"] != config_key for f in journal["files"]) else {}
@@ -268,6 +268,15 @@ def recover_pending(pending, conn, p, result):
             if proj.digest(actual) != entry["after"]:
                 raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
             restore.append((path, old))
+    return restore
+
+
+def recover_pending(pending, conn, restore, result):
+    # Let SQLite recover a hot journal before restoring files or removing pending.
+    conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    if restore is None:
+        checkpoint(conn, pending, result)
+        return
     for path, old in reversed(restore):
         proj.atomic(path, old)
     pending.unlink()
@@ -309,7 +318,8 @@ def apply(p, args, current, result, pending):
         except BaseException:
             conn.rollback()
             if pending.exists():
-                recover_pending(pending, conn, p, result)
+                restore = pending_restore_plan(pending, conn, p)
+                recover_pending(pending, conn, restore, result)
             raise
         conn.execute("PRAGMA foreign_keys=ON")
         checkpoint(conn, pending, result)
@@ -352,8 +362,11 @@ def run(p, args):
                     if not write:
                         return None, dict(dry_run=True, pending_migration=True, blocking_issues=[],
                                           warnings=["检测到未完成迁移，运行 schema migrate --apply 恢复后继续。"])
+                    # Under the write lock, raw_read_connection uses a private copy.
+                    with closing(db.raw_read_connection(p, tmp)) as snapshot:
+                        restore = pending_restore_plan(pending, snapshot, p)
                     with closing(db.connect(p.db)) as live:
-                        recover_pending(pending, live, p, result)
+                        recover_pending(pending, live, restore, result)
                     if pending.exists():
                         raise ValueError("未完成迁移仍在等待 WAL checkpoint，请稍后重试")
             source = stack.enter_context(closing(db.raw_read_connection(p, tmp)))

@@ -464,7 +464,7 @@ class ProjectTest(unittest.TestCase):
                     self.assertEqual(tree(self.repo), before)
                 self.assertFalse((self.database.parent / "migrations").exists())
 
-    def interrupt_migration_at_commit(self, phase):
+    def interrupt_migration_at_commit(self, phase, *, spill=False):
         self.old_project()
         script = """
 import os, sqlite3, sys
@@ -484,14 +484,16 @@ def connect_for_migration(path):
     conn = sqlite3.connect(path, factory=Interrupt, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.create_function('casefold', 1, str.casefold)
+    if sys.argv[4] == '1':
+        conn.execute('PRAGMA cache_size=1')
     return conn
 
 db.connect = connect_for_migration
 sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'test',
                    'schema', 'migrate', '--apply']))
 """
-        result = subprocess.run([sys.executable, "-B", "-c", script, str(self.database), phase, str(self.repo)],
-                                cwd=ROOT, capture_output=True, text=True)
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(self.database), phase, str(self.repo),
+                                 "1" if spill else "0"], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
         self.assertEqual(json.loads((self.repo / CONFIG_NAME).read_bytes())["engine_min_version"], "5")
         return self.database.parent / "migrations" / "pending"
@@ -537,6 +539,54 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         self.assertIn("EXTERNAL_DRIFT", str(error["errors"]))
         self.assertTrue(pending.exists())
         self.assertEqual(tree(self.repo), before)
+
+    def leave_uncheckpointed_migration_wal(self, sql):
+        pending = self.interrupt_migration_at_commit("before")
+        self.assertTrue(pending.is_file())
+        script = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+assert conn.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+conn.execute('PRAGMA wal_autocheckpoint=0')
+conn.execute(sys.argv[2])
+os._exit(0)
+"""
+        subprocess.run([sys.executable, "-B", "-c", script, str(self.database), sql], check=True)
+        self.assertGreater(Path(f"{self.database}-wal").stat().st_size, 32)
+        self.assertTrue(Path(f"{self.database}-shm").is_file())
+
+    def assert_migration_files_unchanged(self, before):
+        after = tree(self.repo)
+        changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+        self.assertEqual(changed, [])
+
+    def test_migration_pending_schema_collision_preserves_wal(self):
+        self.leave_uncheckpointed_migration_wal("CREATE TABLE card_printings (id INTEGER PRIMARY KEY)")
+        before = tree(self.repo)
+        result = self.call("schema", "migrate", "--apply", ok=False)
+        self.assertEqual(result["data"]["error_code"], "SCHEMA_COLLISION")
+        self.assert_migration_files_unchanged(before)
+
+    def test_migration_pending_vault_id_mismatch_preserves_wal(self):
+        self.leave_uncheckpointed_migration_wal(
+            "UPDATE meta SET value='00000000-0000-4000-8000-000000000001' WHERE key='vault_id'"
+        )
+        before = tree(self.repo)
+        result = self.call("schema", "migrate", "--apply", ok=False)
+        self.assertIn("迁移 pending 清单与当前库不匹配", result["data"]["blocking_issues"])
+        self.assert_migration_files_unchanged(before)
+
+    def test_migration_pending_projection_drift_preserves_hot_journal(self):
+        pending = self.interrupt_migration_at_commit("before", spill=True)
+        self.assertTrue(pending.is_file())
+        journal = Path(f"{self.database}-journal")
+        self.assertEqual(journal.read_bytes()[:8], bytes.fromhex("d9d505f920a163d7"))
+        edited = self.repo / "vault" / "我的牌册.md"
+        edited.write_bytes(edited.read_bytes() + b"\nexternal edit\n")
+        before = tree(self.repo)
+        result = self.call("schema", "migrate", "--apply", ok=False)
+        self.assertEqual(result["data"]["error_code"], "EXTERNAL_DRIFT")
+        self.assert_migration_files_unchanged(before)
 
     def test_migration_rolls_back_ddl_and_files_on_commit_error(self):
         self.local_project()
