@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.3] - 2026-12-11
+
+- Display unallocated deck cards that already exist in your binders as **在牌册中** instead of **未持有** on `/decks`, showing binder name and page/pocket location (or unfiled pool), aggregating same-slot copies, separating `in_binder_count` from `unowned_count` in overview stats, adding the **仅在牌册中** quick filter, status dropdown/grouping, binder-name search, modal asset badge alignment, and live/deferred `binder_updated` refresh (#31).
+- Harden local HTTP server reliability: prevent `ERR_HTTP_HEADERS_SENT` process exits when `/api/events` subscription registration throws (cleaning up partial unsubscribes and `server.streams`), and map `/api/image` 12 s timeouts to `504` (`IMAGE_TIMEOUT`) while cleanly distinguishing client disconnects from upstream `500` errors (#23, #30).
+- Support leading-zero collector-number fallback (e.g. `0287` → `287`) across Scryfall, `mtgch.com`, `enrichBatch`, and binder edit dropdowns with automatic legacy `not_found` cache upgrade (`cnFallbackVersion`), hide failed printing-art buttons after 404 fallback, and auto-retry printing art on manual refresh.
+- Add single-transaction `printing set --batch-json` (preserving multi-printing same-card batches under `--replace`) and optional `deck import --import-printings` with inherited-copy deduction and recorded language/nonfoil matching (#19, #20, #21).
+
 ## [1.5.2] - 2026-12-11
 
 - Unify Chinese card names across the single-card viewer, deck viewer, binder viewer, conversation mentions, search, and tactical guide: prefer cached Scryfall/mtgch.com Chinese names and fall back to vault names with trailing `*` stripped while keeping old vault names searchable and matchable; show full names for shared-art multi-face cards and per-face titles for separate-image DFCs.
