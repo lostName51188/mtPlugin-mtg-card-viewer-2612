@@ -638,16 +638,13 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
                 db.set_meta(conn, key, "4" if key == "schema_version" else "logical")
 
     def test_init_conflicts_and_empty_vault(self):
-        for name in ("deck_lists.py", "vault", "01_x.txt", "dk_abcdef12_x.txt"):
+        for name in ("deck_lists.py", "01_x.txt", "dk_abcdef12_x.txt"):
             path = self.repo/name
-            if name == "vault":
-                path.mkdir()
-            else:
-                path.write_text("original")
+            path.write_text("original")
             self.call("init", "--force-overwrite", ok=False)
             self.assertTrue(path.exists())
             self.assertFalse(self.database.exists())
-            path.rmdir() if path.is_dir() else path.unlink()
+            path.unlink()
         ignore = self.repo/".gitignore"
         ignore.write_text("user\n")
         self.assertEqual(len(self.call("init")["data"]["gitignore_recommended"]), 5)
@@ -662,6 +659,24 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         self.assertEqual(before, self.database.read_bytes())
         err = self.call("card", "lookup", "missing", ok=False)
         self.assertEqual(err["data"]["error_code"], "CARD_NOT_FOUND")
+
+    def test_init_accepts_empty_vault_with_nested_directories(self):
+        (self.repo/"vault/nested/empty").mkdir(parents=True)
+        self.call("init")
+
+    def test_init_rejects_files_in_projection_directories(self):
+        docs = self.repo/"custom-docs"
+        for directory in (self.repo/"vault", docs):
+            with self.subTest(directory=directory):
+                nested = directory/"nested"
+                nested.mkdir(parents=True)
+                existing = nested/"keep.txt"
+                existing.touch()
+                error = self.call("init", "--db", self.database, "--docs-dir", docs, ok=False)
+                self.assertEqual(error["errors"], ["项目含已有牌册文件，请换目录"])
+                self.assertTrue(existing.is_file())
+                self.assertFalse(self.database.exists())
+                existing.unlink()
 
     def test_import_owner_friend_sources_and_canonical_txt(self):
         self.call("init")
@@ -1170,7 +1185,8 @@ sys.exit(cli.main(sys.argv[1:]))
             return real_replace(src, dest)
         with patch.object(os, "replace", fail):
             self.call("init", ok=False)
-        for path in (self.database, self.repo/CONFIG_NAME, self.repo/"deck_lists.py", self.repo/"vault"):
+        for path in (self.database, self.repo/CONFIG_NAME, self.repo/"deck_lists.py",
+                     self.repo/"vault/套牌总览.md", self.repo/"vault/我的牌册.md"):
             self.assertFalse(path.exists(), path)
         self.call("init")
         self.audit()
@@ -1211,6 +1227,10 @@ sys.exit(cli.main(sys.argv[2:]))
 
     def test_interrupted_first_publication_can_retry(self):
         pending = self.interrupt_first_publication()
+        manifest = pending.parent/"manifest.json"
+        record = json.loads(manifest.read_text())
+        record["init_dirs_created"] = ["vault", "vault/套牌"]
+        manifest.write_text(json.dumps(record))
         self.call("init")
         self.audit()
         self.assertFalse(pending.exists())
@@ -1277,6 +1297,9 @@ sys.exit(cli.main(sys.argv[1:]))
         manifest.write_text(json.dumps(dict({k: record[k] for k in legacy}, files=[
             {k: entry[k] for k in ("key", "copy", "after")} for entry in record["files"]
         ])))
+        docs = self.repo/"vault"
+        temporary = docs/"tmp_abc"
+        temporary.write_bytes(b"unidentified temporary file")
 
         def project_snapshot():
             return {path.relative_to(self.repo): path.read_bytes() if path.is_file() else None
@@ -1287,20 +1310,19 @@ sys.exit(cli.main(sys.argv[1:]))
         self.assertEqual(error["errors"], [
             f"孤立 pending {pending.parent.name}: 检测到旧格式中断记录，记录目录为 {pending.parent}。"
             "若确认这是旧版本留下的首次建册中断记录，且该目录里的投影没有需要保留的内容，"
-            "请删除本次建册留下的投影文件、配置文件和这个备份目录，并由内向外删除本次建册创建、现已为空的投影目录（如 套牌 及其上级），再重新执行 init。"
+            "请删除本次建册留下的投影文件、配置文件，把投影目录里以 tmp 开头、无法确认归属的残留文件移出项目留存，"
+            "再删除这个备份目录，重新执行 init。"
         ])
         self.assertEqual(project_snapshot(), before)
 
         # Following the printed manual steps must let init succeed in place.
+        for path in (self.repo/"deck_lists.py", docs/"套牌总览.md", docs/"我的牌册.md", self.repo/CONFIG_NAME):
+            path.unlink()
+        retained = temporary.rename(self.base/temporary.name)
         shutil.rmtree(pending.parent)
-        for path in list(self.repo.rglob("*")):
-            if path.is_file() and ".mtg-vault" not in path.relative_to(self.repo).parts:
-                path.unlink()  # every projection and the config came from the interrupted init
-        for directory in sorted((d for d in self.repo.rglob("*") if d.is_dir()),
-                                key=lambda d: len(d.parts), reverse=True):
-            if ".mtg-vault" not in directory.parts and not any(directory.iterdir()):
-                directory.rmdir()
+        self.assertTrue((docs/"套牌").is_dir())
         self.call("init")
+        self.assertEqual(retained.read_bytes(), b"unidentified temporary file")
 
     def test_init_preserves_projections_owned_by_other_published_db(self):
         docs = self.repo/"vault"
@@ -1380,18 +1402,24 @@ sys.exit(cli.main(sys.argv[1:]))
 
     def test_init_retries_after_interrupted_nested_projection_replace(self):
         docs = self.repo/"vault/notes"
-        target = docs/"套牌总览.md"
         args = ("init", "--db", self.database, "--docs-dir", docs)
-        pending = self.interrupt_replace(target, *args)
-        self.assertFalse(target.exists())
-        temporary, = docs.iterdir()
-
+        self.interrupt_replace(docs/"套牌总览.md", *args)
         self.call(*args)
-        self.audit()
-        self.assertFalse(temporary.exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file permissions")
+    def test_init_retry_preserves_user_created_vault_directory(self):
+        registry = self.repo/"deck_lists.py"
+        pending = self.interrupt_replace(registry, "init")
+        self.assertFalse(registry.exists())
+        docs = self.repo/"vault"
+        docs.mkdir()
+        docs.chmod(0o700)
+        inode = docs.stat().st_ino
+
+        self.call("init")
+        after = docs.stat()
+        self.assertEqual((after.st_ino, stat.S_IMODE(after.st_mode)), (inode, 0o700))
         self.assertFalse(pending.exists())
-        self.assertEqual({path for path in self.repo.rglob("*") if path.is_dir() and not any(path.iterdir())},
-                         {docs/"套牌"})
 
     def test_init_keeps_pending_until_projection_directory_can_retry(self):
         docs = self.repo/"vault"

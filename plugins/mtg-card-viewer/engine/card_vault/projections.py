@@ -469,7 +469,7 @@ def init_temp(path, tx, index):
     return path.with_name(f".mtg-init-{tx}-{index}.tmp")
 
 
-def backup(paths, before, tx, changes, *, init_dirs_created=None, init_temps=None):
+def backup(paths, before, tx, changes, *, init_temps=None):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     folder = paths.backups/(stamp+"_"+tx)
     folder.mkdir(parents=True)
@@ -486,9 +486,8 @@ def backup(paths, before, tx, changes, *, init_dirs_created=None, init_temps=Non
         if init_temps is not None:
             files[-1]["temp"] = db.state_key(init_temps[path], paths) if path in init_temps else None
     record = dict(schema=2, database_key="self", vault_id=meta(before, "vault_id"), tx_id=tx, files=files)
-    if init_dirs_created is not None:
+    if init_temps is not None:
         record.update(operation="init", init_destination=init_destination(paths))
-        record["init_dirs_created"] = sorted(path.relative_to(paths.repo).as_posix() for path in init_dirs_created)
     (folder/"manifest.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     return folder
 

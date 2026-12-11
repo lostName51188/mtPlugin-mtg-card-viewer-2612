@@ -302,25 +302,6 @@ def rollback_pending_entries(entries, operation):
         proj.atomic(path, old)
 
 
-def init_projection_dirs(p, files):
-    leaves = {p.docs/"套牌", *(path.parent for path in files)}
-    return {directory for leaf in leaves for directory in (leaf, *leaf.parents)
-            if directory != p.repo and directory.is_relative_to(p.repo)}
-
-
-def remove_empty_init_dirs(dirs_created):
-    for directory in sorted(dirs_created, key=lambda path: len(path.parts), reverse=True):
-        if directory.is_dir() and not any(directory.iterdir()):
-            directory.rmdir()
-
-
-def manifest_init_dirs(p, manifest):
-    names = manifest["init_dirs_created"]
-    if not isinstance(names, list):
-        raise ValueError("无效首次建册目录清单")
-    return {p.repo / name for name in names}
-
-
 def check_init_projection_owner(p):
     config = p.repo/CONFIG_NAME
     if config.is_file():
@@ -340,7 +321,8 @@ def recover_unpublished_init(p):
                 raise ValueError(
                     f"检测到旧格式中断记录，记录目录为 {folder}。"
                     "若确认这是旧版本留下的首次建册中断记录，且该目录里的投影没有需要保留的内容，"
-                    "请删除本次建册留下的投影文件、配置文件和这个备份目录，并由内向外删除本次建册创建、现已为空的投影目录（如 套牌 及其上级），再重新执行 init。"
+                    "请删除本次建册留下的投影文件、配置文件，把投影目录里以 tmp 开头、无法确认归属的残留文件移出项目留存，"
+                    "再删除这个备份目录，重新执行 init。"
                 )
             if m["operation"] != "init" or "init_destination" not in m:
                 raise ValueError("无法确认事务属于首次建册")
@@ -350,23 +332,18 @@ def recover_unpublished_init(p):
                 raise ValueError("无效首次建册事务编号")
             entries = pending_entries(folder, m["files"], p)
             temps = []
-            dirs_created = manifest_init_dirs(p, m)
             for i, (record, (path, _, after)) in enumerate(zip(m["files"], entries)):
                 temp = proj.init_temp(path, m["tx_id"], i) if after is not None else None
                 if record["temp"] != (db.state_key(temp, p) if temp is not None else None):
                     raise ValueError("无效首次建册投影临时文件")
                 if temp is not None:
                     temps.append(temp)
-            projection_dirs = init_projection_dirs(p, (path for path, _, after in entries if after is not None))
-            if not dirs_created <= projection_dirs or any(path.resolve() != path for path in dirs_created):
-                raise ValueError("无效首次建册目录清单")
             check_init_projection_owner(p)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             raise ValueError(f"孤立 pending {folder.name}: {exc}") from exc
         rollback_pending_entries(entries, "未完成建册")
         for temp in temps:
             temp.unlink(missing_ok=True)
-        remove_empty_init_dirs(dirs_created)
         check_init_destination(p)
         pending.unlink()
 
@@ -418,8 +395,12 @@ def init_database_exists(p):
 def check_init_destination(p):
     if init_database_exists(p):
         raise ValueError("项目数据库已存在")
-    if not (p.repo/CONFIG_NAME).exists() and (any((p.repo/n).exists() for n in ("deck_lists.py", "vault"))
-            or p.docs.exists() or any(p.repo.glob("dk_*_*.txt")) or any(p.repo.glob("[0-9][0-9]_*.txt"))):
+    if (p.repo/CONFIG_NAME).exists():
+        return
+    if ((p.repo/"deck_lists.py").exists() or any(p.repo.glob("dk_*_*.txt"))
+            or any(p.repo.glob("[0-9][0-9]_*.txt"))
+            or any(path.is_file() or any(child.is_file() for child in path.rglob("*"))
+                   for path in (p.repo/"vault", p.docs))):
         raise ValueError("项目含已有牌册文件，请换目录")
 
 
@@ -544,14 +525,11 @@ def transaction(conn, prior, p, a, write, publication=None):
     result = {}
     applied = []
     folder = None
-    dirs_created = None
     def undo_files():
         for path, old, new in reversed(applied):
             if proj.disk(path) != new:
                 raise ValueError("EXTERNAL_DRIFT 中断恢复 "+str(path))
             proj.atomic(path, old)
-        if dirs_created is not None:
-            remove_empty_init_dirs(dirs_created)
         if folder:
             (folder/"pending").unlink(missing_ok=True)
     try:
@@ -627,8 +605,7 @@ def transaction(conn, prior, p, a, write, publication=None):
         if cmd == "init":
             init_temps = {path: proj.init_temp(path, tx, i)
                           for i, (path, (_, new)) in enumerate(changes.items()) if new is not None}
-            dirs_created = {path for path in init_projection_dirs(p, init_temps) if not path.exists()}
-        folder = proj.backup(p, prior, tx, changes, init_dirs_created=dirs_created, init_temps=init_temps)
+        folder = proj.backup(p, prior, tx, changes, init_temps=init_temps)
         result["backup_id"] = folder.name
         (folder/"pending").touch()
         for path, (old, new) in changes.items():
