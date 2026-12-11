@@ -46,7 +46,7 @@ const ERROR_STATUS = new Map(Object.entries({
   VAULT_LOCKED: 423, VAULT_WRITE_TIMEOUT: 504,
 }));
 
-export function createApi({ store, vault, scryfall, session, translator, projectId, tacticsDir, writeToken = '' }) {
+export function createApi({ store, vault, scryfall, session, translator, projectId, tacticsDir, ensureReady, writeToken = '' }) {
   const routes = new Map();
   const get = (path, handler) => routes.set('GET ' + path, handler);
   const fail = (status, error) => Response.json({ error }, { status });
@@ -235,11 +235,11 @@ export function createApi({ store, vault, scryfall, session, translator, project
     return { conversationId, etag: token, cards, focus };
   });
 
-  routes.set('POST /api/mentions/extract', async body => {
+  routes.set('POST /api/mentions/extract', async (body, context, justRefreshed) => {
     const text = body?.text;
     if (typeof text !== 'string' || !text.trim()) return fail(400, '请粘贴文本');
     await scryfall.ensureCatalogNames();
-    if (checkInitialized()) await vault.refresh();
+    if (!justRefreshed && checkInitialized()) await vault.refresh();
     const cards = session.extractAndRecord(text, dictionary());
     return { cards };
   });
@@ -312,6 +312,21 @@ export function createApi({ store, vault, scryfall, session, translator, project
     vault_dict_count: vault.dictionary.length, translator_configured: translator.configured,
     translator_provider: translator.provider }));
 
+  if (ensureReady) {
+    const needsDictionary = new Set(['GET /api/search', 'GET /api/conversation-cards',
+      'POST /api/mentions/extract', 'POST /api/binders/apply', 'GET /api/card/printings']);
+    for (const [key, handler] of routes) {
+      if (key === 'GET /api/health') continue;
+      routes.set(key, async (input, context, readiness) => {
+        const justRefreshed = await (readiness ?? ensureReady());
+        if (needsDictionary.has(key) && vault?.error && !vault.ok) {
+          return engineError({ message: vault.error, code: vault.errorCode });
+        }
+        return handler(input, context, justRefreshed);
+      });
+    }
+  }
+
   function record(names, source, { focusCard } = {}) {
     const dict = dictionary();
     const resolve = name => dict.names.get(name.trim().toLowerCase()) || store.metaByName.get(name.trim().toLowerCase()) || { en_name: name.trim() };
@@ -330,5 +345,5 @@ export function createApi({ store, vault, scryfall, session, translator, project
     for (const fn of binderFocus) fn({ binder_id: id });
   }, onBinderFocusChange: fn => subscribe(binderFocus, fn), onBinderUpdate: fn => subscribe(binderUpdated, fn),
     setDeckFocus: id => session.setDeckFocus(id), onDeckFocusChange: cb => session.onDeckFocusChange(cb),
-    routes, vaultStatus, record, dictionary, refreshKey, onFocusChange: listener => session.onFocusChange(listener) };
+    routes, vaultStatus, record, dictionary, refreshKey, ensureReady, onFocusChange: listener => session.onFocusChange(listener) };
 }

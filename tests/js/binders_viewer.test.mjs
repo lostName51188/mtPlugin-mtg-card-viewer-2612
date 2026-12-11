@@ -42,8 +42,13 @@ function element(tag) {
   };
 }
 const reply = (data,status = 200) => ({ok:status < 400,status,json:async () => structuredClone(data)});
-async function panel({state = snapshot(),storage = new Map(),id = bid,loopback = '',response,binderServer,skipSse = true} = {}) {
-  const nodes = new Map([...html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"/g)].map(([,tag,id]) => [id,element(tag)]));
+async function panel({state = snapshot(),storage = new Map(),id = bid,loopback = '',response,binderServer,health = assert.fail,skipSse = true} = {}) {
+  const nodes = new Map();
+  for (const [tagMarkup, tag, id] of html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
+    const node = element(tag);
+    node.hidden = /\bhidden\b/.test(tagMarkup);
+    nodes.set(id, node);
+  }
   const get = id => { assert.ok(nodes.has(id),'unknown HTML id '+id); return nodes.get(id); };
   const modalClose = [...html.matchAll(/data-close="([^"]+)"/g)].map(([,id]) => {
     const b = element('button'); b.dataset.close = id; get(id).append(b); return b;
@@ -59,7 +64,7 @@ async function panel({state = snapshot(),storage = new Map(),id = bid,loopback =
     matchMedia:()=>({matches:false,addEventListener(){}})};
   const location = new URL('http://localhost/binders?project=p'+(id ? '&binder='+id : ''));
   const document = {documentElement:element('html'),createElement:element,getElementById:get,addEventListener(){},
-    querySelector:q => q.startsWith('meta') ? {content:q.includes('viewer-token') ? token : q.includes('viewer-project') ? 'p' : ''} : docNodes.get(q),
+    querySelector:q => q === 'dialog[open]' ? [...nodes.values()].find(n => n.tag === 'dialog' && n.open) : q.startsWith('meta') ? {content:q.includes('viewer-token') ? token : q.includes('viewer-project') ? 'p' : ''} : docNodes.get(q),
     querySelectorAll:q => q === '[data-mode]' ? modes : q === '[data-close]' ? modalClose : []};
   const storageAPI = {getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
   const timer = (fn,ms) => { timers.push({fn,ms}); return timers.length; };
@@ -81,8 +86,9 @@ async function panel({state = snapshot(),storage = new Map(),id = bid,loopback =
       }
       if (route === '/api/card/printings') return reply({truncated:true,printings:[{set_code:'cmm',collector_number:'410',set_name:'Commander Masters',langs:['zhs','en'],finishes:['foil','nonfoil']}]});
       if (route === '/api/search') return reply({results:[{en_name:url.searchParams.get('q'),zh_name:'测试牌'}]});
+      if (route === '/api/health') return health(url.searchParams);
       if (route === '/api/events') {
-        return {ok:true,body:new ReadableStream({start(c) { eventController=c; opts.signal.addEventListener('abort',()=>c.close()); }})};
+        return {ok:true,body:new ReadableStream({start(c) { eventController=c; opts.signal.addEventListener('abort',()=>{ try { c.close(); } catch {} }); }})};
       }
       if (route === '/api/image') {
         imageSignals.push(opts.signal);
@@ -93,6 +99,7 @@ async function panel({state = snapshot(),storage = new Map(),id = bid,loopback =
       assert.fail('Unhandled '+route);
     }};
   for (const [k,v] of Object.entries({group:'location','color-mode':'include','spread-mode':'single'})) get(k).value = v;
+  runInNewContext(asset('viewer_connection.js'), ctx);
   runInNewContext(asset('viewer_singleton.js'),ctx);
   window.MTGViewerSingleton.createController = config => { owner = config; return controller; };
   runInNewContext(script,ctx); await wait();
@@ -103,6 +110,7 @@ async function panel({state = snapshot(),storage = new Map(),id = bid,loopback =
   const find = (text,root = get('groups')) => allNodes(root).find(n => n.tag === 'button' && n.textContent === text);
   return {get,owner,change,submit,chip,rendered,find,ctx,state,storage,requests,peers,timers,listeners,observed,imageSignals,
     intersect:()=>observe([...observed].map(target=>({target,isIntersecting:true}))),
+    disconnect:() => eventController.error(new TypeError('Failed to fetch')),
     sendEvent:(kind,data) => eventController.enqueue(new TextEncoder().encode('event: '+kind+'\ndata: '+JSON.stringify(data)+'\n\n')),
     items:()=>JSON.parse(storage.get(storageKey)).items};
 }
@@ -463,4 +471,104 @@ test('单卡弹窗内切换下一张前发生跨页聚焦刷新，点编辑仍�
   await p.get('draft-preview').click();
   assert.equal(p.get('confirm-save').disabled,true);
   assert.match(allNodes(p.get('save-conflicts')).map(n=>n.textContent).join(' '),/qty：1 → 5/);
+});
+
+for (const mode of ['clean', 'draft', 'dialog', '409', 'project_id']) test('牌册页断连恢复 · ' + mode, async () => {
+  let reloads = 0, probes = 0;
+  const p = await panel({skipSse:false, health:query => {
+    assert.equal(query.get('project'), 'p');
+    if (++probes === 1) return new Response('invalid');
+    if (probes === 2) return reply({ok:true});
+    return mode === '409' ? reply({}, 409) : reply({ok:true, project_id:mode === 'project_id' ? 'other' : 'p'});
+  }});
+  if (mode === 'draft') p.find('+').click();
+  if (mode === 'dialog') p.get('edit-binder').click();
+  const original = p.storage.get(storageKey);
+  p.ctx.window.__MTG_HOST__.reload = () => {
+    assert.equal(p.listeners.has('beforeunload'), false);
+    assert.equal(p.storage.get(storageKey), original);
+    reloads++;
+  };
+  p.disconnect(); await wait();
+  for (let i = 0; i < 3; i++) {
+    assert.equal(p.get('server-offline').hidden, false);
+    assert.equal(reloads, 0);
+    assert.equal(p.timers.at(-1).ms, 1500);
+    p.timers.pop().fn(); await wait();
+  }
+  assert.equal(p.get('server-offline').hidden, true);
+  if (['409', 'project_id'].includes(mode)) {
+    assert.equal(p.get('conflict').hidden, false);
+    const count = p.requests.length;
+    await p.ctx.poll(); await p.ctx.subscribe(); p.ctx.safeReloadPage();
+    assert.equal(p.requests.length, count);
+    assert.equal(reloads, 0);
+  } else if (mode === 'clean') assert.equal(reloads, 1);
+  else {
+    assert.equal(reloads, 0);
+    assert.equal(p.get('token-notice').hidden, false);
+    if (mode === 'dialog') assert.equal(p.get('binder-modal').open, true);
+    if (mode === 'draft') {
+      assert.equal(p.listeners.has('beforeunload'), true);
+      p.storage.delete(storageKey); // The reload action must persist the in-memory draft first.
+    }
+    p.get('token-reload').click();
+    assert.equal(reloads, 1);
+  }
+});
+
+for (const code of ['VIEWER_TOKEN_INVALID','FORBIDDEN_ORIGIN',null]) test('牌册保存保留草稿并区分拒绝原因 · ' + (code || '跨项目'), async () => {
+  let reloads = 0;
+  const p = await panel({response:body => body.dry_run ? reply({}) :
+    reply({error:'保存被拒',error_code:code}, code ? 403 : 409)});
+  p.find('+').click();
+  const original = p.items();
+  await p.get('draft-preview').click();
+  await p.get('confirm-save').click();
+  assert.deepEqual(p.items(), original);
+  assert.equal(JSON.parse(p.storage.get(storageKey)).uncertain, false);
+  assert.equal(p.listeners.has('beforeunload'), true);
+  assert.equal(p.get('save-token-reload').hidden, code !== 'VIEWER_TOKEN_INVALID');
+  if (code === 'VIEWER_TOKEN_INVALID') {
+    assert.match(p.get('save-status').textContent, /写入令牌已失效。未保存草稿已自动保留/);
+    p.ctx.window.__MTG_HOST__.reload = () => {
+      assert.equal(p.listeners.has('beforeunload'), false);
+      assert.deepEqual(p.items(), original);
+      reloads++;
+    };
+    p.get('save-token-reload').click();
+    assert.equal(reloads, 1);
+  } else {
+    assert.equal(p.get('save-status').textContent, '保存被拒');
+    if (!code) {
+      assert.equal(p.get('conflict').hidden, false);
+      assert.equal(p.requests.filter(r => r.url.pathname === '/api/binders/apply').length, 2);
+    }
+  }
+});
+
+test('令牌失效后重载仍保留上次写入结果待核对的标记', async () => {
+  let timedOut = false;
+  const p = await panel({response:body => {
+    if (timedOut) return reply({error_code:'VIEWER_TOKEN_INVALID'},403);
+    if (body.dry_run) return reply({});
+    timedOut = true;
+    return reply({error_code:'VAULT_WRITE_TIMEOUT'},504);
+  }});
+  p.find('+').click();
+  await p.get('draft-preview').click();
+  await p.get('confirm-save').click();
+  await p.get('retry-preview').click();
+  assert.equal(p.get('save-token-reload').hidden, false);
+  // Direct panel visits can carry their project only in the injected metadata.
+  p.ctx.location.search = '';
+  let reloads = 0;
+  p.ctx.window.__MTG_HOST__.reload = () => {
+    assert.equal(p.ctx.location.searchParams.get('project'), 'p');
+    assert.equal(JSON.parse(p.storage.get(storageKey)).uncertain, true);
+    assert.equal(p.listeners.has('beforeunload'), false);
+    reloads++;
+  };
+  p.get('save-token-reload').click();
+  assert.equal(reloads, 1);
 });

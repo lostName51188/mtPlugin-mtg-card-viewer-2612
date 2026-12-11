@@ -75,11 +75,11 @@ const balaGed = {
 
 // Run the shipped browser script with an in-memory card response and no polling timer.
 async function viewer(card, vault = {}, {
-  getCard = () => card, getRulings = assert.fail, getImage = assert.fail,
+  getCard = () => card, cardResponse, getRulings = assert.fail, getImage = assert.fail,
   mentions = [], getMentions = searchParams => ({
     cards: mentions, conversationId: searchParams.get('conversationId') || '', etag: 'v1',
   }),
-  host, singleton, browserUrl = '', events = () => ({ ok: false, status: 503 }), timers = {}, search = '', conversationId = '', skipSelect = false, extract = assert.fail, responseStatus = 200,
+  host, singleton, browserUrl = '', health = assert.fail, events = () => ({ ok: false, status: 503 }), timers = {}, search = '', conversationId = '', skipSelect = false, extract = assert.fail, responseStatus = 200,
 } = {}) {
   const scrolls = [];
   function element(tag) {
@@ -122,8 +122,10 @@ async function viewer(card, vault = {}, {
       const { pathname, searchParams } = new URL(url, 'http://viewer');
       requests.push({ pathname, query: Object.fromEntries(searchParams), init });
       if (responseStatus === 409) return {ok:false,status:409,json:()=>({error:'项目冲突'})};
+      if (pathname === '/api/health') return health(searchParams);
       if (pathname === '/api/events') return events(init);
       if (pathname === '/api/image') return getImage(searchParams);
+      if (pathname === '/api/card' && cardResponse) return cardResponse(searchParams.get('name'));
       searchParams.set('conversationId', conversationId);
       const data = pathname === '/api/mentions/extract' ? extract(JSON.parse(init.body)) :
         pathname === '/api/stock' ? vault : pathname === '/api/rulings' ? await getRulings(searchParams.get('id')) :
@@ -132,6 +134,7 @@ async function viewer(card, vault = {}, {
       return { ok: true, json: () => data };
     },
   };
+  runInNewContext(asset('viewer_connection.js'), context);
   if (singleton) {
     runInNewContext(asset('viewer_singleton.js'), context);
     context.window.MTGViewerSingleton.createController = singleton;
@@ -806,4 +809,206 @@ test('单卡资产复用同源套牌页，保留修饰键和原生回退，休�
   assert.equal(native.target, '_blank');
   assert.equal(native.rel, 'noopener noreferrer');
   assert.equal(native.onclick, undefined);
+});
+
+for (const conflict of ['409', 'project_id', null]) test('单卡页断连后核验项目再同步 · ' + (conflict || '同项目'), async () => {
+  let connections = 0, probes = 0;
+  const jobs = new Map();
+  const ui = await viewer(null, {}, {
+    skipSelect:true,
+    events:() => {
+      if (++connections === 1) throw new TypeError('Failed to fetch');
+      return new Response(new ReadableStream());
+    },
+    health:query => {
+      assert.equal(query.get('project'), 'project-a');
+      if (++probes === 1) return new Response('invalid JSON');
+      if (probes === 2) return Response.json({ok:false});
+      if (probes === 3) return Response.json({ok:true});
+      if (probes === 4) return Response.json({ok:true, project_id:7});
+      if (probes === 5) return Response.json({ok:true, project_id:''});
+      return conflict === '409' ? Response.json({}, {status:409}) :
+        Response.json({ok:true, project_id:conflict ? 'other' : 'project-a'});
+    },
+    timers:{
+      setTimeout(fn, ms) { const id = Symbol(); jobs.set(id, {fn,ms}); return id; },
+      clearTimeout(id) { jobs.delete(id); },
+    },
+  });
+  await nextRender();
+  const snapshots = () => ui.requests.filter(r => r.pathname === '/api/conversation-cards').length;
+  const before = snapshots();
+  for (let i = 0; i < 6; i++) {
+    assert.equal(ui.byId('server-offline').hidden, false);
+    assert.equal(snapshots(), before);
+    const [id, retry] = [...jobs].find(([, job]) => job.ms === 500);
+    jobs.delete(id); retry.fn(); await nextRender();
+  }
+  assert.equal(ui.byId('server-offline').hidden, true);
+  if (conflict) {
+    assert.equal(ui.byId('conflict').hidden, false);
+    await ui.poll();
+    assert.equal(snapshots(), before);
+    assert.equal(jobs.size, 0);
+  } else assert.equal(snapshots(), before + 1);
+  ui.dispatch('pagehide');
+});
+
+test('离线直达页从 BFCache 恢复时，探活缺少项目标识则保持离线', async () => {
+  let online = false;
+  const ui = await viewer(null, {}, {
+    search:'?card=Opt', skipSelect:true,
+    getCard(name) {
+      if (!online) throw new TypeError('Failed to fetch');
+      return { en_name:name, faces:[{name}] };
+    },
+    events:() => new Response(new ReadableStream()),
+    health:() => Response.json({ok:true}),
+  });
+  await nextRender();
+  assert.equal(ui.byId('server-offline').hidden, false);
+  ui.dispatch('pagehide');
+  const before = ui.requests.length;
+  online = true;
+  ui.dispatch('pageshow');
+  await nextRender();
+  assert.equal(ui.byId('server-offline').hidden, false);
+  assert.equal(ui.byId('detail').hidden, true);
+  assert.deepEqual(ui.requests.slice(before).map(r => r.pathname), ['/api/events', '/api/health']);
+  ui.dispatch('pagehide');
+});
+
+for (const scenario of ['原会话', '新会话', '读取响应体时断线'])
+test('直达牌面断网后，同项目恢复会补拉并保持选牌固定 · ' + scenario, async () => {
+  const names = [];
+  let retry, online = false, probes = 0;
+  const ui = await viewer(null, {}, {
+    search:'?card=Opt', skipSelect:true, conversationId:'session-1', mentions:[{en_name:'Forest', last_step:1}],
+    cardResponse(name) {
+      names.push(name);
+      if (!online && scenario === '读取响应体时断线') return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode('{"card":')); },
+        pull(controller) { controller.error(new TypeError('terminated')); },
+      }));
+      if (!online) throw new TypeError('Failed to fetch');
+      return Response.json({card:{en_name:name, faces:[{name}]}, vault:{}});
+    },
+    events:() => online ? new Response(new ReadableStream()) : new Response(null, {status:503}),
+    health:query => {
+      assert.equal(query.get('project'), 'project-a');
+      probes++;
+      return Response.json({ok:true, project_id:'project-a'});
+    },
+    timers:{setTimeout(fn, ms) { if (ms === 500) retry = fn; }},
+  });
+  await nextRender();
+  assert.equal(ui.byId('server-offline').hidden, false);
+  assert.equal(ui.byId('detail').hidden, true);
+  assert.deepEqual(names, ['Opt']);
+  if (scenario === '新会话') ui.setSession('session-2');
+  online = true;
+  retry();
+  await nextRender();
+  assert.equal(probes, 1);
+  assert.equal(ui.byId('server-offline').hidden, true);
+  assert.equal(ui.byId('detail').hidden, false);
+  assert.equal(ui.subtitle(), 'Opt');
+  await ui.poll(); // An unpinned selection would now follow the latest mention, Forest.
+  assert.deepEqual(names, ['Opt', 'Opt']);
+  ui.dispatch('pagehide');
+});
+
+for (const nextSession of [false, true])
+test('读流中途 SSE 先断并挂起，恢复同项目后仍补拉直达牌并保留固定 · ' + (nextSession ? '新会话' : '原会话'), async () => {
+  const names = [];
+  let online = false, rejectBody;
+  const ui = await viewer(null, {}, {
+    search:'?card=Opt', skipSelect:true, conversationId:'session-1', mentions:[{en_name:'Forest', last_step:1}],
+    cardResponse(name) {
+      names.push(name);
+      if (!online) return { ok:true, json:() => new Promise((_, reject) => { rejectBody = reject; }) };
+      return Response.json({card:{en_name:name, faces:[{name}]}, vault:{}});
+    },
+    events:() => {
+      if (!online) throw new TypeError('Failed to fetch');
+      return new Response(new ReadableStream());
+    },
+    health:() => Response.json({ok:true, project_id:'project-a'}),
+  });
+  await nextRender();
+  assert.equal(ui.byId('server-offline').hidden, false);
+  assert.equal(ui.byId('detail').inert, true);
+  ui.dispatch('pagehide');
+  rejectBody(new TypeError('terminated'));
+  await nextRender();
+  if (nextSession) ui.setSession('session-2');
+  online = true;
+  ui.dispatch('pageshow');
+  await nextRender();
+  assert.equal(ui.byId('server-offline').hidden, true);
+  assert.equal(ui.byId('detail').hidden, false);
+  assert.equal(ui.byId('detail').inert, false);
+  assert.equal(ui.subtitle(), 'Opt');
+  await ui.poll();
+  assert.deepEqual(names, ['Opt', 'Opt']);
+  ui.dispatch('pagehide');
+});
+
+test('已加载牌面离线挂起后切到新会话恢复，详情保持隐藏不回显旧牌', async () => {
+  let online = true;
+  const ui = await viewer(null, {}, {
+    search:'?card=Opt', skipSelect:true, conversationId:'session-1',
+    cardResponse:name => Response.json({card:{en_name:name, faces:[{name}]}, vault:{found:true, own_deck_cards:[], friend_deck_cards:[], binder_items:[], idle_proxies:[], in_transit_items:[], precon_maybe_items:[]}}),
+    events:() => {
+      if (!online) throw new TypeError('Failed to fetch');
+      return new Response(new ReadableStream());
+    },
+    health:() => Response.json({ok:true, project_id:'project-a'}),
+  });
+  await nextRender();
+  assert.equal(ui.byId('detail').hidden, false);
+  online = false;
+  ui.dispatch('pagehide');
+  ui.dispatch('pageshow');
+  await nextRender();
+  assert.equal(ui.byId('server-offline').hidden, false);
+  ui.dispatch('pagehide');
+  ui.setSession('session-2');
+  online = true;
+  ui.dispatch('pageshow');
+  await nextRender();
+  assert.equal(ui.byId('server-offline').hidden, true);
+  assert.equal(ui.byId('detail').hidden, true);
+  ui.dispatch('pagehide');
+});
+
+test('仅传输错误标记离线，嵌入页跳过 SSE，探活成功后清除旧提示', async () => {
+  for (const cardResponse of [
+    () => new Response('invalid JSON'),
+    () => ({ok:true, json:() => Promise.reject(new DOMException('cancelled', 'AbortError'))}),
+  ]) {
+    const ui = await viewer(null, {}, {search:'?card=Opt', skipSelect:true, cardResponse});
+    await nextRender();
+    assert.match(ui.byId('status').textContent, /读取失败/);
+    assert.notEqual(ui.byId('server-offline').hidden, false);
+  }
+  const host = {skipSse:true, fetch:async () => { throw TypeError('Failed to fetch'); }};
+  const embedded = await viewer(null, {}, {host, skipSelect:true});
+  await nextRender();
+  assert.match(embedded.byId('list-status').textContent,/无法连接本地查牌服务/);
+  assert.notEqual(embedded.byId('server-offline').hidden, false);
+  let fail = true;
+  const ui = await viewer(null, {}, {skipSelect:true,health:() => Response.json({ok:true,project_id:'project-a'}),events:() => {
+    if (fail) throw TypeError('Failed to fetch');
+    return new Response(new ReadableStream());
+  }});
+  await nextRender();
+  assert.equal(ui.byId('server-offline').hidden, false);
+  ui.dispatch('pagehide'); fail = false; ui.dispatch('pageshow'); await nextRender();
+  assert.equal(ui.byId('server-offline').hidden, true);
+  const badFrame = await viewer(null, {}, {skipSelect:true, events:() => ({ok:true,body:{
+    getReader() { throw TypeError('无法创建读取器'); },
+  }})});
+  await nextRender();
+  assert.notEqual(badFrame.byId('server-offline').hidden, false);
 });

@@ -121,7 +121,7 @@ function element(tag) {
 }
 
 const reply = data => ({ok:true,json:async()=>structuredClone(data)});
-async function startPanel(detail, { imageResponse, urlClass = URL, deckList = () => [deck], deckDetail = () => detail, host, singleton, search = '?deck=01&project=p', metaValue = 'p' } = {}) {
+async function startPanel(detail, { imageResponse, urlClass = URL, deckList = () => [deck], deckDetail = () => detail, host, singleton, events, health = assert.fail, search = '?deck=01&project=p', metaValue = 'p' } = {}) {
   const nodes = new Map(), observed = new Set(), timers = [], calls = [], signals = [], pending = [];
   const get = id => {
     if (!nodes.has(id)) nodes.set(id,element('div'));
@@ -144,7 +144,8 @@ async function startPanel(detail, { imageResponse, urlClass = URL, deckList = ()
     setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},clearTimeout(){},
     fetch:async (path,opts)=>{
       const u = new URL(path,'http://localhost'); calls.push(u);
-      if (u.pathname === '/api/events') { eventSignal = opts.signal; return new Promise(()=>{}); }
+      if (u.pathname === '/api/health') return health(u.searchParams);
+      if (u.pathname === '/api/events') { eventSignal = opts.signal; return events ? events(opts) : new Promise(()=>{}); }
       if (u.pathname === '/api/decks') return reply({decks:deckList(),vault_initialized:true});
       if (u.pathname === '/api/deck') return reply(deckDetail(u.searchParams.get('id')));
       if (u.pathname === '/api/rulings') return reply({translated:true,rulings:[
@@ -158,6 +159,7 @@ async function startPanel(detail, { imageResponse, urlClass = URL, deckList = ()
       assert.fail(path);
     }};
   get('group').value = 'category';
+  runInNewContext(asset('viewer_connection.js'), context);
   runInNewContext(asset('viewer_singleton.js'), context);
   if (singleton) window.MTGViewerSingleton.createController = singleton;
   runInNewContext(script,context);
@@ -537,7 +539,7 @@ test('弹窗直达单卡页，保留修饰键、拦截回退和外链；休眠�
   let callbacks, allowed = false;
   const singleton = options => {
     callbacks = options;
-    return { isTopLevel: () => true, windowTarget: k => 'test:' + k,
+    return { isDormant: () => false, isTopLevel: () => true, windowTarget: k => 'test:' + k,
       openPeer(...args) { opened.push(structuredClone(args)); return allowed; } };
   };
   const cards = [slot('A & B', '神器', 3, { image_url_en: '/api/image?id=A' })];
@@ -582,5 +584,38 @@ test('弹窗直达单卡页，保留修饰键、拦截回退和外链；休眠�
   for (const invalid of ['', 'a\tb', 'x'.repeat(201)]) {
     ext.context.syncSingleLink(invalid);
     assert.ok(native.hidden);
+  }
+});
+
+for (const conflict of ['409', 'project_id', null]) test('套牌页事件流中断后核对原项目和所选套牌 · ' + (conflict || '同项目'), async () => {
+  let stream, probes = 0;
+  const detail = {deck, cards:[], stats:deckStats([]), tactics:[]};
+  const ui = await startPanel(detail, {
+    events:() => new Response(new ReadableStream({start(controller) { stream = controller; }})),
+    health:query => {
+      assert.equal(query.get('project'), 'p');
+      if (++probes === 1) return Response.json({ok:false});
+      return conflict === '409' ? Response.json({}, {status:409}) :
+        Response.json({ok:true, project_id:conflict ? 'other' : 'p'});
+    },
+  });
+  const lists = () => ui.calls.filter(url => url.pathname === '/api/decks').length;
+  const before = lists();
+  stream.error(TypeError('Failed to fetch')); await wait();
+  for (let i = 0; i < 2; i++) {
+    assert.equal(ui.get('server-offline').hidden, false);
+    assert.equal(lists(), before);
+    assert.equal(ui.timers.at(-1).ms, 1500);
+    ui.timers.pop().fn(); await wait();
+  }
+  assert.equal(ui.get('server-offline').hidden, true);
+  if (conflict) {
+    assert.equal(ui.get('conflict').hidden, false);
+    const count = ui.calls.length;
+    await ui.context.subscribe(); await ui.context.loadDecks();
+    assert.equal(ui.calls.length, count);
+  } else {
+    assert.equal(lists(), before + 1);
+    assert.equal(ui.calls.filter(url => url.pathname === '/api/deck').at(-1).searchParams.get('id'), '01');
   }
 });
