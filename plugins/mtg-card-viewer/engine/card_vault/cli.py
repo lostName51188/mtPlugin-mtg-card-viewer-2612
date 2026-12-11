@@ -1,6 +1,5 @@
 """Command line and transaction boundary for the local vault."""
 import argparse
-import errno
 import json
 import os
 import re
@@ -13,7 +12,7 @@ from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import db, doctor, migrate, printings, operations as ops, projections as proj, queries
+from . import binders, db, doctor, migrate, printings, operations as ops, projections as proj, queries
 from .colors import fetch_scryfall_colors, parse_color_snapshot
 from .config import BUCKETS, CATEGORIES, CONFIG_NAME, DEFAULT_CONFIG, Paths, VaultError
 from .db import read_connection
@@ -38,6 +37,12 @@ deck import
 deck copy
 deck meta
 inventory search
+binder list
+binder show
+binder create
+binder update
+binder delete
+binder apply
 viewer snapshot
 binder add
 binder remove
@@ -61,7 +66,7 @@ backup create
 rollback""".splitlines()
 
 READ = {"status", "doctor", "schema status", "printing list", "card lookup", "deck list", "deck show",
-        "deck diff", "inventory search", "viewer snapshot", "history", "audit", "backup list"}
+        "deck diff", "binder list", "binder show", "inventory search", "viewer snapshot", "history", "audit", "backup list"}
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -96,6 +101,26 @@ def parser():
         for command in commands.split("|"):
             parsers[command].add_argument(*flags, **kwargs)
 
+    arg("binder show", "binder_ref", nargs="?")
+    for flag in ("--pool", "--all", "--by-id"):
+        arg("binder show", flag, action="store_true")
+    arg("binder create", "--name", required=True)
+    arg("binder update", "--name")
+    for flag, dest, default in (("--rows", "page_rows", 3), ("--cols", "page_cols", 3), ("--pages", "pages", 20)):
+        arg("binder create", flag, dest=dest, type=int, default=default)
+        arg("binder update", flag, dest=dest, type=int)
+    arg("binder create", "--notes", default="")
+    arg("binder update", "--notes")
+    arg("binder create|binder update", "--sort-order", type=int)
+    arg("binder update|binder delete", "binder_id")
+    arg("binder create|binder update|binder delete", "--expected-revision")
+    arg("binder update", "--overflow", choices=("reject", "pool"), default="reject")
+    arg("binder update", "--layout-mode", choices=("preserve", "reflow"), default="preserve")
+    arg("binder delete", "--move-to-pool", action="store_true")
+    payload = parsers["binder apply"].add_mutually_exclusive_group(required=True)
+    payload.add_argument("--payload-stdin", action="store_true")
+    payload.add_argument("--payload-file", type=Path)
+    arg("binder set", "--replace", action="store_true", help="按指定数量覆盖现货")
     arg("schema migrate", "--apply", action="store_true")
     arg("printing list|printing set|printing remove", "card")
     arg("printing set|printing remove", "--location", required=True)
@@ -207,6 +232,12 @@ def inspect(conn, a, p):
     cmd = a.command
     if cmd == "status":
         return queries.status(conn, a.disk_info)
+    if cmd in ("binder list", "binder show"):
+        migration_required = a.disk_info.get("schema_version") != db.SCHEMA_VERSION
+        if cmd == "binder list":
+            return binders.list_binders(conn, migration_required=migration_required)
+        return binders.show_binder(conn, a.binder_ref, pool=a.pool, all_entries=a.all,
+                                   by_id=a.by_id, migration_required=migration_required)
     if cmd == "printing list":
         return queries.lookup(conn, queries.resolve(conn, a.card))
     if cmd == "card lookup":
@@ -267,7 +298,7 @@ def restore(conn, folder):
     for table in reversed(db.TABLE_KEYS):
         conn.execute(f"DELETE FROM main.{table}")
     for table in db.TABLE_KEYS:
-        columns = ", ".join(sorted(db.V4_TABLE_COLUMNS[table]))
+        columns = ", ".join(sorted(db.VERSION_TABLE_COLUMNS[version][table]))
         conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM saved.{table}")
     db.ensure_schema(conn)
 
@@ -296,70 +327,23 @@ def pending_entries(folder, files, p):
     return entries
 
 
-def rollback_pending_entries(folder, entries, operation):
-    recovery = folder / "recovery"
-    if recovery.is_symlink():
-        raise ValueError(f"恢复目录不能重定向 {recovery}")
-    for i in reversed(range(len(entries))):
-        path, old, after = entries[i]
-        error = f"EXTERNAL_DRIFT {operation} {path}"
-        moved = recovery / str(i)
-        if not moved.exists() and not moved.is_symlink():
-            if path.is_symlink() or (path.is_dir() and old != proj.DIRECTORY_MARKER):
-                raise ValueError(error)
-            if path.is_dir():
-                continue
-            if path.exists():
-                recovery.mkdir(exist_ok=True)
-                try:
-                    os.replace(path, moved)
-                except FileNotFoundError:
-                    pass  # A concurrent save can remove the path before the move.
-                except OSError as exc:
-                    if exc.errno != errno.EXDEV:
-                        raise
-                    # On EXDEV, concurrent saves have only the prior check-then-write protection.
-                    actual = proj.disk(path)
-                    if actual == old:
-                        continue
-                    if proj.digest(actual) != after:
-                        raise ValueError(error)
-                    proj.atomic(path, old)
-                    continue
-
-        # The stable recovery path also covers interruption after the move.
-        has_moved = moved.exists() or moved.is_symlink()
-        saved_error = f"{error}；移走的版本保存在 {moved}" if has_moved else error
-        if moved.is_dir() or moved.is_symlink():
-            raise ValueError(saved_error)
-        actual = proj.disk(moved)
-        if actual != old and proj.digest(actual) != after:
-            if has_moved:
-                try:
-                    os.link(moved, path)
-                except OSError as exc:
-                    raise ValueError(saved_error) from exc
-                moved.unlink()
-            raise ValueError(error)
-
-        if path.is_symlink() or proj.disk(path) != old:
-            if old is None or path.exists() or path.is_symlink():
-                raise ValueError(saved_error)
-            try:
-                if actual == old:
-                    os.link(moved, path)
-                else:
-                    mode = moved.stat().st_mode & 0o777 if has_moved else None
-                    proj.atomic(path, old, exclusive=True, mode=mode)
-            except FileExistsError as exc:
-                raise ValueError(saved_error) from exc
-        moved.unlink(missing_ok=True)
+# A concurrent external edit between the digest check and the restore is unprotected.
+def rollback_pending_entries(entries, p):
+    for path, old, after in reversed(entries):
+        actual = proj.disk(path)
+        if actual == old:
+            continue
+        if proj.digest(actual) != after:
+            raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
+        proj.atomic(path, old)
 
 
-def remove_empty_init_dirs(p, dirs_before):
-    for directory in (p.docs/"套牌", p.docs):
-        if directory not in dirs_before and directory.is_dir() and not any(directory.iterdir()):
-            directory.rmdir()
+def check_init_projection_owner(p):
+    config = p.repo/CONFIG_NAME
+    if config.is_file():
+        configured_db = (p.repo / json.loads(config.read_text(encoding="utf-8"))["db"]).resolve()
+        if configured_db != p.db and configured_db.is_file():
+            raise ValueError(f"项目投影已归其他数据库 {configured_db}")
 
 
 def recover_unpublished_init(p):
@@ -369,13 +353,17 @@ def recover_unpublished_init(p):
             continue
         try:
             m = proj.read_manifest(folder)
-            if m.get("operation") != "init" or "init_destination" not in m:
+            if "operation" not in m:
+                raise ValueError(
+                    f"检测到旧格式中断记录，记录目录为 {folder}。"
+                    "若确认这是旧版本留下的首次建册中断记录，且该目录里的投影没有需要保留的内容，"
+                    "请删除本次建册留下的投影文件、配置文件，把投影目录里以 tmp 开头、无法确认归属的残留文件移出项目留存，"
+                    "再删除这个备份目录，重新执行 init。"
+                )
+            if m["operation"] != "init" or "init_destination" not in m:
                 raise ValueError("无法确认事务属于首次建册")
             if m["init_destination"] != proj.init_destination(p):
                 raise ValueError("首次建册的数据库、项目或投影路径不匹配")
-            dirs_before = m["init_dirs_before"]
-            if not isinstance(dirs_before, list) or any(name not in (".", "套牌") for name in dirs_before):
-                raise ValueError("无效首次建册目录清单")
             if not re.fullmatch("[0-9a-f]{32}", m["tx_id"]):
                 raise ValueError("无效首次建册事务编号")
             entries = pending_entries(folder, m["files"], p)
@@ -386,12 +374,12 @@ def recover_unpublished_init(p):
                     raise ValueError("无效首次建册投影临时文件")
                 if temp is not None:
                     temps.append(temp)
+            check_init_projection_owner(p)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             raise ValueError(f"孤立 pending {folder.name}: {exc}") from exc
-        rollback_pending_entries(folder, entries, "未完成建册")
+        rollback_pending_entries(entries, p)
         for temp in temps:
             temp.unlink(missing_ok=True)
-        remove_empty_init_dirs(p, {p.docs / name for name in dirs_before})
         check_init_destination(p)
         pending.unlink()
 
@@ -404,7 +392,7 @@ def recover(conn, p):
         m = proj.manifest(folder, db.meta(conn, "vault_id"))
         entries = pending_entries(folder, m["files"], p)
         if not db.one(conn, "SELECT seq FROM audit_log WHERE tx_id=? LIMIT 1", (m["tx_id"],)):
-            rollback_pending_entries(folder, entries, "未完成事务")
+            rollback_pending_entries(entries, p)
         pending.unlink()
 
 
@@ -443,8 +431,12 @@ def init_database_exists(p):
 def check_init_destination(p):
     if init_database_exists(p):
         raise ValueError("项目数据库已存在")
-    if not (p.repo/CONFIG_NAME).exists() and (any((p.repo/n).exists() for n in ("deck_lists.py", "vault"))
-            or p.docs.exists() or any(p.repo.glob("dk_*_*.txt")) or any(p.repo.glob("[0-9][0-9]_*.txt"))):
+    if (p.repo/CONFIG_NAME).exists():
+        return
+    if ((p.repo/"deck_lists.py").exists() or any(p.repo.glob("dk_*_*.txt"))
+            or any(p.repo.glob("[0-9][0-9]_*.txt"))
+            or any(path.is_file() or any(child.is_file() for child in path.rglob("*"))
+                   for path in (p.repo/"vault", p.docs))):
         raise ValueError("项目含已有牌册文件，请换目录")
 
 
@@ -452,6 +444,13 @@ def run(a):
     cmd = a.command
     if cmd == "doctor":
         return doctor.run(a)
+    if cmd == "init" and a.no_sync:
+        raise ValueError("init 必须同步初始投影")
+    if cmd == "binder apply":
+        try:
+            a.payload = json.load(sys.stdin) if a.payload_stdin else json.loads(a.payload_file.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            raise VaultError("INVALID_INPUT", f"无法读取牌册批处理 JSON：{exc}") from exc
     p = Paths.from_args(a)
     for suffix in (".lock", "-wal", "-shm", "-journal"):
         if Path(str(p.db) + suffix).is_symlink():
@@ -488,8 +487,6 @@ def run(a):
             if write and not init_database_exists(p):
                 recover_unpublished_init(p)
             check_init_destination(p)
-            if a.no_sync:
-                raise ValueError("init 必须同步初始投影")
         creating = write and not p.db.exists()
         # Build a new vault on the destination volume. A rejected import must
         # never publish a partly initialized database under the final name.
@@ -578,14 +575,11 @@ def transaction(conn, prior, p, a, write, publication=None):
     result = {}
     applied = []
     folder = None
-    dirs_before = {directory for directory in (p.docs, p.docs/"套牌") if directory.exists()}
     def undo_files():
         for path, old, new in reversed(applied):
             if proj.disk(path) != new:
-                raise ValueError("EXTERNAL_DRIFT 中断恢复 "+str(path))
+                raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
             proj.atomic(path, old)
-        if cmd == "init":
-            remove_empty_init_dirs(p, dirs_before)
         if folder:
             (folder/"pending").unlink(missing_ok=True)
     try:
@@ -609,7 +603,8 @@ def transaction(conn, prior, p, a, write, publication=None):
                 db.clear_state(conn)
             result = {"restored": a.backup_id}
         elif cmd not in ("sync", "backup create"):
-            stats = ops.mutate(conn, a, cmd)
+            with binders.defer_stock_rollups(conn):
+                stats = ops.mutate(conn, a, cmd)
             printings.prune_unused_printings(conn)
             if isinstance(stats, dict):
                 result.update(stats)
@@ -622,10 +617,13 @@ def transaction(conn, prior, p, a, write, publication=None):
         if a._warnings:
             result.setdefault("warnings", []).extend(a._warnings)
         errors = validate_all(conn)
-        if errors and errors[0]["code"] in ("PRINTING_OVERFLOW", "FRIEND_DECK_PRINTING", "UNOWNED_DECK_PRINTING"):
-            raise VaultError(errors[0]["code"], "版本分配不符合库存或套牌归属", issues=errors)
         if errors:
-            raise ValueError(json.dumps(errors, ensure_ascii=False))
+            codes = [issue["code"] for issue in errors]
+            priority = ("PRINTING_OVERFLOW", "FRIEND_DECK_PRINTING", "UNOWNED_DECK_PRINTING")
+            specific = next((code for code in priority if code in codes), None)
+            if specific is None:
+                specific = next((code for code in codes if code.startswith("BINDER_")), "INVARIANT_VIOLATION")
+            raise VaultError(specific, json.dumps(errors, ensure_ascii=False), issues=errors)
         outputs = {}
         sync = (cmd != "backup create" and not a.no_sync and
                 (cmd != "rollback" or a.sync or a.force_overwrite))
@@ -661,13 +659,12 @@ def transaction(conn, prior, p, a, write, publication=None):
         if cmd == "init":
             init_temps = {path: proj.init_temp(path, tx, i)
                           for i, (path, (_, new)) in enumerate(changes.items()) if new is not None}
-        folder = proj.backup(p, prior, tx, changes, init_dirs_before=dirs_before if cmd == "init" else None,
-                             init_temps=init_temps)
+        folder = proj.backup(p, prior, tx, changes, init_temps=init_temps)
         result["backup_id"] = folder.name
         (folder/"pending").touch()
         for path, (old, new) in changes.items():
             if proj.disk(path) != old:
-                raise ValueError("EXTERNAL_DRIFT "+str(path))
+                raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
             if init_temps is not None and path in init_temps:
                 proj.atomic(path, new, temp=init_temps[path])
             else:

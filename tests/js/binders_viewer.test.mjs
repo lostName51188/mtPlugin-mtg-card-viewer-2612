@@ -1,0 +1,466 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { VaultClient } from '../../plugins/mtg-card-viewer/core/vault_client.mjs';
+import { CacheStore } from '../../plugins/mtg-card-viewer/core/cache_store.mjs';
+import { createApi } from '../../plugins/mtg-card-viewer/core/api_handlers.mjs';
+import { startHttp } from '../../plugins/mtg-card-viewer/server/http_server.mjs';
+import { randomUUID } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
+import { validateBatch } from '../../plugins/mtg-card-viewer/core/binder_payload.mjs';
+
+const asset = name => readFileSync(new URL('../../plugins/mtg-card-viewer/core/public/' + name,import.meta.url),'utf8');
+const html = asset('binders.html'), script = asset('binders.js');
+const wait = () => new Promise(resolve => setImmediate(resolve));
+const storageKey = 'mtg-binder-draft:p';
+const bid = 'bd_12', token = 'panel-token';
+const binder = {binder_id:bid,name:'主卡本',page_rows:2,page_cols:2,pages:5,notes:'',sort_order:0};
+const makeEntry = (id,en_name,qty,other = {}) => ({
+  entry_id:'be_'+id,en_name,qty,zh_name:'',page:1,pocket:1,binder_id:bid,slot_order:0,
+  set_code:null,collector_number:null,lang:'',finish:'',note:'',mana_cost:'{1}',cmc:1,
+  type_line:'Artifact',color_identity:'',...other
+});
+const entries = [
+  makeEntry('aa','Island Sanctuary',2,{zh_name:'海岛圣域',type_line:'Basic Land — Island',color_identity:'U',cmc:0,qty_at_least:1}),
+  makeEntry('ab','Sol Ring',1,{zh_name:'阳光戒指',slot_order:1,set_code:'cmm',collector_number:'410',lang:'zhs',finish:'foil',note:'A relic',printing_image_url:'/api/image?set=cmm',image_url_en:'/api/image?id=en',image_url_zh:'/api/image?id=zh'}),
+  makeEntry('ac','Front // Back',3,{is_mdfc:1,mana_cost:'{1}{R} // {6}{G}',cmc:2,color_identity:'RG',type_line:'Sorcery',page:3,pocket:2,is_game_changer:1}),
+  makeEntry('ad','Sol Ring',2,{color_identity:'C',binder_id:null,page:null,pocket:null})
+];
+const snapshot = () => ({state_revision:'a'.repeat(64),binders:[structuredClone(binder)],entries:structuredClone(entries)});
+const allNodes = node => [node,...node.children.flatMap(allNodes)];
+function element(tag) {
+  return {tag,children:[],value:'',dataset:{},attrs:{},style:{},hidden:false,disabled:false,isConnected:true,textContent:'',
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+    setAttribute(k,v) { this.attrs[k] = v; }, removeAttribute(k) { delete this[k]; },
+    addEventListener(k,fn) { this['on'+k] = fn; }, focus() { this.focused = true; },
+    click() { if (!this.disabled) return this.onclick?.({button:0,preventDefault(){}}); },
+    showModal() { this.open = true; }, close() { this.open = false; this.onclose?.(); },
+    querySelector(q) { return allNodes(this).slice(1).find(n => q === '[data-close]' ? n.dataset.close : n.tag === q); }
+  };
+}
+const reply = (data,status = 200) => ({ok:status < 400,status,json:async () => structuredClone(data)});
+async function panel({state = snapshot(),storage = new Map(),id = bid,loopback = '',response,binderServer,skipSse = true} = {}) {
+  const nodes = new Map([...html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"/g)].map(([,tag,id]) => [id,element(tag)]));
+  const get = id => { assert.ok(nodes.has(id),'unknown HTML id '+id); return nodes.get(id); };
+  const modalClose = [...html.matchAll(/data-close="([^"]+)"/g)].map(([,id]) => {
+    const b = element('button'); b.dataset.close = id; get(id).append(b); return b;
+  });
+  const modes = ['zh','en'].map(mode => Object.assign(element('button'),{dataset:{mode}}));
+  const docNodes = new Map(['main','header.toolbar','.info-pane'].map(k => [k,element('div')]));
+  const timers = [], listeners = new Map(), peers = [], requests = [], observed = new Set(), imageSignals = [];
+  let owner, observe, eventController;
+  const controller = {isTopLevel:()=>true,isDormant:()=>false,windowTarget:kind=>'test-'+kind,
+    openPeer(...args) { peers.push(args); return true; },reclaim() { owner.onDormantChange(false); owner.onResume(); }};
+  const window = {__MTG_HOST__:{skipSse,browserUrl:loopback},confirm:()=>true,
+    addEventListener(k,fn) { listeners.set(k,fn); }, removeEventListener(k,fn) { if (listeners.get(k) === fn) listeners.delete(k); },
+    matchMedia:()=>({matches:false,addEventListener(){}})};
+  const location = new URL('http://localhost/binders?project=p'+(id ? '&binder='+id : ''));
+  const document = {documentElement:element('html'),createElement:element,getElementById:get,addEventListener(){},
+    querySelector:q => q.startsWith('meta') ? {content:q.includes('viewer-token') ? token : q.includes('viewer-project') ? 'p' : ''} : docNodes.get(q),
+    querySelectorAll:q => q === '[data-mode]' ? modes : q === '[data-close]' ? modalClose : []};
+  const storageAPI = {getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
+  const timer = (fn,ms) => { timers.push({fn,ms}); return timers.length; };
+  const ctx = {window,document,location,URL,URLSearchParams,crypto:{randomUUID},AbortController,TextDecoder,Blob,
+    setInterval:timer,clearInterval(){},setTimeout:timer,clearTimeout(){},sessionStorage:storageAPI,localStorage:storageAPI,
+    history:{replaceState(a,b,url) { location.href = url.href; }},
+    IntersectionObserver:class { constructor(fn) { observe = fn; } observe(n) { observed.add(n); } disconnect() { observed.clear(); } },
+    async fetch(path,opts) {
+      const url = new URL(path,location), route = url.pathname, body = opts.body && JSON.parse(opts.body);
+      requests.push({url,opts,body});
+      if (binderServer && route.startsWith('/api/binder')) return fetch(new URL(path,binderServer),opts);
+      if (route === '/api/binders') return reply({binders:state.binders,state_revision:state.state_revision,migration_required:state.migration_required});
+      if (route === '/api/binder') { assert.equal(url.searchParams.get('id'),'all'); return reply(state); }
+      if (route === '/api/binders/apply') {
+        assert.equal(opts.headers['X-Viewer-Token'],token); assert.equal(body._viewer_token,token);
+        validateBatch(body,token,token);
+        if (body.expected_revision !== state.state_revision) return reply({error_code:'VAULT_CONFLICT',error:'快照已过期'},409);
+        return response?.(body,state) || reply({changes:body.operations.length,warnings:['服务端提示']});
+      }
+      if (route === '/api/card/printings') return reply({truncated:true,printings:[{set_code:'cmm',collector_number:'410',set_name:'Commander Masters',langs:['zhs','en'],finishes:['foil','nonfoil']}]});
+      if (route === '/api/search') return reply({results:[{en_name:url.searchParams.get('q'),zh_name:'测试牌'}]});
+      if (route === '/api/events') {
+        return {ok:true,body:new ReadableStream({start(c) { eventController=c; opts.signal.addEventListener('abort',()=>c.close()); }})};
+      }
+      if (route === '/api/image') {
+        imageSignals.push(opts.signal);
+        return new Promise((_,reject) => opts.signal.addEventListener('abort',()=>reject(Error('aborted'))));
+      }
+      if (route === '/api/card') return reply({card:{id:'id',en_name:'Sol Ring',faces:[{name:'Sol Ring',oracle_text:'Add mana.'}],scryfall_uri:'https://scryfall.com/card/cmm/410'},
+        vault:{found:false}});
+      assert.fail('Unhandled '+route);
+    }};
+  for (const [k,v] of Object.entries({group:'location','color-mode':'include','spread-mode':'single'})) get(k).value = v;
+  runInNewContext(asset('viewer_singleton.js'),ctx);
+  window.MTGViewerSingleton.createController = config => { owner = config; return controller; };
+  runInNewContext(script,ctx); await wait();
+  const change = (id,value,event = 'onchange') => { const n = get(id); n.value = String(value); return n[event]?.(); };
+  const submit = id => get(id).onsubmit({preventDefault(){}});
+  const chip = (id,value) => get(id).children.find(b => b.value === value);
+  const rendered = () => allNodes(get('groups'));
+  const find = (text,root = get('groups')) => allNodes(root).find(n => n.tag === 'button' && n.textContent === text);
+  return {get,owner,change,submit,chip,rendered,find,ctx,state,storage,requests,peers,timers,listeners,observed,imageSignals,
+    intersect:()=>observe([...observed].map(target=>({target,isIntersecting:true}))),
+    sendEvent:(kind,data) => eventController.enqueue(new TextEncoder().encode('event: '+kind+'\ndata: '+JSON.stringify(data)+'\n\n')),
+    items:()=>JSON.parse(storage.get(storageKey)).items};
+}
+
+test('六种标识色、三种模式、无色归一化与选择互斥',async () => {
+  const state = snapshot();
+  state.entries = [...'WUBRG'].flatMap((c,i) => [makeEntry('a'+i,'Mono '+c,1,{color_identity:c}),makeEntry('b'+i,'Pair '+c,1,{color_identity:c==='W'?'WU':c+'W'})])
+    .concat(makeEntry('c0','Empty',1),makeEntry('c1','Colorless',1,{color_identity:'C'}));
+  const {get,chip,change,rendered} = await panel({state});
+  for (const mode of ['include','exact','subset']) {
+    for (const c of 'WUBRGC') {
+      get('clear').click(); change('color-mode',mode); chip('colors',c).click();
+      const names = rendered().filter(n => n.className === 'card-name').map(n => n.textContent);
+      const expected = state.entries.filter(e => c === 'C' ? ['', 'C'].includes(e.color_identity) : mode === 'include'
+        ? e.color_identity.includes(c) : e.color_identity === c || (mode === 'subset' && ['','C'].includes(e.color_identity)));
+      assert.deepEqual(names.sort(),expected.map(e=>e.en_name).sort(),mode+' '+c);
+    }
+  }
+  chip('colors','W').click(); assert.equal(get('color-hint').hidden,false);
+  change('color-mode','include'); assert.equal(chip('colors','C').attrs['aria-pressed'],'false'); assert.ok(get('color-hint').hidden);
+  chip('colors','U').click(); assert.deepEqual(rendered().filter(n=>n.className==='card-name').map(n=>n.textContent).sort(),['Pair U','Pair W']);
+  chip('colors','C').click(); assert.equal(chip('colors','W').attrs['aria-pressed'],'false');
+  chip('colors','B').click(); assert.equal(chip('colors','C').attrs['aria-pressed'],'false');
+});
+test('组合筛选、正面法术力值、中文子串、拉丁子序列及数量口径',async () => {
+  const {get,change,chip} = await panel({id:'all'});
+  const shown = () => get('shown').textContent;
+  assert.equal(shown(),'显示 8 张（共 3 种） / 总计 8 张（共 3 种）');
+  chip('colors','U').click(); change('category','地牌'); assert.match(shown(),/^显示 2 张（共 1 种/);
+  get('clear').click(); chip('cmcs','2').click(); change('category','法术'); chip('quick','gc').click(); assert.match(shown(),/^显示 3 张/);
+  chip('cmcs','2').click(); chip('cmcs','7+').click(); assert.match(shown(),/^显示 0 张/);
+  get('clear').click();
+  for (const [q,n] of [['srg cmm 410 foil zhs relic',1],['阳戒',0],['阳光',1],['sg',0],['island',2]]) {
+    change('search',q,'oninput'); assert.ok(shown().startsWith('显示 '+n+' 张'),q);
+  }
+  get('clear').click(); chip('quick','printed').click(); assert.match(shown(),/^显示 1 张/);
+  chip('quick','unspecified').click(); assert.match(shown(),/^显示 7 张/);
+});
+test('列表、卡墙、卡图加载抢占、预览与单页/两种对开翻页',async () => {
+  const p = await panel(), {get,find,rendered,change,chip} = p;
+  assert.ok(rendered().some(n=>n.tag==='table')); assert.ok(rendered().some(n=>n.textContent==='≥'));
+  get('view-grid').click(); assert.equal(rendered().filter(n=>n.tag==='article').length,3);
+  assert.equal([...p.observed][0].dataset.src,'/api/image?set=cmm');
+  p.intersect(); assert.equal(p.imageSignals.length,1);
+  await find('阳光戒指 · Sol Ring').click(); assert.ok(get('card-modal').open); assert.ok(p.imageSignals[0].aborted);
+  assert.equal(get('external').href,'https://scryfall.com/card/cmm/410'); assert.match(get('open-single').href,/card=Sol\+Ring/);
+  get('dismiss').click(); get('view-binder').click();
+  const pockets = () => rendered().filter(n=>n.className?.split(' ').includes('pocket'));
+  assert.equal(pockets().length,4); assert.ok(find('+ 放入此格')); assert.ok(find('整理格位')); assert.ok(rendered().some(n=>n.textContent==='含 2 条'));
+  chip('colors','U').click(); assert.ok(pockets()[0].className.includes('is-hit')); assert.ok(pockets()[1].className.includes('dim'));
+  get('hit-pages').checked = true; get('hit-pages').onchange(); assert.equal(get('page-select').children.length,1);
+  get('hit-pages').checked = false; get('clear').click();
+  change('spread-mode','spread'); assert.equal(pockets().length,8); get('next-page').click(); assert.equal(get('page-select').value,'3');
+  change('spread-mode','book'); assert.equal(get('page-select').value,'2'); get('prev-page').click(); assert.equal(pockets().length,4);
+  for (const scope of ['pool','all']) { change('binder-select',scope); assert.ok(get('pager').hidden); assert.ok(find('主卡本')); }
+  find('主卡本').click(); assert.equal(get('binder-select').value,bid);
+});
+
+async function chooseCard(p,name) {
+  p.change('entry-name',name,'oninput');
+  await p.timers.filter(t=>t.ms===200).at(-1).fn();
+  p.find('测试牌 · '+name,p.get('suggestions')).click(); await wait();
+}
+test('跨容器草稿、混放、版本属性、格内排序与移动、恢复及双端令牌保存',async () => {
+  const state = snapshot(), storage = new Map();
+  const opts = {state,storage,response(body) {
+    if (body.dry_run) return reply({changes:12,warnings:['本次将移动一条']});
+    const id = body.operations[0].tmp_id;
+    state.binders.push({...binder,name:'旅册',binder_id:'bd_99'});
+    state.state_revision = 'c'.repeat(64);
+    return reply({binder_id_map:{[id]:'bd_99'},state_revision:state.state_revision});
+  }};
+  let p = await panel(opts);
+  assert.equal(p.listeners.has('beforeunload'),false);
+  p.get('new-binder').click(); p.change('binder-name','旅册'); p.submit('binder-form');
+  const tmp = p.get('binder-select').value; assert.match(tmp,/^tmp_bd_/); assert.equal(p.items()[0].op.op,'create_binder');
+  assert.ok(p.listeners.has('beforeunload')); assert.equal(p.owner.canYield(),false);
+  p.get('view-binder').click(); p.find('+ 放入此格').click();
+  assert.equal(p.get('dest').value,tmp); assert.equal(Number(p.get('entry-pocket').value),1);
+  await chooseCard(p,'Alpha'); assert.match(p.get('printing-status').textContent,/手填/);
+  p.change('printings','0'); assert.equal(p.get('lang').disabled,false); p.change('lang','zhs'); p.change('finish','foil');
+  p.change('qty','2'); p.submit('entry-form');
+  assert.equal(p.items()[1].op.lang,'zhs');
+  p.find('整理格位').click(); p.get('slot-add').click();
+  assert.match(p.get('occupants').textContent,/Alpha ×2/);
+  await chooseCard(p,'Beta'); p.submit('entry-form');
+  p.get('slot-entries').children[1].children[0].children[0].click();
+  assert.equal(p.items().at(-1).op.op,'reorder_slot'); assert.match(p.get('slot-entries').children[0].textContent,/Beta/);
+  const alphaRow = p.get('slot-entries').children[1];
+  p.find('编辑',alphaRow).click(); await wait();
+  p.change('collector-number','','oninput');
+  for (const id of ['lang','finish']) { assert.equal(p.get(id).disabled,true); assert.equal(p.get(id).value,''); }
+  p.get('clear-printing').click(); p.change('qty','4'); p.submit('entry-form');
+  assert.equal(p.items().at(-1).op.set_code,null);
+  p.find('移走',p.get('slot-entries').children[0]).click(); assert.equal(p.get('dest').value,'pool'); p.submit('entry-form');
+  p.get('slot-modal').close();
+  assert.equal(p.get('draft-count').textContent,'有 6 项未保存修改：容器 1 · 新增 2 · 修改 1 · 移动 2 · 删除 0');
+  assert.equal(p.requests.filter(r=>r.body).length,0);
+  const saved = storage.get(storageKey);
+  p.owner.onCommand({action:'focus_binder',binderId:'pool'}); assert.equal(storage.get(storageKey),saved);
+  assert.equal(p.get('scope-title').textContent,'未入册牌仓');
+  p = await panel({...opts,id:tmp});
+  assert.equal(p.get('binder-select').value,tmp); assert.ok(p.listeners.has('beforeunload')); assert.equal(p.items().length,6);
+  await p.get('draft-preview').click(); assert.ok(p.get('save-modal').open); assert.equal(p.get('confirm-save').disabled,false);
+  assert.match(p.get('save-status').textContent,/12/); assert.ok(allNodes(p.get('save-details')).some(n=>n.textContent==='本次将移动一条'));
+  await p.get('confirm-save').click();
+  assert.deepEqual(p.requests.filter(r=>r.body).map(r=>r.body.dry_run),[true,false]);
+  assert.equal(storage.has(storageKey),false); assert.ok(p.get('draft-bar').hidden); assert.equal(p.listeners.has('beforeunload'),false);
+  assert.equal(p.get('binder-select').value,'bd_99');
+});
+test('服务端 409 后按字段重放，两种冲突选择、再次预演与确认期间的并发写入',async () => {
+  for (const keep of [false,true]) {
+    const p = await panel(), {find,get,state} = p;
+    find('+').click();
+    const ring = p.rendered().find(n=>n.tag==='tr' && allNodes(n).some(c=>c.textContent==='阳光戒指 · Sol Ring'));
+    find('+',ring).click();
+    await get('draft-preview').click();
+    state.state_revision = 'b'.repeat(64); state.entries[0].qty = 8; state.entries[1].note = '外部新备注';
+    await get('confirm-save').click();
+    assert.equal(p.items().length,2); assert.deepEqual(p.items().map(i=>!!i.conflict),[true,false]);
+    assert.ok(get('confirm-save').disabled);
+    p.find(keep ? '保留我的修改':'采用最新值',get('save-conflicts')).click(); await wait();
+    assert.equal(p.items().length,keep ? 2 : 1);
+    const preview = p.requests.filter(r=>r.body).at(-1).body;
+    assert.equal(preview.expected_revision,state.state_revision); assert.equal(preview.dry_run,true);
+    assert.ok(preview.operations.some(o=>o.entry_id==='be_ab' && o.qty===2));
+    assert.equal(preview.operations.some(o=>o.entry_id==='be_aa'),keep);
+    await get('confirm-save').click(); assert.equal(p.storage.has(storageKey),false);
+  }
+});
+test('无重叠的 409 自动再次预演，放弃草稿立即移除离页监听',async () => {
+  const p = await panel(); p.find('+').click(); p.state.entries[0].note = '外部备注'; p.state.state_revision = 'b'.repeat(64);
+  await p.get('draft-preview').click();
+  assert.deepEqual(p.requests.filter(r=>r.body).map(r=>r.body.expected_revision),['a'.repeat(64),'b'.repeat(64)]);
+  assert.equal(p.get('confirm-save').disabled,false);
+  p.get('save-modal').close(); await p.get('draft-discard').click(); assert.equal(p.listeners.has('beforeunload'),false);
+});
+test('格位重排与缩容按虚拟条目计数，删除牌册先提示移回数量',async () => {
+  const p = await panel(), {get,change,submit} = p;
+  get('add-card').click(); await chooseCard(p,'Top'); change('qty','4'); change('entry-page','5'); submit('entry-form');
+  get('edit-binder').click(); change('pages','1','oninput'); assert.match(get('capacity-warning').textContent,/2 条.*7 张/);
+  submit('binder-form'); assert.ok(get('binder-modal').open); change('layout','reflow','oninput');
+  assert.equal(get('capacity-warning').textContent,''); submit('binder-form'); assert.equal(p.items().at(-1).op.layout_mode,'reflow');
+  get('view-binder').click(); assert.ok(p.rendered().some(n=>n.textContent==='含 2 条'));
+  let message; p.ctx.window.confirm = s => { message = s; return true; };
+  get('edit-binder').click(); get('delete-binder').click(); assert.match(message,/10 张/);
+  assert.equal(p.items().at(-1).op.move_to_pool,true); assert.match(get('shown').textContent,/显示 12 张/);
+});
+test('Schema v4 只读与未入册空状态',async () => {
+  const state = {...snapshot(),state_revision:null,migration_required:true,binders:[]};
+  const p = await panel({state,id:'all'});
+  assert.equal(p.get('migration-banner').hidden,false); assert.match(html,/schema migrate --apply/);
+  for (const id of ['edit-binder','add-card','new-binder']) assert.ok(p.get(id).disabled);
+  for (const label of ['编辑','移除','+']) assert.ok(p.find(label).disabled);
+  p.get('view-binder').click(); assert.ok(p.find('+ 新建牌册').disabled);
+  assert.equal(p.requests.some(r=>r.body),false);
+});
+test('单例聚焦、两种休眠原因、回收、侧边栏链接与独立的可见性轮询',async () => {
+  const p = await panel({skipSse:false});
+  assert.equal(p.owner.kind,'binders'); assert.equal(p.owner.scope,'p'); assert.equal(p.owner.initialCommand.binderId,bid);
+  p.get('nav-card').click(); p.get('nav-decks').click();
+  assert.deepEqual(p.peers.map(a=>a[0]),['card','decks']);
+  p.sendEvent('binder_focus',{binder_id:'all'}); await wait(); assert.equal(p.get('binder-select').value,'all');
+  p.state.entries[0].qty = 7; p.state.state_revision = 'b'.repeat(64);
+  const poll = p.timers.find(t=>t.ms===60000).fn;
+  const before = p.requests.length; p.ctx.document.hidden = true; await poll(); assert.equal(p.requests.length,before);
+  p.ctx.document.hidden = false; await poll(); assert.match(p.get('shown').textContent,/显示 13 张/);
+  p.find('+').click(); const draft = p.storage.get(storageKey);
+  p.sendEvent('binder_updated',{revision:'c'.repeat(64)}); await wait(); assert.equal(p.get('external-update-banner').hidden,false);
+  p.owner.onSuspend(); p.owner.onDormantChange(true,{reason:'superseded_dirty'}); assert.match(p.get('singleton-dormant-text').textContent,/草稿已保留/);
+  assert.ok(!p.get('draft-preview').disabled); assert.equal(p.owner.canYield(),false); assert.equal(p.storage.get(storageKey),draft);
+  p.get('singleton-reclaim').click(); await wait(); assert.ok(p.get('singleton-dormant').hidden);
+  p.owner.onDormantChange(true,{reason:'peer_dirty'}); assert.match(p.get('singleton-dormant-text').textContent,/另一标签页有未保存/);
+  const wide = await panel({loopback:'http://127.0.0.1:48321/decks?project=p&deck=01'});
+  assert.equal(wide.get('open-wide').href,'http://127.0.0.1:48321/binders?project=p&binder='+bid);
+  assert.equal(wide.get('nav-decks').target,'_blank'); assert.equal(wide.get('nav-card').href,'http://127.0.0.1:48321/?project=p');
+});
+test('CSP、DOM 安全、主题切换与 WCAG AA 实际文字色组合',async () => {
+  assert.doesNotMatch(html+script,/innerHTML|src=["']https?:/);
+  assert.match(html,/connect-src 'self'/); assert.match(html,/default-src 'self'/);
+  assert.match(html,/href="\/decks.css"/);
+  const p = await panel(); p.get('theme').click(); assert.equal(p.storage.get('viewer-theme'),'dark');
+  const css = asset('decks.css')+asset('binders.css');
+  const palettes = [...css.matchAll(/:root(?:\[data-theme=dark\])? \{([^}]+)\}/g)];
+  assert.equal(palettes.length,2);
+  for (const [,palette] of palettes) {
+    function luminance(key) {
+      const hex = palette.match(new RegExp('--dv-'+key+': #([0-9a-f]{6})'))[1];
+      return hex.match(/../g).map(v=>parseInt(v,16)/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4)
+        .reduce((sum,v,i)=>sum+v*[.2126,.7152,.0722][i],0);
+    }
+    for (const bg of ['bg','panel','tint']) for (const fg of ['ink','muted','accent']) {
+      const [a,b] = [luminance(bg),luminance(fg)].sort((a,b)=>b-a);
+      assert.ok((a+.05)/(b+.05)>=4.5,bg+' / '+fg);
+    }
+  }
+});
+
+test('确认保存通过真实 HTTP 和 Python 引擎，独立回读正式 ID 与混放格位',async t => {
+  const root = mkdtempSync(join(tmpdir(),'binder-panel-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const vault = new VaultClient(root);
+  await vault.command(['init','--agent','test','--reason','fixture']);
+  const scryfall = {fresh:()=>true,getCardDetails:async name=>({en_name:name,color_identity:'U',faces:[{type_line:'Instant',mana_cost:'{U}'}]})};
+  const api = createApi({store:new CacheStore(join(root,'cache')),scryfall,vault,projectId:'p',writeToken:token});
+  const http = await startHttp({api,projectId:'p',token});
+  t.after(()=>http.server.close());
+  const p = await panel({id:'pool',binderServer:http.baseUrl});
+  await p.get('reload').click();
+  p.get('new-binder').click(); p.change('binder-name','蓝册'); p.submit('binder-form');
+  const tmp = p.get('binder-select').value;
+  for (const name of ['Alpha','Beta']) {
+    p.get('add-card').click(); await chooseCard(p,name);
+    p.change('entry-page',2); p.change('entry-pocket',4); p.submit('entry-form');
+  }
+  p.get('view-binder').click(); p.change('page-select',2); p.find('整理格位').click();
+  p.get('slot-entries').children[1].children[0].children[0].click(); p.get('slot-modal').close();
+  await p.get('draft-preview').click();
+  assert.equal(p.get('confirm-save').disabled,false,p.get('save-status').textContent);
+  assert.equal((await vault.listBinders()).binders.length,0);
+  await p.get('confirm-save').click();
+  const {binders:[saved]} = await vault.listBinders();
+  assert.equal(saved.name,'蓝册'); assert.notEqual(saved.binder_id,tmp); assert.equal(p.get('binder-select').value,saved.binder_id);
+  const {entries} = await vault.getBinder(saved.binder_id);
+  assert.deepEqual(entries.map(e=>[e.en_name,e.page,e.pocket,e.slot_order]),[['Beta',2,4,0],['Alpha',2,4,1]]);
+  assert.equal(p.storage.has(storageKey),false);
+});
+test('条目被外部删除后，保留我的修改会恢复条目并重写后续引用',async () => {
+  const p = await panel(); p.find('+').click(); p.find('+').click();
+  p.state.entries.shift(); p.state.state_revision = 'd'.repeat(64);
+  await p.get('draft-preview').click();
+  while (p.find('保留我的修改',p.get('save-conflicts'))) {
+    p.find('保留我的修改',p.get('save-conflicts')).click(); await wait();
+  }
+  const {operations} = p.requests.filter(r=>r.body).at(-1).body;
+  assert.equal(operations[0].op,'add_entry'); assert.equal(operations[0].en_name,'Island Sanctuary');
+  assert.ok(operations.slice(1).every(op=>op.entry_id===operations[0].tmp_id));
+  assert.equal(operations.at(-1).qty,4);
+});
+test('写入返回 504 后重试若遇 409 会暂停自动重放并标出冲突，防止重复入库',async () => {
+  let step = 0;
+  const p = await panel({
+    response(body, state) {
+      if (!body.dry_run && step === 0) {
+        step = 1;
+        state.entries.push(makeEntry('cc','Sol Ring',1,{binder_id:null,page:null,pocket:null,slot_order:9}));
+        state.state_revision = 'e'.repeat(64);
+        return reply({error:'写入耗时超时，请刷新核对最终状态',error_code:'VAULT_WRITE_TIMEOUT'},504);
+      }
+      return reply({changes:1,total_qty_changed:true,warnings:[]});
+    },
+  });
+  p.get('add-card').click(); await chooseCard(p,'Sol Ring'); p.submit('entry-form');
+  await p.get('draft-preview').click();
+  assert.equal(p.get('confirm-save').disabled,false);
+  await p.get('confirm-save').click();
+  assert.match(p.get('save-status').textContent,/写入超时/);
+  const beforeRetry = p.requests.filter(r=>r.body && r.body.dry_run).length;
+  await p.get('retry-preview').click();
+  assert.equal(p.get('confirm-save').disabled,true);
+  assert.equal(p.requests.filter(r=>r.body && r.body.dry_run).length,beforeRetry+1);
+  assert.ok(p.find('采用最新值',p.get('save-conflicts')));
+  assert.match(p.get('save-status').textContent,/暂停自动重放/);
+});
+test('打开编辑表单期间跨页聚焦刷新快照，提交草稿仍保留旧基线并触发 409 冲突',async () => {
+  const p = await panel({id:'pool'});
+  p.find('编辑').click();
+  p.change('qty',3);
+  const target = p.state.entries.find(e => e.binder_id === null);
+  target.qty = 5;
+  p.state.binders.push({binder_id:'bd_0002',name:'新牌册',page_rows:3,page_cols:3,pages:2,notes:'',sort_order:2});
+  p.state.state_revision = 'f'.repeat(64);
+  p.owner.onCommand({action:'focus_binder',binderId:'bd_0002'});
+  await wait();
+  assert.equal(p.get('binder-select').value,'bd_0002');
+  p.submit('entry-form');
+  await p.get('draft-preview').click();
+  assert.equal(p.get('confirm-save').disabled,true);
+  assert.ok(p.find('保留我的修改',p.get('save-conflicts')));
+  assert.match(allNodes(p.get('save-conflicts')).map(n=>n.textContent).join(' '),/qty：2 → 5/);
+});
+test('写入发出后在收到 504 前重载，恢复草稿仍带待确认标记并阻止自动重放',async () => {
+  const storage = new Map(), state = snapshot();
+  const p1 = await panel({
+    state, storage,
+    response(body) {
+      if (!body.dry_run) {
+        state.entries.push(makeEntry('cd','Sol Ring',1,{binder_id:null,page:null,pocket:null,slot_order:9}));
+        state.state_revision = 'e'.repeat(64);
+        return new Promise(() => {}); // Never returns before reload.
+      }
+      return reply({changes:1,total_qty_changed:true,warnings:[]});
+    },
+  });
+  p1.get('add-card').click(); await chooseCard(p1,'Sol Ring'); p1.submit('entry-form');
+  await p1.get('draft-preview').click();
+  p1.get('confirm-save').click();
+  await wait();
+  assert.equal(JSON.parse(storage.get(storageKey)).uncertain,true);
+  const p2 = await panel({state, storage});
+  await p2.get('draft-preview').click();
+  assert.equal(p2.get('confirm-save').disabled,true);
+  assert.ok(p2.find('采用最新值',p2.get('save-conflicts')));
+  assert.match(p2.get('save-status').textContent,/暂停自动重放/);
+});
+test('从已打开的格位弹窗进入编辑前发生跨页聚焦刷新，仍保留旧基线并触发 409',async () => {
+  const p = await panel({id:bid});
+  p.get('view-binder').click();
+  p.find('整理格位').click();
+  const target = p.state.entries.find(e => e.entry_id === 'be_aa');
+  target.qty = 5;
+  p.state.binders.push({binder_id:'bd_0003',name:'三号册',page_rows:3,page_cols:3,pages:2,notes:'',sort_order:2});
+  p.state.state_revision = 'c'.repeat(64);
+  p.owner.onCommand({action:'focus_binder',binderId:'bd_0003'});
+  await wait();
+  p.find('编辑',p.get('slot-entries')).click();
+  p.change('qty',3);
+  p.submit('entry-form');
+  await p.get('draft-preview').click();
+  assert.equal(p.get('confirm-save').disabled,true);
+  assert.match(allNodes(p.get('save-conflicts')).map(n=>n.textContent).join(' '),/qty：2 → 5/);
+});
+test('写入进行中重载后预演成功不清除 uncertain，后续确认遇 409 仍暂停自动重放',async () => {
+  const storage = new Map(), state = snapshot();
+  const p1 = await panel({
+    state, storage,
+    response(body) {
+      if (!body.dry_run) return new Promise(() => {});
+      return reply({changes:1,total_qty_changed:true,warnings:[]});
+    },
+  });
+  p1.get('add-card').click(); await chooseCard(p1,'Sol Ring'); p1.submit('entry-form');
+  await p1.get('draft-preview').click();
+  p1.get('confirm-save').click(); await wait();
+  const p2 = await panel({state, storage});
+  await p2.get('draft-preview').click();
+  assert.equal(JSON.parse(storage.get(storageKey)).uncertain,true);
+  // First write commits between preview and confirm.
+  state.entries.push(makeEntry('ce','Sol Ring',1,{binder_id:null,page:null,pocket:null,slot_order:9}));
+  state.state_revision = 'e'.repeat(64);
+  await p2.get('confirm-save').click();
+  assert.equal(p2.get('confirm-save').disabled,true);
+  assert.ok(p2.find('采用最新值',p2.get('save-conflicts')));
+  assert.match(p2.get('save-status').textContent,/暂停自动重放/);
+});
+test('单卡弹窗内切换下一张前发生跨页聚焦刷新，点编辑仍保留弹窗打开时基线并触发 409',async () => {
+  const p = await panel({id:bid});
+  p.rendered().find(n => n.className === 'card-name').click(); await wait();
+  const second = p.state.entries.find(e => e.entry_id === 'be_ab');
+  second.qty = 5;
+  p.state.binders.push({binder_id:'bd_0004',name:'四号册',page_rows:3,page_cols:3,pages:2,notes:'',sort_order:3});
+  p.state.state_revision = 'c'.repeat(64);
+  p.owner.onCommand({action:'focus_binder',binderId:'bd_0004'}); await wait();
+  p.get('next').click(); await wait();
+  p.get('edit-current').click();
+  p.change('qty',3);
+  p.submit('entry-form');
+  await p.get('draft-preview').click();
+  assert.equal(p.get('confirm-save').disabled,true);
+  assert.match(allNodes(p.get('save-conflicts')).map(n=>n.textContent).join(' '),/qty：1 → 5/);
+});

@@ -41,10 +41,21 @@ def origin(conn):
     return info
 
 
+def import_allocation(conn, ref, name, spec, qty):
+    if ref != "binder":
+        printings.assign(conn, ref, name, spec, qty)
+        return
+    attrs = printings.ensure_printing(conn, name, spec)
+    stamp = db.now()
+    conn.execute("INSERT INTO item_printings VALUES ('binder',?,?,?,?,?,?,?,?) "
+                 "ON CONFLICT DO UPDATE SET qty=qty+excluded.qty,updated_at=excluded.updated_at",
+                 (name, *attrs.values(), qty, stamp, stamp))
+
+
 def convert_local(conn):
     for table in LOCAL_COLUMNS:
         conn.execute(f"ALTER TABLE {table} RENAME TO _legacy_{table}")
-    db.upgrade_in_memory(conn, defer_indexes=True)
+    db.upgrade_in_memory(conn, defer_indexes=True, defer_v5_backfill=True)
     for table in ("deck_card_printings", "item_printings"):
         for allocation in db.rows(conn, f"SELECT * FROM _legacy_{table} ORDER BY en_name,printing_id"):
             name = allocation["en_name"]
@@ -60,20 +71,31 @@ def convert_local(conn):
                         scryfall_id=parent["printing_id"])
             ref = ((allocation["deck_id"], allocation["role"]) if table == "deck_card_printings"
                    else allocation["location"])
-            printings.assign(conn, ref, name, spec, qty)
+            import_allocation(conn, ref, name, spec, qty)
     for table in reversed(LOCAL_COLUMNS):
         conn.execute(f"DROP TABLE _legacy_{table}")
-    for ddl in db.ddl_statements(db.V4_ADDITIONS_DDL):
-        if ddl.startswith("CREATE INDEX"):
-            conn.execute(ddl.replace(" IF NOT EXISTS", ""))
+    for ddl in db.ddl_statements(db.V4_ADDITIONS_DDL + db.V5_ADDITIONS_DDL):
+        if ddl.startswith(("CREATE INDEX", "CREATE UNIQUE INDEX")):
+            conn.execute(ddl)
+    skipped = import_collector_numbers(conn)
+    db.backfill_binder_entries(conn, strict=True)
+    return skipped
 
 
 def convert(conn):
-    info = origin(conn)
-    if info["schema_version"] == "3-local":
-        convert_local(conn)
-    else:
-        db.upgrade_in_memory(conn)
+    version = origin(conn)["schema_version"]
+    if version == "3-local":
+        return convert_local(conn)
+    if version in ("4", "5"):
+        db.upgrade_in_memory(conn, strict_backfill=True)
+        return []
+    db.upgrade_in_memory(conn, defer_v5_backfill=True)
+    skipped = import_collector_numbers(conn)
+    db.backfill_binder_entries(conn, strict=True)
+    return skipped
+
+
+def import_collector_numbers(conn):
     skipped = []
     for table in ("binder_items", "deck_cards"):
         for row in db.rows(conn, f"SELECT * FROM {table} WHERE collector_number!=''"):
@@ -84,7 +106,8 @@ def convert(conn):
                     or printings.allocations(conn, ref, name)):
                 skipped.append(dict(location=ref, en_name=name, collector_number=value))
                 continue
-            printings.assign(conn, ref, name, dict(set_code=match[1], collector_number=match[2]), row["qty"])
+            spec = dict(set_code=match[1], collector_number=match[2])
+            import_allocation(conn, ref, name, spec, row["qty"])
     return skipped
 
 
@@ -124,7 +147,7 @@ def backup(source, p):
         raise ValueError("迁移备份目录不能重定向")
     folder.mkdir(exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    path = folder / f"pre-v4-{stamp}.sqlite3"
+    path = folder / f"pre-v5-{stamp}.sqlite3"
     tmp = path.with_suffix(".sqlite3.tmp")
     try:
         with closing(db.connect(tmp)) as dest:
@@ -161,7 +184,8 @@ def backup_receipt(p, path, sha):
 
 def latest_backup_receipt(p, folder):
     # The UTC timestamp in the filename preserves creation order across retries.
-    path = max((f for f in folder.glob("pre-v4-*.sqlite3") if not f.is_symlink() and f.is_file()), default=None)
+    path = max((f for f in folder.glob("pre-v*-*.sqlite3") if not f.is_symlink() and f.is_file()),
+               key=lambda f: f.stem.split("-", 2)[-1], default=None)
     if path is None:
         return {}
     try:
@@ -185,8 +209,8 @@ def config_change(conn, p):
     old = path.read_bytes()
     data = json.loads(old)
     new = old
-    if int(data["engine_min_version"]) < 4:
-        data["engine_min_version"] = "4"
+    if int(data["engine_min_version"]) < 5:
+        data["engine_min_version"] = "5"
         new = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
     if new == old and db.load_state(conn, p).get(path) == proj.digest(old):
         return {}
@@ -235,7 +259,7 @@ def recover_pending(pending, conn, p, result):
         actual = proj.disk(path)
         if actual != old:
             if proj.digest(actual) != entry["after"]:
-                raise ValueError(f"EXTERNAL_DRIFT 未完成迁移 {path}")
+                raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
             restore.append((path, old))
     for path, old in reversed(restore):
         proj.atomic(path, old)
@@ -269,7 +293,7 @@ def apply(p, args, current, result, pending):
             save_pending(pending, conn, p, tx, changes)
             for path, (old, new) in changes.items():
                 if proj.disk(path) != old:
-                    raise ValueError(f"EXTERNAL_DRIFT {path}")
+                    raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(path, p))
                 if old != new:
                     proj.atomic(path, new)
                 db.save_state(conn, p, path, proj.digest(new), tx)
@@ -283,7 +307,7 @@ def apply(p, args, current, result, pending):
         conn.execute("PRAGMA foreign_keys=ON")
         checkpoint(conn, pending, result)
     result.update(from_schema_version=result["schema_version"], schema_version=db.SCHEMA_VERSION,
-                  schema_family=db.SCHEMA_FAMILY, migration_required=False, tables=sorted(db.V4_TABLES))
+                  schema_family=db.SCHEMA_FAMILY, migration_required=False, tables=sorted(db.V5_TABLES))
     return tx, result
 
 

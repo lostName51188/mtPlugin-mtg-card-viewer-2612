@@ -4,7 +4,7 @@ import re
 import secrets
 from pathlib import Path
 
-from . import printings
+from . import binders, printings
 from .colors import normalize_color_identity
 from .config import VaultError, BUCKETS, CATEGORIES, GC, filename, safe_stem, DECK_ID_RE, DECK_PREFIX_RE
 from .db import meta, set_meta, now, one, put, rows
@@ -43,7 +43,7 @@ def item(conn, table, name):
 
 def add_binder(conn, name, qty=1, bucket="", source="", notes="", verified=None, at_least=False,
                merge_mode="add", cost="", replace=False, collector_number=None, warnings=None,
-               recheck_printings=False):
+               recheck_printings=False, allocations=(), display_zh_override=None):
     qty = positive(qty)
     if verified is not None and verified not in (True, False):
         raise ValueError("核验状态须为布尔值")
@@ -52,20 +52,21 @@ def add_binder(conn, name, qty=1, bucket="", source="", notes="", verified=None,
     elif at_least:
         verified = False
     old = item(conn, "binder_items", name)
+    old_qty = binders.binder_totals(conn, [name])[name]
     c = card(conn, name)
     bucket = bucket or old.get("bucket") or c["binder_bucket"] or infer_bucket(
         c["primary_category"], c["mana_cost"])
     if merge_mode not in ("add", "keep-verified", "max") or bucket not in BUCKETS:
         raise ValueError("无效合并策略或卡本分区")
-    if old and not replace:
+    if old_qty and not replace:
         preserve_count = verified is False or (verified is None and recheck_printings)
         keep = preserve_count and old["qty_verified"] and merge_mode == "keep-verified"
         if keep:
-            qty = old["qty"]
+            qty = old_qty
         elif merge_mode == "max":
-            qty = max(old["qty"], qty)
+            qty = max(old_qty, qty)
         else:
-            qty += old["qty"]
+            qty += old_qty
         at_least = old["qty_at_least"] or (not keep and at_least)
         if keep:
             verified = True
@@ -77,30 +78,34 @@ def add_binder(conn, name, qty=1, bucket="", source="", notes="", verified=None,
         cn = old.get("collector_number", "") if collector_number is None else collector_number.strip()
     else:
         cn = merge_text(old.get("collector_number", ""), (collector_number or "").strip())
-    values = dict(bucket=bucket, qty=qty, qty_at_least=int(at_least), qty_verified=int(verified),
+    values = dict(bucket=bucket, qty_at_least=int(at_least), qty_verified=int(verified),
                   collector_number=cn,
                   cost_or_color=cost or old.get("cost_or_color") or c["mana_cost"], source=merge_text(old.get("source", ""), source),
-                  notes=merge_text(old.get("notes", ""), notes), updated_at=now())
-    if old:
-        update(conn, "binder_items", values, "en_name=?", (name,))
-    else:
-        order = conn.execute(
-            "SELECT coalesce(max(sort_order),-1)+1 FROM binder_items WHERE bucket=?", (bucket,)).fetchone()[0]
-        put(conn, "binder_items", dict(en_name=name, sort_order=order, **values))
-    if replace:
-        printings.trim_to_cap(conn, "binder", name, qty, warnings if warnings is not None else [])
+                  notes=merge_text(old.get("notes", ""), notes))
+    if display_zh_override is not None:
+        values["display_zh_override"] = display_zh_override
+    if qty < old_qty:
+        binders.entries_trim_to_cap(conn, name, qty, warnings)
+    # Allocated incoming copies keep their printing and always enter the pool.
+    added = qty - old_qty
+    for spec, amount in allocations:
+        binders.entries_add(conn, name, amount, printing=spec)
+        added -= amount
+    if added > 0:
+        binders.entries_add(conn, name, added)
+    binders.update_binder_item_meta(conn, name, qty, values)
     conn.execute("DELETE FROM precon_maybe_items WHERE en_name=?", (name,))
-    return old.get("qty", 0), qty
+    return old_qty, qty
 
 
 def assign_binder_printings(conn, name, groups, merge_mode, old_qty, new_qty):
     if merge_mode == "add":
         for group in groups:
-            printings.assign(conn, "binder", name, group, positive(group.get("qty", 1)))
+            binders.entries_set_printing(conn, name, group, positive(group.get("qty", 1)))
         return
 
     added_qty = new_qty - old_qty
-    rows = printings.allocations(conn, "binder", name)
+    rows = binders.printing_groups(conn, name)
     existing = {tuple(row[k] for k in printings.ATTRS): row["qty"] for row in rows}
     remaining = added_qty if added_qty else new_qty - sum(existing.values())
     for group in groups:
@@ -116,7 +121,7 @@ def assign_binder_printings(conn, name, groups, merge_mode, old_qty, new_qty):
             qty -= matched
         qty = min(qty, remaining)
         if qty:
-            printings.assign(conn, "binder", name, group, qty)
+            binders.entries_set_printing(conn, name, group, qty)
             remaining -= qty
 
 
@@ -125,22 +130,23 @@ def update(conn, table, values, where, params):
                  " WHERE "+where, (*values.values(), *params))
 
 
-def consume(conn, table, name, qty, warnings):
+def consume(conn, table, name, qty, warnings, *, printing=None, transfer=False):
     qty = positive(qty)
-    old = item(conn, table, name)
-    avail = old.get("qty", 0)
+    avail = (binders.binder_totals(conn, [name])[name] if table == "binder_items"
+             else item(conn, table, name).get("qty", 0))
     if avail < qty:
         data = lookup(conn, name)
         raise ValueError(f"{name} {table} 可用 {avail}，需要 {qty}；套牌持有 "
                          f"{[(r['deck_id'], r['qty'], r['physical_status']) for r in data['deck_cards']]}；"
                          f"预组可能存在 {bool(data['precon_maybe_items'])}")
+    if table == "binder_items":
+        return binders.entries_consume(conn, name, qty, warnings=warnings, printing=printing, transfer=transfer)
     if avail == qty:
         conn.execute(f"DELETE FROM {table} WHERE en_name=?", (name,))
     else:
         update(conn, table, dict(qty=avail-qty, updated_at=now()), "en_name=?", (name,))
 
-    ref = "binder" if table == "binder_items" else "proxy"
-    printings.trim_to_cap(conn, ref, name, avail - qty, warnings)
+    printings.trim_to_cap(conn, "proxy", name, avail - qty, warnings)
 
 
 def add_proxy(conn, name, qty, notes=""):
@@ -210,6 +216,7 @@ def release(conn, d, s, q, dest, reason, warnings, explicit=None):
         raise ValueError("移除正版槽位需要 --reason")
     ref = (d["deck_id"], s["role"])
     target = {"genuine": "binder", "proxy": "proxy", "in_transit": "transit"}[status]
+    allocations = []
     if dest == "remove" or (status == "in_transit" and dest is None):
         if q == s["qty"]:
             printings.clear(conn, ref, name)
@@ -219,13 +226,16 @@ def release(conn, d, s, q, dest, reason, warnings, explicit=None):
             printings.trim_to_cap(conn, ref, name, s["qty"] - q, warnings)
     elif q == s["qty"] and not explicit:
         for allocation in printings.allocations(conn, ref, name):
-            printings.assign(conn, target, name, allocation, allocation["qty"])
+            allocations.append((allocation, allocation["qty"]))
         printings.clear(conn, ref, name)
     else:
         moved = printings.take_allocation(conn, ref, name, q, s["qty"], warnings, explicit,
                                          preserve_allocations=q < s["qty"])
         if moved:
-            printings.assign(conn, target, name, moved, q)
+            allocations.append((moved, q))
+    if target != "binder":
+        for spec, amount in allocations:
+            printings.assign(conn, target, name, spec, amount)
     if status == "in_transit":
         if dest not in (None, "remove", "binder"):
             raise ValueError("在途牌只能取消或解除绑定")
@@ -250,7 +260,7 @@ def release(conn, d, s, q, dest, reason, warnings, explicit=None):
     if status == "proxy" and dest in (None, "idle_proxy"):
         add_proxy(conn, name, q)
     elif status == "genuine" and dest in (None, "binder"):
-        add_binder(conn, name, q, source=f"从 {d['deck_id']} {d['binder_short_label']} 撤出")
+        add_binder(conn, name, q, source=f"从 {d['deck_id']} {d['binder_short_label']} 撤出", allocations=allocations)
     else:
         raise ValueError(f"{status} 不能流向 {dest}")
 
@@ -267,12 +277,13 @@ def acquire(conn, d, name, q, source, warnings, note="", explicit=None):
             raise VaultError("UNOWNED_DECK_PRINTING", "未持有槽位不能分配印刷版本")
         return "unowned", None
     moved, amount = explicit, q
-    if source in ("binder", "idle_proxy"):
-        ref, table = ("binder", "binder_items") if source == "binder" else ("proxy", "idle_proxies")
-        before = printings.capacity(conn, ref, name)
+    if source == "binder":
+        moved = consume(conn, "binder_items", name, q, warnings, printing=explicit, transfer=True)
+    elif source == "idle_proxy":
+        before = printings.capacity(conn, "proxy", name)
         if before >= q:
-            moved = printings.take_allocation(conn, ref, name, q, before, warnings, explicit)
-        consume(conn, table, name, q, warnings)
+            moved = printings.take_allocation(conn, "proxy", name, q, before, warnings, explicit)
+        consume(conn, "idle_proxies", name, q, warnings)
     elif source == "in_transit":
         before = printings.capacity(conn, "transit", name)
         taken = order(conn, name, q, d["deck_id"], note)
@@ -467,9 +478,7 @@ def transit(conn, args, command):
     elif command == "arrive":
         before = printings.capacity(conn, "transit", name)
         moved = printings.take_allocation(conn, "transit", name, q, before, args._warnings)
-        if moved:
-            printings.assign(conn, "binder", name, moved, q)
-        add_binder(conn, name, q, source="在途到货", notes=r["note"])
+        add_binder(conn, name, q, source="在途到货", notes=r["note"], allocations=[(moved, q)] if moved else [])
     update(conn, "in_transit_items", dict(status="arrived" if command == "arrive" else "cancelled", updated_at=now()),
            "id=?", (r["id"],))
     if not did and command == "cancel":
@@ -781,6 +790,23 @@ def mutate(conn, args, command):
         if args.color_identity is not None:
             fields["color_identity"] = normalize_color_identity(args.color_identity)
         return update(conn, "cards", dict(**fields, updated_at=now()), "en_name=?", (name,))
+    if command in ("binder create", "binder update", "binder delete", "binder apply"):
+        if command == "binder apply":
+            stats = binders.apply_batch(conn, args.payload, warnings=args._warnings)
+        elif command == "binder delete":
+            stats = binders.delete_binder(conn, args.binder_id, move_to_pool=args.move_to_pool,
+                                          expected_revision=args.expected_revision)
+        else:
+            fields = {k: v for k, v in vars(args).items() if v is not None and k in
+                      {"page_rows", "page_cols", "pages", "sort_order", "notes", "layout_mode", "overflow"}}
+            if command == "binder create":
+                stats = binders.create_binder(conn, args.name, expected_revision=args.expected_revision, **fields)
+            else:
+                if args.name is not None:
+                    fields["name"] = args.name
+                stats = binders.update_binder(conn, args.binder_id, expected_revision=args.expected_revision, **fields)
+        args.preserve_binder_date = not stats["total_qty_changed"]
+        return stats
     if command in ("binder add", "binder set"):
         specs = read_json(args.batch_json) if args.batch_json else [dict(en_name=args.card, qty=args.qty)]
         if not isinstance(specs, list) or not specs or not all(isinstance(s, dict) for s in specs):
@@ -806,13 +832,14 @@ def mutate(conn, args, command):
             if printing_qty > requested_qty:
                 raise VaultError("PRINTING_OVERFLOW", f"{name} 版本合计 {printing_qty} 张，超过本条入册的 {requested_qty} 张")
             if command == "binder set" and groups:
-                printings.clear(conn, "binder", name)
+                for group in binders.printing_groups(conn, name):
+                    binders.entries_remove_printing(conn, name, group, group["qty"])
             old_qty, new_qty = add_binder(
                 conn, name, requested_qty, s.get("bucket", args.bucket), s.get("source", args.source),
                 s.get("notes", args.notes), verified, s.get("qty_at_least", qty.endswith("+")), args.merge_mode,
                 s.get("cost_or_color", args.cost), replace=command == "binder set",
                 collector_number=None if explicit else spec.get("collector_number"), warnings=args._warnings,
-                recheck_printings=bool(groups))
+                recheck_printings=bool(groups), display_zh_override=s.get("display_zh_override"))
             if groups:
                 mode = args.merge_mode if command == "binder add" else "add"
                 assign_binder_printings(conn, name, groups, mode, old_qty, new_qty)
@@ -839,6 +866,11 @@ def mutate(conn, args, command):
                 if s["physical_status"] == "unowned":
                     raise VaultError("UNOWNED_DECK_PRINTING", "未持有槽位不能分配印刷版本")
         qty = positive(args.qty)
+        if ref == "binder":
+            spec = {k: v for k, v in vars(args).items() if v is not None and k in (*printings.ATTRS, *printings.METADATA)}
+            if command == "printing remove":
+                return binders.entries_remove_printing(conn, name, spec, qty)
+            return binders.entries_set_printing(conn, name, spec, qty, replace=args.replace)
         if command == "printing remove":
             return printings.deduct(conn, ref, name, vars(args), qty)
         if getattr(args, "replace", False):
@@ -868,9 +900,8 @@ def mutate(conn, args, command):
         explicit = printing_spec(vars(args))
         add_binder(conn, name, args.qty, p["bucket"], merge_text(p["precon_sources"], args.source),
                           merge_text(p["notes"], args.notes), args.verified, cost=p["cost_or_color"],
-                          collector_number=None if explicit else args.collector_number)
-        if explicit:
-            printings.assign(conn, "binder", name, explicit, positive(args.qty))
+                          collector_number=None if explicit else args.collector_number,
+                          allocations=[(explicit, positive(args.qty))] if explicit else [])
         return
     if command == "precon remove":
         conn.execute("DELETE FROM precon_maybe_items WHERE en_name=?", (name,))

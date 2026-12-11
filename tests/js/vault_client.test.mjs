@@ -279,3 +279,28 @@ test('真实引擎下仅未持有槽位的牌仍进入本地词典且不计入�
   await client.refresh();
   assert.equal(client.dictionary.find(row => row.en_name === 'Planned Only')?.in_vault_hint, 'friend_deck_only');
 });
+
+test('写入超时先返回，队列等子进程退出，再执行下一笔；SQLite 锁分类', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mtg-write-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = join(dir, 'writer.cjs'), log = join(dir, 'order');
+  writeFileSync(script, [
+    "const { appendFileSync } = require('node:fs');",
+    "const [file, command] = process.argv.slice(2);",
+    "let data = ''; process.stdin.on('data', chunk => { data += chunk; });",
+    "process.stdin.on('end', () => {",
+    "  appendFileSync(file, command + ':start\\n');",
+    "  setTimeout(() => {",
+    "    appendFileSync(file, command + ':end\\n');",
+    "    console.log(JSON.stringify(command === 'lock' ? { ok: false, errors: ['database is locked'] } : { ok: true, data: JSON.parse(data) }));",
+    "  }, command === 'slow' ? 180 : 0);",
+    "});",
+  ].join('\n'));
+  const vault = new VaultClient(dir, { cliCommand: { cmd: process.execPath, prefixArgs: [script, log] } });
+  const write = (cmd, timeout) => vault.command([cmd], { write: true, input: '{"qty":2}', timeout });
+  const first = write('slow', 40), second = write('next', 2000);
+  await assert.rejects(first, { code: 'VAULT_WRITE_TIMEOUT', message: '写入耗时超时，请刷新核对最终状态' });
+  assert.deepEqual(await second, { qty: 2 });
+  assert.equal(readFileSync(log, 'utf8'), 'slow:start\nslow:end\nnext:start\nnext:end\n');
+  await assert.rejects(write('lock', 2000), { code: 'VAULT_LOCKED' });
+});

@@ -53,6 +53,9 @@ def lookup(conn, value):
     for table, ref in (("binder_items", "binder"), ("idle_proxies", "proxy")):
         for row in data[table]:
             row["printings"] = printings.allocations(conn, ref, name)
+    data["binder_entries"] = rows(conn, """SELECT e.*,b.name binder_name,b.page_rows,b.page_cols,b.pages
+        FROM binder_entries e LEFT JOIN binders b USING(binder_id) WHERE e.en_name=?
+        ORDER BY e.binder_id IS NOT NULL,b.sort_order,b.binder_id,e.page,e.pocket,e.slot_order,e.entry_id""", (name,))
     attach_slot_printings(conn, data["deck_cards"])
     data["unbound_transit_printings"] = printings.allocations(conn, "transit", name)
     data["owned"] = bool(data["binder_items"]) or any(r["physical_status"] == "genuine" for r in data["deck_cards"])
@@ -153,7 +156,7 @@ def availability(conn, name, did):
 def status(conn, disk_info=None):
     info = disk_info or db.raw_schema_info(conn)
     counts = {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in
-            ("cards", "decks", "deck_cards", "binder_items", "precon_maybe_items", "idle_proxies", "in_transit_items")}
+            ("cards", "decks", "deck_cards", "binders", "binder_entries", "binder_items", "precon_maybe_items", "idle_proxies", "in_transit_items")}
     return dict(counts, schema_version=info["schema_version"], schema_family=info["schema_family"],
                 migration_required=info["schema_version"] != db.SCHEMA_VERSION)
 

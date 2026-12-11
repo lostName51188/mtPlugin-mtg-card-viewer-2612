@@ -45,6 +45,15 @@ export class CacheStore {
   }
 
   readCatalog() { return readJson(join(this.dir, 'catalog-names.json')); }
+  readPrintings(enName) {
+    const record = readJson(join(this.dir, 'printing-lists', digest(enName) + '.json'));
+    return record && Date.now() - record.savedAt < 7 * DAY ? record.data : null;
+  }
+
+  writePrintings(enName, data) {
+    atomicWrite(join(this.dir, 'printing-lists', digest(enName) + '.json'), JSON.stringify({ savedAt: Date.now(), data }));
+  }
+
   readRulings(id) {
     if (!validId(id)) throw new Error('无效的牌张 ID');
     return readJson(join(this.dir, 'rulings', id + '.json'));
