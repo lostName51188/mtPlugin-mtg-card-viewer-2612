@@ -588,6 +588,19 @@ os._exit(0)
         self.assertEqual(result["data"]["error_code"], "EXTERNAL_DRIFT")
         self.assert_migration_files_unchanged(before)
 
+    def test_migration_non_pending_projection_drift_preserves_hot_journal(self):
+        pending = self.interrupt_migration_at_commit("before", spill=True)
+        journal = Path(f"{self.database}-journal")
+        self.assertEqual(journal.read_bytes()[:8], bytes.fromhex("d9d505f920a163d7"))
+        key = "docs:套牌总览.md"
+        self.assertNotIn(key, {entry["key"] for entry in json.loads(pending.read_bytes())["files"]})
+        edited = self.repo / "vault" / "套牌总览.md"
+        edited.write_bytes(edited.read_bytes() + b"\nexternal edit\n")
+        before = tree(self.repo)
+        result = self.call("schema", "migrate", "--apply", ok=False)["data"]
+        self.assertEqual((result["error_code"], result["path"]), ("EXTERNAL_DRIFT", key))
+        self.assert_migration_files_unchanged(before)
+
     def test_migration_rolls_back_ddl_and_files_on_commit_error(self):
         self.local_project()
         path = self.repo / CONFIG_NAME
