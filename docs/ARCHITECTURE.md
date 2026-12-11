@@ -66,6 +66,8 @@
 - **跨机器与完整灾备**：将 `.mtg-vault.json`、`.mtg-vault/vault.sqlite3`、`vault/` 与套牌 `.txt` 提交进项目的 Git 仓库（写入前先 `git pull`，提交前确认 `checkpoint` 清理 `-wal`）。
 - **本机误操作撤销**：使用 `backup list` 与 `rollback <backup_id> --sync` 从 `.mtg-vault/backups/` 还原。
 
+首次建册在数据库发布前中断时，重跑 `init` 会在确认事务归属后恢复投影、清理已登记的临时文件和本次新建的空投影目录，再确认项目可以重试并移除 `pending`。恢复与外部编辑同时发生的毫秒级窗口不做保护。
+
 ## Schema v4 与显式迁移
 
 `card_printings` 用英文名、系列和收藏编号标识印刷版本。`deck_card_printings` 按槽位与角色分配副本，`item_printings` 按卡本、闲置代牌或未绑定在途分配副本。语言、工艺和数量随分配记录。面板把所在位置的总张数减去已分配的张数，显示剩余数量。纯英文牌表保持原格式。

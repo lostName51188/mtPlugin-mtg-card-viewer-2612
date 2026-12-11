@@ -402,7 +402,7 @@ def changes(conn, paths, outputs, force=False, check=False, check_unrendered=Tru
     return result, issues
 
 
-def atomic(path, data, *, temp=None, exclusive=False, mode=None):
+def atomic(path, data, *, temp=None):
     guard_location(path)
     if data is None:
         path.unlink(missing_ok=True)
@@ -415,13 +415,8 @@ def atomic(path, data, *, temp=None, exclusive=False, mode=None):
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        if not exclusive and path.exists():
-            mode = path.stat().st_mode & 0o777
-        if mode is not None:
-            os.chmod(temp, mode)
-        if exclusive:
-            os.link(temp, path)
-            return
+        if path.exists():
+            os.chmod(temp, path.stat().st_mode & 0o777)
         for attempt in range(5):
             try:
                 os.replace(temp, path)
@@ -471,7 +466,7 @@ def init_temp(path, tx, index):
     return path.with_name(f".mtg-init-{tx}-{index}.tmp")
 
 
-def backup(paths, before, tx, changes, *, init_dirs_before=None, init_temps=None):
+def backup(paths, before, tx, changes, *, init_dirs_created=None, init_temps=None):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     folder = paths.backups/(stamp+"_"+tx)
     folder.mkdir(parents=True)
@@ -488,9 +483,9 @@ def backup(paths, before, tx, changes, *, init_dirs_before=None, init_temps=None
         if init_temps is not None:
             files[-1]["temp"] = db.state_key(init_temps[path], paths) if path in init_temps else None
     record = dict(schema=2, database_key="self", vault_id=meta(before, "vault_id"), tx_id=tx, files=files)
-    if init_dirs_before is not None:
+    if init_dirs_created is not None:
         record.update(operation="init", init_destination=init_destination(paths))
-        record["init_dirs_before"] = sorted(path.relative_to(paths.docs).as_posix() for path in init_dirs_before)
+        record["init_dirs_created"] = sorted(path.relative_to(paths.repo).as_posix() for path in init_dirs_created)
     (folder/"manifest.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     return folder
 

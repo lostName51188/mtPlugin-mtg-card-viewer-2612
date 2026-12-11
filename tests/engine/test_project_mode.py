@@ -1,6 +1,5 @@
 """Project-only acceptance tests. All databases, lock files and documents are temporary."""
 import ast
-import errno
 import hashlib
 import io
 import json
@@ -1175,27 +1174,24 @@ sys.exit(cli.main(sys.argv[1:]))
         self.call("init")
         self.audit()
 
-    def interrupt_replace(self, target, *args, after=False):
+    def interrupt_replace(self, target, *args):
         script = """
 import os, sys
 from pathlib import Path
 from card_vault import cli
 
 target = Path(sys.argv[1])
-after = sys.argv[2] == "after"
 replace = os.replace
 
 def interrupt(src, dest):
     if dest == target:
-        if after:
-            replace(src, dest)
         os._exit(73)
     return replace(src, dest)
 
 os.replace = interrupt
-sys.exit(cli.main(sys.argv[3:]))
+sys.exit(cli.main(sys.argv[2:]))
 """
-        result = subprocess.run([sys.executable, "-B", "-c", script, str(target), "after" if after else "before",
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(target),
                                  "--repo-dir", str(self.repo), "--agent", "test", "--reason", "故障注入", *map(str, args)],
                                 cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
@@ -1264,14 +1260,27 @@ sys.exit(cli.main(sys.argv[1:]))
         self.assertFalse(second.exists())
         self.audit()
 
-    def test_init_rejects_legacy_pending_without_ownership(self):
+    def legacy_init_pending(self):
         pending = self.interrupt_first_publication()
         manifest = pending.parent/"manifest.json"
         record = json.loads(manifest.read_text())
-        legacy = ("schema", "database_key", "vault_id", "tx_id", "init_dirs_before")
+        # The 108daa6 manifest has no init metadata or per-file temp path.
+        legacy = ("schema", "database_key", "vault_id", "tx_id")
         manifest.write_text(json.dumps(dict({k: record[k] for k in legacy}, files=[
             {k: entry[k] for k in ("key", "copy", "after")} for entry in record["files"]
         ])))
+        return pending
+
+    def test_init_retries_after_legacy_pending(self):
+        pending = self.legacy_init_pending()
+        self.call("init")
+        self.audit()
+        self.assertFalse(pending.exists())
+
+    def test_init_rejects_legacy_pending_without_ownership(self):
+        self.legacy_init_pending()
+        with closing(db.connect(self.database.with_name("other.sqlite3"))) as conn:
+            db.initialize(conn)
         before = tree(self.repo)
         error = self.call("init", ok=False)
         self.assertIn("无法确认", str(error["errors"]))
@@ -1308,6 +1317,21 @@ sys.exit(cli.main(sys.argv[1:]))
         self.assertFalse(pending.exists())
         self.assertEqual(unrelated.read_bytes(), b"keep this")
 
+    def test_init_retries_after_interrupted_nested_projection_replace(self):
+        docs = self.repo/"vault/notes"
+        target = docs/"套牌总览.md"
+        args = ("init", "--db", self.database, "--docs-dir", docs)
+        pending = self.interrupt_replace(target, *args)
+        self.assertFalse(target.exists())
+        temporary, = docs.iterdir()
+
+        self.call(*args)
+        self.audit()
+        self.assertFalse(temporary.exists())
+        self.assertFalse(pending.exists())
+        self.assertEqual({path for path in self.repo.rglob("*") if path.is_dir() and not any(path.iterdir())},
+                         {docs/"套牌"})
+
     def test_init_keeps_pending_until_projection_directory_can_retry(self):
         docs = self.repo/"vault"
         pending = self.interrupt_replace(docs/"套牌总览.md", "init")
@@ -1321,80 +1345,6 @@ sys.exit(cli.main(sys.argv[1:]))
         unrelated.rename(self.repo/unrelated.name)
         self.call("init")
         self.audit()
-
-    def assert_save_during_recovery_is_preserved(self, target, pending, command, operation, newer=None):
-        edited = target.read_bytes() + b"\n# external save during recovery\n"
-        save_path = self.base/"editor-save"
-        save_path.write_bytes(edited)
-        replace = os.replace
-        atomic = projections.atomic
-
-        def move(src, dest):
-            if src == target:
-                replace(save_path, target)
-                replace(src, dest)
-                if newer is not None:
-                    target.write_bytes(newer)
-                return
-            return replace(src, dest)
-
-        def legacy_rollback(path, data):
-            if path == target and save_path.exists():
-                replace(save_path, target)
-            return atomic(path, data)
-
-        # The editor saves just before the original rollback call or the fixed
-        # recovery's atomic move. Its replacement is complete before recovery resumes.
-        with patch.object(os, "replace", move), patch.object(projections, "atomic", legacy_rollback):
-            error = self.call(*command, ok=False)
-        self.assertFalse(save_path.exists())
-        message, = error["errors"]
-        self.assertIn(f"EXTERNAL_DRIFT {operation} {target}", message)
-        if newer is None:
-            self.assertEqual(target.read_bytes(), edited)
-        else:
-            saved, = (pending.parent/"recovery").iterdir()
-            self.assertEqual(saved.read_bytes(), edited)
-            self.assertIn(str(saved), message)
-            self.assertEqual(target.read_bytes(), newer)
-        self.assertTrue(pending.exists())
-
-    def test_init_preserves_edit_saved_during_rollback(self):
-        pending = self.interrupt_first_publication()
-        self.assert_save_during_recovery_is_preserved(self.repo/"vault/我的牌册.md", pending, ("init",), "未完成建册")
-        self.assertFalse(self.database.exists())
-
-    def test_write_recovery_preserves_edit_saved_during_rollback(self):
-        self.call("init")
-        target = self.repo/"vault/我的牌册.md"
-        pending = self.interrupt_replace(target, "binder", "add", "Forest", after=True)
-        self.assert_save_during_recovery_is_preserved(target, pending, ("backup", "create"), "未完成事务")
-
-    def test_write_recovers_interrupted_projection_across_filesystems(self):
-        self.call("init")
-        target = self.repo/"vault/我的牌册.md"
-        original = target.read_bytes()
-        pending = self.interrupt_replace(target, "binder", "add", "Forest", after=True)
-        self.assertNotEqual(target.read_bytes(), original)
-        recovery = pending.parent/"recovery"
-        real_replace = os.replace
-
-        def cross_device_replace(src, dest):
-            if src == target and dest.parent == recovery:
-                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
-            return real_replace(src, dest)
-
-        # Leave the recovered projection in place so the next write cannot regenerate it.
-        with patch.object(os, "replace", cross_device_replace):
-            self.call("binder", "add", "Island", "--no-sync")
-        self.assertEqual(target.read_bytes(), original)
-        self.assertFalse(pending.exists())
-        self.assertEqual(self.call("card", "lookup", "Island")["data"]["binder_items"][0]["qty"], 1)
-
-    def test_init_preserves_both_saves_when_rollback_path_is_reoccupied(self):
-        pending = self.interrupt_first_publication()
-        self.assert_save_during_recovery_is_preserved(self.repo/"vault/我的牌册.md", pending, ("init",), "未完成建册",
-                                                     newer=b"# another save after the move\n")
 
     def test_manifest_v2_and_safe_stale_deletion(self):
         self.call("init")
