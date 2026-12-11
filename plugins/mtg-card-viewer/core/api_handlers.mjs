@@ -20,7 +20,8 @@ export function parseManaValue(cost, isLand = false) {
 
 export function deckStats(cards) {
   const stats = { total_cards: 0, unique_cards: new Set(cards.map(c => c.en_name)).size,
-    true_land_count: 0, mdfc_land_count: 0, gc_count: 0, proxy_count: 0, in_transit_count: 0, unowned_count: 0,
+    true_land_count: 0, mdfc_land_count: 0, gc_count: 0, proxy_count: 0, in_transit_count: 0,
+    in_binder_count: 0, unowned_count: 0,
     mana_curve: Object.fromEntries(['0','1','2','3','4','5','6','7+'].map(key => [key, 0])) };
   for (const c of cards) {
     stats.total_cards += c.qty;
@@ -30,7 +31,9 @@ export function deckStats(cards) {
       stats.mana_curve[c.cmc >= 7 ? '7+' : Math.floor(c.cmc)] += c.qty;
     }
     if (c.is_game_changer) stats.gc_count++;
-    if (c.physical_status === 'unowned') stats.unowned_count += c.qty;
+    const inBinder = c.physical_status === 'unowned' && Array.isArray(c.binder_entries) && c.binder_entries.length > 0;
+    if (inBinder) stats.in_binder_count += c.qty;
+    else if (c.physical_status === 'unowned') stats.unowned_count += c.qty;
     if (c.physical_status === 'proxy') stats.proxy_count += c.qty;
     if (c.physical_status === 'in_transit') stats.in_transit_count += c.qty;
   }
@@ -184,6 +187,7 @@ export function createApi({ store, vault, scryfall, session, translator, project
         role:c.role, qty:c.qty, note_section_label:c.note_section_label, mana_cost:face?.mana_cost || card?.mana_cost || c.mana_cost,
         type_line:face?.type_line || c.primary_category, cmc:card?.cmc ?? c.cmc});
       const printings = c.printings || [];
+      const binder_entries = Array.isArray(c.binder_entries) ? c.binder_entries : [];
       const printingUrls = {};
       if (printings.length) {
         const p = printings[0];
@@ -195,7 +199,7 @@ export function createApi({ store, vault, scryfall, session, translator, project
           printingUrls.printing_image_url_back = '/api/image?' + params;
         }
       }
-      return { ...c, printings, ...printingUrls, card_id: card?.id || null, zh_name,
+      return { ...c, printings, binder_entries, ...printingUrls, card_id: card?.id || null, zh_name,
         cmc: card?.cmc ?? parseManaValue(c.mana_cost, c.note_section_label === '地牌'),
         type_line: face?.type_line || c.primary_category, image_url_en: face?.image_url_en || null,
         image_url_zh: face?.image_url_zh || null, separate_images: Boolean(card?.separate_images),

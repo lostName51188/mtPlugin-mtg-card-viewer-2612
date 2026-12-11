@@ -108,10 +108,32 @@ def attach_slot_printings(conn, cards):
     return cards
 
 
+def attach_slot_binder_entries(conn, cards):
+    unowned_names = sorted({row["en_name"] for row in cards if row["physical_status"] == "unowned"})
+    by_name = {}
+    for start in range(0, len(unowned_names), 500):
+        batch = unowned_names[start:start + 500]
+        placeholders = ",".join("?" * len(batch))
+        entries = rows(conn, f"""SELECT e.entry_id, e.en_name, e.binder_id, b.name AS binder_name,
+            e.page, e.pocket, e.qty, e.set_code, e.collector_number, e.lang, e.finish
+            FROM binder_entries e LEFT JOIN binders b USING(binder_id)
+            WHERE e.en_name IN ({placeholders})
+            ORDER BY e.binder_id IS NULL, b.sort_order, b.binder_id, e.page, e.pocket, e.slot_order, e.entry_id""",
+            tuple(batch))
+        for entry in entries:
+            by_name.setdefault(entry["en_name"], []).append(
+                {k: v for k, v in entry.items() if k != "en_name"})
+    for row in cards:
+        row["binder_entries"] = ([dict(entry) for entry in by_name.get(row["en_name"], ())]
+                                 if row["physical_status"] == "unowned" else [])
+    return cards
+
+
 def slots(conn, did):
     cards = rows(conn, "SELECT dc.*, c.primary_category,c.zh_name,c.mana_cost,c.color_identity,c.is_game_changer,c.is_mdfc,c.is_saga,c.is_enchantment "
                 "FROM deck_cards dc JOIN cards c USING(en_name) WHERE deck_id=? ORDER BY dc.rowid", (did,))
-    return attach_slot_printings(conn, cards)
+    attach_slot_printings(conn, cards)
+    return attach_slot_binder_entries(conn, cards)
 
 
 def deck_diff(conn, did, file, other, paths):

@@ -7,7 +7,7 @@ const el = (tag, text = '', cls = '') => {
   return node;
 };
 const badge = (text, cls = '') => el('span', text, 'badge ' + cls);
-const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', unowned:'未持有', untracked:'牌友' };
+const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', in_binder:'在牌册中', unowned:'未持有', untracked:'牌友' };
 const host = window.__MTG_HOST__ || {};
 const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
 const meta = name => document.querySelector('meta[name="' + name + '"]')?.content || '';
@@ -149,6 +149,7 @@ function assets() {
     box.append(area);
   }
   const join = values => values.filter(Boolean).join(' · ');
+  const hasBinderStock = (vault.binder_entries || []).length > 0 || (vault.binder_items || []).some(row => row.qty >= 1);
   const deck = r => {
     const node = el('p', '', 'asset');
     const label = join([String(r.deck_id ?? ''), r.deck_title || r.deck_short_name]);
@@ -156,7 +157,8 @@ function assets() {
     node.append(el('span', (label ? ' · ' : '') + join([r.deck_author,
       r.role === 'commander' ? '指挥官' : '主牌', r.qty + ' 张',
       r.physical_status === 'unowned' ? '' : r.collector_number, r.note])));
-    node.append(badge(states[r.physical_status] || r.physical_status, r.physical_status));
+    const status = r.physical_status === 'unowned' && hasBinderStock ? 'in_binder' : r.physical_status;
+    node.append(badge(states[status] || status, status === 'in_binder' ? 'in-binder' : status));
     return node;
   };
   group('我的套牌', vault.own_deck_cards, r => r.physical_status === 'unowned' ? deck(r) : showPrintings(deck(r), r.printings, r.qty), true);

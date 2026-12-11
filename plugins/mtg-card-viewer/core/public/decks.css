@@ -82,6 +82,12 @@ ul:empty,p:empty { display:none }
   .list-card:hover .preview,.list-card:focus-visible .preview { display:block; position:absolute; pointer-events:none; bottom:95%; right:0; width:150px; border-radius:9px; z-index:2; box-shadow:0 6px 22px var(--dv-shadow) }
 }
 .badge.unowned { color:var(--dv-muted); border:1px dashed currentColor }
+.badge.in-binder { color:var(--dv-accent); border:1px solid currentColor; background:var(--dv-tint) }
+.tile .badge { align-self:flex-start; margin-inline:4px }
+.list-card:has(.badge) .meta { grid-column:2 / -1 }
+.binder-loc { display:inline-block; margin-inline-start:.4em; padding:0 .4em; border-radius:.3em; background:var(--dv-tint); color:var(--dv-accent); font-weight:600 }
+.binder-loc.solo { margin-inline-start:0 }
+.tile .binder-loc { display:block; width:fit-content; margin-inline-start:0; margin-top:2px }
 .badge { display:inline-block; padding:2px 8px; border-radius:20px; background:var(--dv-tint); color:var(--dv-accent); font-size:.8rem; font-weight:650; margin-right:4px }
 dialog { background:var(--dv-panel); color:var(--dv-ink); border:1px solid var(--dv-line); border-radius:16px; padding:0; box-shadow:0 16px 70px var(--dv-shadow) }
 dialog::backdrop { background:#071613bb }

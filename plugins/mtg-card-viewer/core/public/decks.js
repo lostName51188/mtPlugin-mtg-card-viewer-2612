@@ -7,7 +7,32 @@ const el = (tag, text = '', cls = '') => {
   return node;
 };
 const badge = (text, cls = '') => el('span', text, 'badge ' + cls);
-const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', unowned:'未持有', untracked:'牌友' };
+const states = { genuine:'正版', proxy:'代牌', in_transit:'在途', in_binder:'在牌册中', unowned:'未持有', untracked:'牌友' };
+const isInBinder = c => c.physical_status === 'unowned' && Array.isArray(c.binder_entries) && c.binder_entries.length > 0;
+const displayStatus = c => isInBinder(c) ? 'in_binder' : c.physical_status;
+function binderLocationGroups(entries = []) {
+  const map = new Map();
+  for (const e of entries) {
+    const label = e.binder_id
+      ? (e.binder_name || e.binder_id) + (e.page != null && e.pocket != null ? ' P' + e.page + '-#' + e.pocket : '')
+      : '未入册牌仓';
+    const key = (e.binder_id || 'pool') + ':' + (e.page ?? '') + ':' + (e.pocket ?? '');
+    const row = map.get(key) || { label, binder_name: e.binder_name || '', qty: 0 };
+    row.qty += e.qty || 0;
+    map.set(key, row);
+  }
+  return [...map.values()];
+}
+function formatBinderLocations(entries = [], slotQty = 1) {
+  const groups = binderLocationGroups(entries);
+  if (!groups.length) return { text: '', full: '' };
+  const total = groups.reduce((sum, g) => sum + g.qty, 0);
+  const showQty = groups.length > 1 || (slotQty > 1 && total !== slotQty);
+  const parts = groups.map(g => g.label + (showQty || g.qty > 1 ? ' ×' + g.qty : ''));
+  const full = parts.join(' · ');
+  const text = parts.length > 2 ? parts.slice(0, 2).join(' · ') + ' 等 ' + parts.length + ' 处' : full;
+  return { text, full };
+}
 const host = window.__MTG_HOST__ || {};
 const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
 const meta = name => document.querySelector('meta[name="' + name + '"]')?.content || '';
@@ -92,20 +117,23 @@ function pumpImages() {
 }
 function matches(c) {
   const search = $('search').value.trim().toLowerCase(), color = $('color').value;
+  const status = displayStatus(c);
   if (search && ![c.en_name,c.zh_name,c.collector_number,
-    ...(c.printings || []).flatMap(p => [p.set_code,p.collector_number,p.lang,p.finish,printingLabel(p)])].some(s => s?.toLowerCase().includes(search))) return false;
+    ...(c.printings || []).flatMap(p => [p.set_code,p.collector_number,p.lang,p.finish,printingLabel(p)]),
+    ...(status === 'in_binder' ? binderLocationGroups(c.binder_entries).flatMap(g => [g.binder_name, g.label]) : [])]
+    .some(s => s?.toLowerCase().includes(search))) return false;
   if ($('category').value && c.note_section_label !== $('category').value) return false;
-  if ($('physical').value && c.physical_status !== $('physical').value) return false;
+  if ($('physical').value && status !== $('physical').value) return false;
   if (color && !c.color_identity?.includes(color)) return false;
   if (manaFilter && (c.note_section_label === '地牌' || bucket(c) !== manaFilter)) return false;
-  return filter === 'all' || (filter === 'gc' ? c.is_game_changer : c.physical_status === filter);
+  return filter === 'all' || (filter === 'gc' ? c.is_game_changer : status === filter);
 }
 function grouped(cards, group) {
   const sections = new Map();
   const order = { category:categories, mana:buckets, state:Object.values(states), flat:['卡表'] }[group];
   for (const key of order) sections.set(key, []);
   for (const c of cards) {
-    const key = { category:c.note_section_label, mana:bucket(c), state:states[c.physical_status], flat:'卡表' }[group];
+    const key = { category:c.note_section_label, mana:bucket(c), state:states[displayStatus(c)], flat:'卡表' }[group];
     if (!sections.has(key)) sections.set(key, []);
     sections.get(key).push(c);
   }
@@ -115,9 +143,12 @@ function cardButton(c) {
   const visual = modeView === 'visual';
   const b = el('button', '', visual ? 'tile' : 'list-card');
   b.onclick = () => openCard(c.en_name, false, c);
-  const planned = c.physical_status === 'unowned';
-  const tags = [planned ? '' : states[c.physical_status], c.is_game_changer ? 'GC' : '',
-    planned ? '' : c.collector_number, c.note].filter(Boolean);
+  const status = displayStatus(c);
+  const planned = status === 'unowned';
+  const inBinder = status === 'in_binder';
+  const unallocated = planned || inBinder;
+  const tags = [unallocated ? '' : states[status], c.is_game_changer ? 'GC' : '',
+    unallocated ? '' : c.collector_number, c.note].filter(Boolean);
   const printings = c.printings || [];
   const picture = visual ? el('span', '', 'picture') : b;
   const preferred = c.printing_image_url || c.image_url_en;
@@ -144,7 +175,17 @@ function cardButton(c) {
   b.append(el('span', c.zh_name ? c.en_name : '', 'en'));
   if (visual) tags.unshift(c.qty + '×', c.mana_cost);
   if (planned) b.append(badge(states.unowned, 'unowned'));
-  const meta = el('span', tags.filter(Boolean).join(' · '), 'meta');
+  if (inBinder) b.append(badge(states.in_binder, 'in-binder'));
+  const tagText = tags.filter(Boolean).join(' · ');
+  const meta = el('span', tagText, 'meta');
+  if (inBinder) {
+    const loc = formatBinderLocations(c.binder_entries, c.qty);
+    if (loc.text) {
+      const node = el('span', loc.text, tagText ? 'binder-loc' : 'binder-loc solo');
+      if (loc.full !== loc.text) node.title = loc.full;
+      meta.append(node);
+    }
+  }
   if (printings.length) meta.append(el('span', printingLabel(printings[0]) +
     (printings.length > 1 ? ' +' + (printings.length - 1) : ''), 'printing-badge'));
   b.append(meta);
@@ -201,6 +242,7 @@ function drawOverview() {
   const metrics = [['总张数',s.total_cards],['地牌（含 MDFC）',s.land_count],['GC',s.gc_count]];
   if (d.is_owner_deck) {
     metrics.push(['代牌',s.proxy_count],['在途',s.in_transit_count]);
+    if (s.in_binder_count > 0) metrics.push(['在牌册中',s.in_binder_count]);
     if (s.unowned_count > 0) metrics.push(['未持有',s.unowned_count]);
   }
   $('numbers').replaceChildren(...metrics.map(([key,value]) => {
@@ -576,6 +618,7 @@ function assets() {
     box.append(area);
   }
   const join = values => values.filter(Boolean).join(' · ');
+  const hasBinderStock = (vault.binder_entries || []).length > 0 || (vault.binder_items || []).some(row => row.qty >= 1);
   const deck = r => {
     const node = el('p', '', 'asset');
     const label = join([String(r.deck_id ?? ''), r.deck_title || r.deck_short_name]);
@@ -583,7 +626,8 @@ function assets() {
     node.append(el('span', (label ? ' · ' : '') + join([r.deck_author,
       r.role === 'commander' ? '指挥官' : '主牌', r.qty + ' 张',
       r.physical_status === 'unowned' ? '' : r.collector_number, r.note])));
-    node.append(badge(states[r.physical_status] || r.physical_status, r.physical_status));
+    const status = r.physical_status === 'unowned' && hasBinderStock ? 'in_binder' : r.physical_status;
+    node.append(badge(states[status] || status, status === 'in_binder' ? 'in-binder' : status));
     return node;
   };
   group('我的套牌', vault.own_deck_cards, r => r.physical_status === 'unowned' ? deck(r) : showPrintings(deck(r), r.printings, r.qty), true);
@@ -1019,6 +1063,10 @@ async function subscribe() {
       while ((end = buffer.indexOf('\n\n')) >= 0) {
         const lines = buffer.slice(0,end).split('\n');
         buffer = buffer.slice(end+2);
+        if (lines.includes('event: binder_updated')) {
+          if (data?.deck?.deck_id && !modal.open) void selectDeck(data.deck.deck_id);
+          continue;
+        }
         if (!lines.includes('event: deck_focus')) continue;
         const dataLine = lines.find(line => line.startsWith('data:'));
         const focus = dataLine && JSON.parse(dataLine.slice(5));

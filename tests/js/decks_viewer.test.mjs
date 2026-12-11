@@ -670,3 +670,98 @@ test('单个主将或牌张缓存不可读时，/api/decks 与 /api/deck 回退�
   assert.equal(deckRes.cards[0].zh_name, '旧主将译名');
   assert.equal(deckRes.cards[1].zh_name, '缓存译名');
 });
+
+test('未纳入套牌但在牌册中的牌展示为在牌册中与位置，支持统计、筛选、分组、搜索与弹窗一致', async () => {
+  const binderCards = [
+    slot('InBinderOne', '神器', 1, {
+      physical_status: 'unowned', collector_number: 'OLD 99', note: '待换入',
+      binder_entries: [{ entry_id: 'be_1', binder_id: 'bd_1', binder_name: '主牌册', page: 2, pocket: 4, qty: 1 }],
+    }),
+    slot('InPoolCard', '生物', 2, {
+      physical_status: 'unowned',
+      binder_entries: [{ entry_id: 'be_2', binder_id: null, binder_name: null, page: null, pocket: null, qty: 1 }],
+    }),
+    slot('MultiLocCard', '结界', 3, {
+      physical_status: 'unowned',
+      binder_entries: [
+        { entry_id: 'be_3', binder_id: 'bd_1', binder_name: '主牌册', page: 1, pocket: 1, qty: 1 },
+        { entry_id: 'be_4', binder_id: 'bd_1', binder_name: '主牌册', page: 1, pocket: 1, qty: 1 },
+        { entry_id: 'be_5', binder_id: 'bd_2', binder_name: '备牌册', page: 3, pocket: 2, qty: 1 },
+        { entry_id: 'be_6', binder_id: null, binder_name: null, page: null, pocket: null, qty: 1 },
+      ],
+    }),
+    slot('TrulyUnowned', '地牌', 0, { qty: 2, physical_status: 'unowned', binder_entries: [] }),
+    slot('OwnedInDeck', '神器', 2, { physical_status: 'genuine', binder_entries: [] }),
+  ];
+
+  // Verify API handler passes through binder_entries and separates stats counts.
+  const store = { metaByName: new Map(), readCard: () => null };
+  const vault = { repoDir: '', getDeck: async () => ({ vault_initialized: true, deck, cards: binderCards }) };
+  const scryfall = { fresh: () => true, async prefetchCollection() {} };
+  const apiDeck = await createApi({ store, vault, scryfall }).routes.get('GET /api/deck')({ id: '01' });
+  assert.equal(apiDeck.stats.in_binder_count, 3);
+  assert.equal(apiDeck.stats.unowned_count, 2);
+  assert.equal(apiDeck.cards[0].binder_entries[0].binder_name, '主牌册');
+
+  const { context, get, filters, pending } = await startPanel({ deck, cards: binderCards, stats: apiDeck.stats, tactics: [] });
+  const numbers = Object.fromEntries(get('numbers').children.map(row => [row.children[0].textContent, row.children[1].textContent]));
+  assert.equal(numbers['在牌册中'], 3);
+  assert.equal(numbers['未持有'], 2);
+
+  // Quick filter: 仅在牌册中 vs 仅未持有.
+  const inBinderBtn = filters.find(b => b.dataset.filter === 'in_binder');
+  const unownedBtn = filters.find(b => b.dataset.filter === 'unowned');
+  assert.equal(inBinderBtn.textContent, '仅在牌册中');
+  inBinderBtn.onclick();
+  assert.equal(get('shown').textContent, '3 张');
+
+  get('group').value = 'state'; get('group').onchange();
+  for (const mode of ['text', 'visual']) {
+    get(mode).onclick();
+    const [group] = get('groups').children;
+    assert.equal(group.children[0].textContent, '在牌册中');
+    assert.ok(!group.querySelector('.unowned'));
+    const cardsInGroup = group.children[1].children;
+    assert.equal(cardsInGroup.length, 3);
+    assert.equal(cardsInGroup[0].querySelector('.in-binder').textContent, '在牌册中');
+    assert.equal(cardsInGroup[0].querySelector('.binder-loc').textContent, '主牌册 P2-#4');
+    assert.match(cardsInGroup[0].querySelector('.meta').textContent, /待换入/);
+    assert.doesNotMatch(cardsInGroup[0].querySelector('.meta').textContent, /OLD 99/);
+    assert.equal(cardsInGroup[1].querySelector('.binder-loc').textContent, '未入册牌仓');
+    const multiLoc = cardsInGroup[2].querySelector('.binder-loc');
+    assert.equal(multiLoc.textContent, '主牌册 P1-#1 ×2 · 备牌册 P3-#2 ×1 等 3 处');
+    assert.equal(multiLoc.title, '主牌册 P1-#1 ×2 · 备牌册 P3-#2 ×1 · 未入册牌仓 ×1');
+  }
+
+  // Only truly unowned cards match 仅未持有.
+  unownedBtn.onclick();
+  assert.equal(get('shown').textContent, '2 张');
+  assert.equal(get('groups').children[0].children[0].textContent, '未持有');
+
+  // Physical select dropdown & binder name search.
+  get('clear').onclick();
+  get('physical').value = 'in_binder'; get('physical').onchange();
+  assert.equal(get('shown').textContent, '3 张');
+  get('clear').onclick();
+  get('search').value = '主牌册'; get('search').oninput();
+  assert.equal(get('shown').textContent, '2 张');
+
+  // Card detail modal shows 在牌册中 instead of 未持有 when card is in binder_entries.
+  const opening = context.openCard('InBinderOne', false, binderCards[0]);
+  await wait();
+  pending[0](reply({
+    card: { id, en_name: 'InBinderOne', faces: [{ name: 'InBinderOne', oracle_text: 'Test.' }] },
+    vault: {
+      found: true, owned: true,
+      own_deck_cards: [{ deck_id: '01', deck_title: '测试套牌', physical_status: 'unowned', qty: 1, note: '待换入' }],
+      friend_deck_cards: [],
+      binder_items: [{ qty: 1, bucket: '神器', qty_verified: 1, printings: [] }],
+      binder_entries: [{ entry_id: 'be_1', binder_id: 'bd_1', binder_name: '主牌册', page: 2, pocket: 4, qty: 1 }],
+      idle_proxies: [], in_transit_items: [], precon_maybe_items: [],
+    },
+  }));
+  await opening;
+  const ownDeckRow = get('assets').children[0].children[1];
+  assert.equal(ownDeckRow.children.at(-1).textContent, '在牌册中');
+  assert.equal(ownDeckRow.children.at(-1).className, 'badge in-binder');
+});
