@@ -53,6 +53,7 @@
 | 宿主接入 | 嵌入面板可使用宿主查询服务，并将当前套牌交给浏览器打开。 |
 | Rev 2 修订 | MCP 将一位数字补齐到两位，将字母转为小写，再按规范 ID 去重、生成链接并聚焦套牌。 |
 | D2 建册恢复修订 | 建册检查递归识别投影目录中的文件，恢复保留所有目录。 |
+| 引擎读库链路复审 | 共享锁内直读并使用单一读事务。缺锁时复制读取。提交后保留成功回执，迁移恢复时整组移开主库和日志。 |
 
 本人套牌取得在途牌时，按订单 ID 顺序认领同牌名、未绑定的有效订单。部分认领保留原单余量，已绑定同套牌的订单合并数量，只有缺口增加全库在途总量。
 
@@ -74,17 +75,17 @@
 
 ## SQLite 读写与日志模式
 
-新库使用 SQLite 默认的 `DELETE` 日志模式。写入和迁移提交后执行 checkpoint，再尝试将旧库切回 `DELETE`。已有连接妨碍 checkpoint 或模式切换时，已提交的写入照常返回成功，回执附 `WAL_NOT_CHECKPOINTED`。显式执行 `checkpoint` 会重试这两步，`DELETE` 库直接返回成功。
+新库使用 SQLite 默认的 `DELETE` 日志模式。写入和迁移提交后执行 checkpoint，再尝试将旧库切回 `DELETE`。这两步未完成时，已提交的操作照常返回成功和原事务号，回执附 `WAL_NOT_CHECKPOINTED`。如有异常，`data.checkpoint_error` 记录底层错误。显式执行 `checkpoint` 会恢复主库热日志，必要时重试 checkpoint 和模式切换。
 
-读命令使用共享文件锁。主库文件头两个版本字节均为 `1`，且主库旁没有 `-wal` 或 `-journal` 时，以只读和 `query_only` 模式直接打开主库。其他情况将主库与存在的 `-wal`、`-journal` 复制到临时目录。带 `-journal` 的副本先由 SQLite 恢复热日志，再设为 `query_only`。旧 WAL 库读取期间可能产生的 `-shm` 也留在临时目录。
+读命令取得共享文件锁后，检查主库文件头的两个版本字节是否均为 `1`，并确认主库旁没有 `-wal` 或 `-journal`。满足这两个条件才以只读和 `query_only` 模式直接打开主库，并立即开启贯穿整条命令的读事务。其他情况将主库与存在的 `-wal`、`-journal` 复制到临时目录。带 `-journal` 的副本先由 SQLite 恢复热日志，再设为 `query_only`。旧 WAL 库读取期间可能产生的 `-shm` 也留在临时目录。
 
-只读命令遇到缺失的 `.lock` 时不会创建它。首次写入若在读命令开始后创建了锁文件，读命令可在打开主库前补拿共享锁。若慢路复制期间出现锁文件，读命令拿到共享锁后重做复制。快路由 SQLite 的文件锁保证读取一致性。
+只读命令遇到缺失的 `.lock` 时不会创建它。若首次写入在打开主库前创建了锁文件，读命令可补拿共享锁并在锁内检查快路条件。若慢路复制期间出现锁文件，读命令拿到共享锁后重做复制。牌册库只允许经本引擎写入，绕过引擎直接写库的程序不在一致性保证之内。
 
 引擎的 `viewer snapshot` 在同一读连接中返回 `cards` 与 `decks`。`cards` 沿用面板字典的牌名顺序、GC 标记和持有提示规则，包含未持有槽位。`decks` 与 `deck list` 输出一致。
 
 ## 灾备与撤销分工
 
-- **跨机器与完整灾备**：将 `.mtg-vault.json`、`.mtg-vault/vault.sqlite3`、`vault/` 与套牌 `.txt` 提交进项目的 Git 仓库。写入前先 `git pull`。提交前，只有收到 `WAL_NOT_CHECKPOINTED` 时才运行 `checkpoint`。Git 忽略 `.mtg-vault/` 下的 `*.lock`、`*-wal`、`*-shm` 和 `*-journal`。
+- **跨机器与完整灾备**：将 `.mtg-vault.json`、`.mtg-vault/vault.sqlite3`、`vault/` 与套牌 `.txt` 提交进项目的 Git 仓库。写入前先 `git pull`。Git 忽略 `.mtg-vault/` 下的 `*.lock`、`*-wal`、`*-shm` 和 `*-journal`。提交或拷贝 `vault.sqlite3` 前，确认旁边没有 `-journal` 或 `-wal`。发现日志或收到 `WAL_NOT_CHECKPOINTED` 时，运行 `checkpoint` 并确认日志已消失。`status` 可先从临时副本回读恢复结果。
 - **本机误操作撤销**：使用 `backup list` 与 `rollback <backup_id> --sync` 从 `.mtg-vault/backups/` 还原。
 
 首次建册在数据库发布前中断时，重跑 `init` 会在确认事务归属后回滚投影和配置文件，清理已登记的临时文件，并保留所有目录。确认项目可以重试后移除 `pending`。建册检查递归查找 `vault/` 和实际投影目录中的文件，只有空目录及空子目录时允许建册。
@@ -113,10 +114,11 @@
 
 需要手工退回迁移前的项目时，使用同一次迁移回执及其中的备份路径，在项目根目录依序操作。
 
-1. 关闭该项目的看牌面板，停止所有访问牌库的命令，等进程退出。
-2. 删除主库旁的 `.mtg-vault/vault.sqlite3-wal` 和 `.mtg-vault/vault.sqlite3-shm`（如存在）。
-3. 计算 `.mtg-vault/migrations/pre-v4-<ts>.sqlite3` 的 SHA-256，与回执的 `backup_sha256` 逐字核对。一致后，将这份备份复制到 `.mtg-vault/vault.sqlite3` 并覆盖主库。
-4. 将同一时间戳的 `.mtg-vault/migrations/pre-v4-<ts>.mtg-vault.json` 复制回项目根目录的 `.mtg-vault.json`。若 `restore_steps` 还列出投影副本，把每份副本复制回指定位置。运行 `sync --check` 和 `audit --check-projections` 核对恢复结果。
+1. 停止所有使用该项目牌库的程序，等进程退出。
+2. 将现有主库 `.mtg-vault/vault.sqlite3` 及其 `-journal`、`-wal`、`-shm`（如存在）一起移到别处保存。
+3. 计算回执中 `backup_path` 所指备份的 SHA-256，与 `backup_sha256` 逐字核对。一致后，将这份备份复制到 `.mtg-vault/vault.sqlite3`。
+4. 按 `restore_steps` 复制同批配置备份到项目根目录的 `.mtg-vault.json`，并把列出的投影副本复制回指定位置。
+5. 运行 `schema status` 并核对迁移前的 schema 版本。对恢复后的主库运行 `PRAGMA integrity_check`，确认返回 `ok`。运行 `sync --check` 和 `audit --check-projections` 核对投影。
 
 重跑提示已迁移或已修复配置时，若有迁移前备份，回执列出时间戳最新的备份路径、可读取时的 SHA-256，以及同批配置和投影副本的恢复步骤。
 

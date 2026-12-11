@@ -325,7 +325,7 @@ def set_meta(conn, key, value):
                  (key, value))
 
 
-_delayed_read_locks = ContextVar("delayed_read_locks", default={})
+_read_locks = ContextVar("read_locks", default={})
 
 
 @contextmanager
@@ -350,8 +350,7 @@ def lock(paths, write):
     guard_location(path)
     if write:
         path.parent.mkdir(parents=True, exist_ok=True)
-    if write or path.is_symlink() or path.exists():
-        with _file_lock(path, write):
+        with _file_lock(path, write=True):
             yield
         return
     with ExitStack() as stack:
@@ -359,23 +358,23 @@ def lock(paths, write):
 
         def acquire():
             nonlocal acquired
-            if acquired or not (path.is_symlink() or path.exists()):
-                return False
-            stack.enter_context(_file_lock(path, write=False))
-            acquired = True
-            return True
+            if not acquired and (path.is_symlink() or path.exists()):
+                stack.enter_context(_file_lock(path, write=False))
+                acquired = True
+            return acquired
 
-        token = _delayed_read_locks.set({**_delayed_read_locks.get(), path: acquire})
+        acquire()
+        token = _read_locks.set({**_read_locks.get(), path: acquire})
         try:
             yield
         finally:
-            _delayed_read_locks.reset(token)
+            _read_locks.reset(token)
 
 
 def ensure_read_lock(paths):
-    """Return true if this call acquires the shared lock for the current read."""
+    """Acquire the shared lock if available. Return whether the reader holds it."""
     path = paths.db.with_name(paths.db.name + ".lock")
-    acquire = _delayed_read_locks.get().get(path)
+    acquire = _read_locks.get().get(path)
     return acquire() if acquire else False
 
 
@@ -388,12 +387,14 @@ def connect(database):
     return conn
 
 
-def switch_to_delete(conn) -> bool:
+def switch_to_delete(conn, *, raise_on_error=False) -> bool:
     try:
         if conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete":
             return True
         return conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
     except sqlite3.OperationalError:
+        if raise_on_error:
+            raise
         return False
 
 
@@ -707,12 +708,14 @@ def _copy_read_database(source, dest, sidecars):
 
 
 def raw_read_connection(p, tmp):
-    ensure_read_lock(p)
+    locked = ensure_read_lock(p)
     wal = Path(str(p.db) + "-wal")
     journal = Path(str(p.db) + "-journal")
-    with p.db.open("rb") as handle:
-        handle.seek(18)
-        header_modes = handle.read(2)
+    header_modes = None
+    if locked:
+        with p.db.open("rb") as handle:
+            handle.seek(18)
+            header_modes = handle.read(2)
     recover_journal = False
     path = p.db
     if header_modes != b"\x01\x01" or wal.exists() or journal.exists():
@@ -722,12 +725,14 @@ def raw_read_connection(p, tmp):
         sidecars = ((wal, Path(str(path) + "-wal")), (journal, copy_journal))
         Path(str(path) + "-shm").unlink(missing_ok=True)
         _copy_read_database(p.db, path, sidecars)
-        if ensure_read_lock(p):
+        if not locked and ensure_read_lock(p):
             # The first writer may have modified the files during the first copy.
             _copy_read_database(p.db, path, sidecars)
         recover_journal = copy_journal.exists()
     conn = connect(path.as_uri() + ("" if recover_journal else "?mode=ro"))
     try:
+        if path == p.db:
+            conn.execute("BEGIN")
         if recover_journal:
             conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
         conn.execute("PRAGMA query_only=ON")

@@ -167,8 +167,9 @@ def backup(source, p):
 
 
 def backup_receipt(p, path, sha):
-    instructions = ["停止使用项目牌库的面板与命令。",
-                    f"清除 {p.db}-wal 与 {p.db}-shm（如存在）。"]
+    instructions = ["停止所有使用项目牌库的程序，等进程退出。",
+                    f"将现有主库 {p.db} 及 {p.db}-journal、{p.db}-wal、{p.db}-shm"
+                    "（如存在）一起移到别处保存。"]
     receipt = dict(backup_path=str(path), restore_steps=instructions)
     if sha is not None:
         receipt["backup_sha256"] = sha
@@ -179,6 +180,8 @@ def backup_receipt(p, path, sha):
     saved_config = path.with_suffix(".mtg-vault.json")
     if saved_config.is_file():
         instructions.append(f"将 {saved_config} 复制至 {p.repo / CONFIG_NAME}。")
+    instructions.append(f"回读 {p.db} 的 schema 版本并与迁移前版本核对，"
+                        "运行 PRAGMA integrity_check，确认返回 ok。")
     return receipt
 
 
@@ -228,14 +231,18 @@ def save_pending(pending, conn, p, tx, changes):
 
 
 def checkpoint(conn, pending, result):
-    checkpointed = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
-    delete_mode = db.switch_to_delete(conn)
-    if checkpointed:
-        pending.unlink()
-    if not (checkpointed and delete_mode):
-        warnings = result.setdefault("warnings", [])
-        if "WAL_NOT_CHECKPOINTED" not in warnings:
-            warnings.append("WAL_NOT_CHECKPOINTED")
+    try:
+        checkpointed = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        delete_mode = db.switch_to_delete(conn, raise_on_error=True)
+        if checkpointed:
+            pending.unlink()
+        if checkpointed and delete_mode:
+            return
+    except (sqlite3.Error, OSError) as exc:
+        result["checkpoint_error"] = str(exc)
+    warnings = result.setdefault("warnings", [])
+    if "WAL_NOT_CHECKPOINTED" not in warnings:
+        warnings.append("WAL_NOT_CHECKPOINTED")
 
 
 def recover_pending(pending, conn, p, result):
