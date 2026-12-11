@@ -765,3 +765,50 @@ test('未纳入套牌但在牌册中的牌展示为在牌册中与位置，支�
   assert.equal(ownDeckRow.children.at(-1).textContent, '在牌册中');
   assert.equal(ownDeckRow.children.at(-1).className, 'badge in-binder');
 });
+
+test('弹窗打开期间收到 binder_updated 事件延后至关闭弹窗后刷新套牌，未开弹窗时立即刷新', async () => {
+  const encoder = new TextEncoder();
+  const waiters = [];
+  const pushEvent = text => {
+    const chunk = encoder.encode(text);
+    const next = waiters.shift();
+    if (next) next({ done: false, value: chunk });
+  };
+  let detailCards = [slot('CardA', '神器', 1, { physical_status: 'unowned', binder_entries: [] })];
+  const { context, get, calls } = await startPanel(null, {
+    deckDetail: () => ({ deck, cards: detailCards, stats: deckStats(detailCards), tactics: [] }),
+    events: () => ({
+      ok: true,
+      body: { getReader: () => ({ read: () => new Promise(resolve => waiters.push(resolve)) }) },
+    }),
+  });
+  const deckCalls = () => calls.filter(u => u.pathname === '/api/deck').length;
+  assert.equal(deckCalls(), 1);
+  assert.equal(get('groups').children[0].querySelector('.unowned').textContent, '未持有');
+
+  // Open modal, then simulate binder_updated while modal is open: must NOT reload until modal closes.
+  void context.openCard('CardA', false, detailCards[0]);
+  await wait();
+  assert.equal(get('card-modal').open, true);
+  detailCards = [slot('CardA', '神器', 1, {
+    physical_status: 'unowned',
+    binder_entries: [{ entry_id: 'be_1', binder_id: 'bd_1', binder_name: '新牌册', page: 1, pocket: 3, qty: 1 }],
+  })];
+  pushEvent('event: binder_updated\ndata: {"revision":"a"}\n\n');
+  await wait();
+  assert.equal(deckCalls(), 1);
+
+  // Close modal -> deferred binder refresh fires and updates badge + location.
+  get('dismiss').onclick();
+  await wait();
+  assert.equal(deckCalls(), 2);
+  assert.equal(get('groups').children[0].querySelector('.in-binder').textContent, '在牌册中');
+  assert.equal(get('groups').children[0].querySelector('.binder-loc').textContent, '新牌册 P1-#3');
+
+  // When modal is closed, binder_updated refreshes immediately.
+  detailCards = [slot('CardA', '神器', 1, { physical_status: 'unowned', binder_entries: [] })];
+  pushEvent('event: binder_updated\ndata: {"revision":"b"}\n\n');
+  await wait();
+  assert.equal(deckCalls(), 3);
+  assert.equal(get('groups').children[0].querySelector('.unowned').textContent, '未持有');
+});

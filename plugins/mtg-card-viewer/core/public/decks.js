@@ -58,7 +58,7 @@ const buckets = ['0','1','2','3','4','5','6','7+'];
 const bucket = c => c.cmc >= 7 ? '7+' : String(Math.floor(c.cmc));
 const modal = $('card-modal');
 let decks = [], data, visible = [], modeView = 'visual', filter = 'all', manaFilter = '';
-let deckSeq = 0, listSeq = 0, timer, eventController, reconnect, hiddenPage = false;
+let deckSeq = 0, listSeq = 0, timer, eventController, reconnect, hiddenPage = false, pendingBinderRefresh = false;
 let selected = '', card, vault, face = 0, artLang = 'en', mode = 'zh', modalSeq = 0;
 try { modeView = localStorage.getItem('deck-viewer-mode') === 'text' ? 'text' : 'visual'; } catch {}
 const pressed = (b, value) => b.setAttribute('aria-pressed', String(value));
@@ -500,6 +500,7 @@ function enrich(seq, result, attempt = 0) {
 }
 async function selectDeck(id) {
   const seq = ++deckSeq;
+  pendingBinderRefresh = false;
   clearTimeout(timer);
   if (modal.open) modal.close();
   const changed = id !== data?.deck.deck_id;
@@ -520,6 +521,7 @@ async function selectDeck(id) {
 }
 async function switchToDeck(deckId) {
   const id = String(deckId);
+  if (String(data?.deck?.deck_id ?? '') !== id) pendingBinderRefresh = false;
   modal.close();
   if (String(data?.deck?.deck_id ?? '') === id) return;
   if (decks.some(d => String(d.deck_id) === id)) {
@@ -946,7 +948,14 @@ async function openCard(name, refresh = false, slot) {
 modal.onclose = () => {
   if (modal.open) return;
   syncSingleLink('');
-  ++modalSeq; resetRulings(); void displayArt(null); pumpImages();
+  ++modalSeq; resetRulings(); void displayArt(null);
+  if (pendingBinderRefresh && data?.deck?.deck_id && !hiddenPage && !singleton?.isDormant() && !connection.offline && !connection.conflict) {
+    pendingBinderRefresh = false;
+    void selectDeck(data.deck.deck_id);
+    return;
+  }
+  pendingBinderRefresh = false;
+  pumpImages();
 };
 modal.onclick = e => { if (e.target === modal) modal.close(); };
 $('previous').onclick = () => openCard(navigation[navigation.indexOf(selected)-1]);
@@ -1064,7 +1073,10 @@ async function subscribe() {
         const lines = buffer.slice(0,end).split('\n');
         buffer = buffer.slice(end+2);
         if (lines.includes('event: binder_updated')) {
-          if (data?.deck?.deck_id && !modal.open) void selectDeck(data.deck.deck_id);
+          if (data?.deck?.deck_id) {
+            if (modal.open) pendingBinderRefresh = true;
+            else void selectDeck(data.deck.deck_id);
+          }
           continue;
         }
         if (!lines.includes('event: deck_focus')) continue;
@@ -1124,7 +1136,7 @@ function start() {
   if (!connection.offline) void loadDecks();
 }
 function onSuspend() {
-  hiddenPage = true; ++deckSeq; ++listSeq; ++modalSeq;
+  hiddenPage = true; pendingBinderRefresh = false; ++deckSeq; ++listSeq; ++modalSeq;
   clearTimeout(timer); clearTimeout(reconnect); eventController?.abort(); clearImages();
   if (modal.open) modal.close();
   if ($('lightbox').open) $('lightbox').close();
