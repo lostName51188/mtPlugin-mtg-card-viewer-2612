@@ -467,7 +467,9 @@ for (const [trigger, code, event] of [
       const error = Object.assign(Error('private detail'), fields);
       if (${JSON.stringify(trigger)} === 'reject') Promise.reject(error);
       else setImmediate(() => { throw error; });
-    });`});
+    });
+    // Wait for the MCP reader to resume stdin before reading initialize.
+    process.stdin.pause();`});
   await client.init();
   const listening = await logged(env, 'http_listening');
   const token = await tokenFrom('http://127.0.0.1:' + listening.port);
