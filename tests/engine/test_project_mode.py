@@ -673,6 +673,15 @@ os._exit(0)
         self.assertTrue(pending.is_file())
         self.assertEqual(tree(self.repo), before)
 
+    def test_migration_retry_accepts_empty_deck_directory_missing_after_git_clone(self):
+        pending = self.interrupt_migration_at_commit("before", spill=True)
+        decks = self.repo / "vault" / "套牌"
+        if decks.is_dir() and not any(decks.iterdir()):
+            decks.rmdir()  # git clone drops empty directories
+        self.assertFalse(decks.exists())
+        self.call("schema", "migrate", "--apply")
+        self.assertFalse(pending.exists())
+
     def test_migration_rolls_back_ddl_and_files_on_commit_error(self):
         self.local_project()
         path = self.repo / CONFIG_NAME
