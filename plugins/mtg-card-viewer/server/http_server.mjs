@@ -107,27 +107,32 @@ export async function startHttp({ projectId, api, token = randomBytes(32).toStri
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Content-Type-Options': 'nosniff' });
       res.flushHeaders();
       server.streams.add(res);
-      const unsubscribe = api.onFocusChange(({ card, seq }) => {
-        res.write('event: focus\ndata: ' + JSON.stringify({ card, seq }) + '\n\n');
-      });
-      const unsubscribeDeck = api.onDeckFocusChange?.(focus => {
-        res.write('event: deck_focus\ndata: ' + JSON.stringify(focus) + '\n\n');
-      });
-      const unsubscribeBinder = api.onBinderFocusChange?.(focus => {
-        res.write('event: binder_focus\ndata: ' + JSON.stringify(focus) + '\n\n');
-      });
-      const unsubscribeUpdates = api.onBinderUpdate?.(({ revision }) => {
-        res.write('event: binder_updated\ndata: ' + JSON.stringify({ revision }) + '\n\n');
-      });
-      const heartbeat = setInterval(() => res.write(': ping\n\n'), 25000);
-      res.once('close', () => {
+      const unsubscribes = [];
+      let heartbeat;
+      const release = () => {
         clearInterval(heartbeat);
-        unsubscribe();
-        unsubscribeDeck?.();
-        unsubscribeBinder?.();
-        unsubscribeUpdates?.();
+        for (const unsubscribe of unsubscribes.splice(0)) unsubscribe?.();
         server.streams.delete(res);
-      });
+      };
+      res.once('close', release);
+      try {
+        unsubscribes.push(api.onFocusChange(({ card, seq }) => {
+          res.write('event: focus\ndata: ' + JSON.stringify({ card, seq }) + '\n\n');
+        }));
+        unsubscribes.push(api.onDeckFocusChange?.(focus => {
+          res.write('event: deck_focus\ndata: ' + JSON.stringify(focus) + '\n\n');
+        }));
+        unsubscribes.push(api.onBinderFocusChange?.(focus => {
+          res.write('event: binder_focus\ndata: ' + JSON.stringify(focus) + '\n\n');
+        }));
+        unsubscribes.push(api.onBinderUpdate?.(({ revision }) => {
+          res.write('event: binder_updated\ndata: ' + JSON.stringify({ revision }) + '\n\n');
+        }));
+        heartbeat = setInterval(() => res.write(': ping\n\n'), 25000);
+      } catch (error) {
+        release();
+        throw error;
+      }
       return;
     }
     const handler = api.routes.get(req.method + ' ' + path);
@@ -150,12 +155,26 @@ export async function startHttp({ projectId, api, token = randomBytes(32).toStri
       if (query.name) cooldown.set(query.name.trim().toLowerCase(), now + 10000);
     }
     const imageRequest = path === '/api/image' ? new AbortController() : null;
+    let imageTimeout, imageTimedOut = false, clientClosed = false;
     if (imageRequest) {
-      const timeout = setTimeout(() => imageRequest.abort(), 12000);
-      res.once('close', () => { clearTimeout(timeout); imageRequest.abort(); });
+      imageTimeout = setTimeout(() => { imageTimedOut = true; imageRequest.abort(); }, 12000);
+      res.once('close', () => { clearTimeout(imageTimeout); clientClosed = true; imageRequest.abort(); });
     }
-    const result = await handler(req.method === 'POST' ? await readBody(req, binderWrite ? binderBodyLimit : undefined) : query,
-      binderWrite ? { token: req.headers['x-viewer-token'] } : imageRequest?.signal, readiness);
+    let result;
+    try {
+      result = await handler(req.method === 'POST' ? await readBody(req, binderWrite ? binderBodyLimit : undefined) : query,
+        binderWrite ? { token: req.headers['x-viewer-token'] } : imageRequest?.signal, readiness);
+    } catch (error) {
+      clearTimeout(imageTimeout);
+      if (!imageRequest) throw error;
+      if (clientClosed || res.destroyed) return;
+      // downloadImage 内部另有 12 秒 AbortSignal.timeout，与这里的定时器存在竞态，两侧的超时都要认。
+      if (error?.name === 'TimeoutError' || (imageTimedOut && error?.name === 'AbortError')) {
+        throw Object.assign(new Error('卡图下载超时，请稍后重试'), { status: 504, code: 'IMAGE_TIMEOUT' });
+      }
+      throw error;
+    }
+    clearTimeout(imageTimeout);
     if (res.destroyed) return;
     // A first lookup can resolve an unknown name to a printing ID.
     if (expires && result?.card?.id) cooldown.set(result.card.id, expires);
@@ -165,6 +184,10 @@ export async function startHttp({ projectId, api, token = randomBytes(32).toStri
   }
   const server = new ViewerServer((req,res) => {
     handle(req,res).catch(error => {
+      if (res.destroyed || res.writableEnded || res.headersSent) {
+        if (!res.destroyed && !res.writableEnded) res.destroy();
+        return onError?.(error);
+      }
       if (error.status === 413) res.setHeader('Connection', 'close');
       res.writeHead(error.status || 500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: error.status ? error.message : '本地查牌服务读取失败',

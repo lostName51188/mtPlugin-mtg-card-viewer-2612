@@ -307,6 +307,44 @@ test('单卡刷新请求共用一次就绪检查，后续请求可重试', async
   assert.equal(attempts, 3);
 });
 
+test('SSE 订阅注册抛错时清理已注册句柄、移出活跃流并经 onError 上报', { timeout: 5000 }, async t => {
+  const projectId = 'aaaf';
+  const calls = [];
+  const errors = [];
+  const api = {
+    onFocusChange: () => { calls.push('focus'); return () => calls.push('focus:off'); },
+    onDeckFocusChange: () => { calls.push('deck'); throw new Error('订阅注册失败'); },
+  };
+  const http = await startHttp({ projectId, api, onError: error => errors.push(error) });
+  t.after(() => http.server.close());
+  const page = await (await fetch(http.baseUrl)).text();
+  const headers = { 'X-Viewer-Token': page.match(/name="viewer-token" content="([^"]+)"/)[1] };
+  const res = await fetch(http.baseUrl + '/api/events?project=' + projectId, { headers });
+  assert.equal(res.headers.get('content-type'), 'text/event-stream');
+  await res.text().catch(() => {});
+  assert.deepEqual(calls, ['focus', 'deck', 'focus:off']);
+  assert.equal(http.server.streams.size, 0);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /订阅注册失败/);
+});
+
+test('SSE 首个订阅注册抛错时不留句柄与活跃流', { timeout: 5000 }, async t => {
+  const projectId = 'aaag';
+  const calls = [];
+  const errors = [];
+  const api = { onFocusChange: () => { calls.push('focus'); throw new Error('首个订阅失败'); } };
+  const http = await startHttp({ projectId, api, onError: error => errors.push(error) });
+  t.after(() => http.server.close());
+  const page = await (await fetch(http.baseUrl)).text();
+  const headers = { 'X-Viewer-Token': page.match(/name="viewer-token" content="([^"]+)"/)[1] };
+  const res = await fetch(http.baseUrl + '/api/events?project=' + projectId, { headers });
+  await res.text().catch(() => {});
+  assert.deepEqual(calls, ['focus']);
+  assert.equal(http.server.streams.size, 0);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /首个订阅失败/);
+});
+
 test('所有牌库路由在读取或写入之前等待就绪，健康探活跳过刷新', async () => {
   const vault = {dictionary:[], checkInitialized:() => false};
   const waiting = Error('等候项目字典');
@@ -320,4 +358,65 @@ test('所有牌库路由在读取或写入之前等待就绪，健康探活跳�
     await assert.rejects(handler({}), error => error === waiting, route);
   }
   assert.equal(attempts, api.routes.size - 1);
+});
+
+test('/api/image 服务端 12 秒超时映射为 504，不改阈值', { timeout: 25000 }, async t => {
+  const errors = [];
+  const api = { routes: new Map([['GET /api/image', (query, signal) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  })]]) };
+  const http = await startHttp({ projectId: 'aaab', api, onError: error => errors.push(error) });
+  t.after(() => http.server.close());
+  const page = await (await fetch(http.baseUrl)).text();
+  const headers = { 'X-Viewer-Token': page.match(/name="viewer-token" content="([^"]+)"/)[1] };
+  const res = await fetch(http.baseUrl + '/api/image?id=1', { headers });
+  assert.equal(res.status, 504);
+  assert.deepEqual(await res.json(), { error: '卡图下载超时，请稍后重试', error_code: 'IMAGE_TIMEOUT' });
+  assert.equal(errors.length, 0);
+});
+
+test('/api/image 上游 downloadImage 内部 TimeoutError 同样映射为 504', async t => {
+  const api = { routes: new Map([['GET /api/image', () =>
+    Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))]]) };
+  const http = await startHttp({ projectId: 'aaac', api });
+  t.after(() => http.server.close());
+  const page = await (await fetch(http.baseUrl)).text();
+  const headers = { 'X-Viewer-Token': page.match(/name="viewer-token" content="([^"]+)"/)[1] };
+  const res = await fetch(http.baseUrl + '/api/image?id=1', { headers });
+  assert.equal(res.status, 504);
+  assert.deepEqual(await res.json(), { error: '卡图下载超时，请稍后重试', error_code: 'IMAGE_TIMEOUT' });
+});
+
+test('客户端提前断开时 /api/image 不写响应、不上报错误、进程存活', { timeout: 10000 }, async t => {
+  const errors = [];
+  let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const api = { routes: new Map([['GET /api/image', (query, signal) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    markStarted();
+  })]]) };
+  const http = await startHttp({ projectId: 'aaad', api, onError: error => errors.push(error) });
+  t.after(() => http.server.close());
+  const page = await (await fetch(http.baseUrl)).text();
+  const headers = { 'X-Viewer-Token': page.match(/name="viewer-token" content="([^"]+)"/)[1] };
+  const ac = new AbortController();
+  const pending = fetch(http.baseUrl + '/api/image?id=1', { headers, signal: ac.signal }).catch(() => 'aborted');
+  await started;
+  ac.abort();
+  assert.equal(await pending, 'aborted');
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(errors.length, 0);
+  assert.equal((await fetch(http.baseUrl)).status, 200);
+});
+
+test('非 /api/image 路由的 TimeoutError 仍返回 500，不被误映射', async t => {
+  const api = { routes: new Map([['GET /api/card', () =>
+    Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))]]) };
+  const http = await startHttp({ projectId: 'aaae', api });
+  t.after(() => http.server.close());
+  const page = await (await fetch(http.baseUrl)).text();
+  const headers = { 'X-Viewer-Token': page.match(/name="viewer-token" content="([^"]+)"/)[1] };
+  const res = await fetch(http.baseUrl + '/api/card?name=Opt', { headers });
+  assert.equal(res.status, 500);
+  assert.deepEqual(await res.json(), { error: '本地查牌服务读取失败' });
 });
