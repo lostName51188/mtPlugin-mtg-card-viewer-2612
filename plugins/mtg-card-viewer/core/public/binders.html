@@ -6,8 +6,10 @@
   <meta name="viewer-token" content=""><meta name="viewer-project" content=""><meta name="viewer-browser-url" content="">
   <title>我的牌册 · MTG</title>
   <link rel="stylesheet" href="/decks.css"><link rel="stylesheet" href="/binders.css">
+  <script src="/viewer_connection.js" defer></script>
   <script src="/viewer_singleton.js" defer></script><script src="/binders.js" defer></script>
 </head><body>
+  <section id="server-offline" class="notice server-offline" role="alert" hidden>本地查牌服务已断开，正在尝试自动重连（未保存草稿已保留）；若服务已更换端口或长时间未恢复，请在对话中重新打开面板。</section>
 <section id="singleton-dormant" class="singleton-dormant" role="alert" hidden>
   <p id="singleton-dormant-text"></p><button id="singleton-reclaim">在此接管为唯一页面</button>
 </section>
@@ -20,6 +22,8 @@
   <button id="copy-wide" hidden>复制大屏链接</button><input id="wide-url-fallback" aria-label="手动复制大屏链接" readonly hidden>
 </div></header>
 <main>
+  <p id="conflict" role="alert" hidden>该链接属于另一项目，请在当前对话重新打开</p>
+  <p id="token-notice" class="notice" role="status" hidden>已重新连接本项目，刷新后可同步写入令牌。 <button id="token-reload" type="button">刷新页面同步令牌</button></p>
   <p id="migration-banner" class="notice" hidden>当前牌库为 Schema v4，只读浏览已启用。请运行 schema migrate --apply 升级至 Schema v5 后编辑。</p>
   <p id="external-update-banner" class="notice" role="status" hidden>外部数据已更新，保存时将自动核对冲突</p>
   <h1 id="scope-title">我的牌册</h1><p id="binder-status" role="status"></p>
@@ -66,7 +70,7 @@
   <div class="bar"><button type="submit">加入草稿</button><button type="button" data-close="entry-modal">取消</button></div>
 </form></dialog>
 <dialog id="slot-modal" aria-labelledby="slot-heading"><section class="dialog-content"><h2 id="slot-heading"></h2><ol id="slot-entries"></ol><div class="bar"><button id="slot-add">+ 向此格加牌</button><button data-close="slot-modal">完成</button></div></section></dialog>
-<dialog id="save-modal" aria-labelledby="save-heading"><section class="dialog-content"><h2 id="save-heading">确认牌册变更</h2><p id="save-status" role="status"></p><ol id="save-details"></ol><div id="save-conflicts"></div>
+<dialog id="save-modal" aria-labelledby="save-heading"><section class="dialog-content"><h2 id="save-heading">确认牌册变更</h2><p id="save-status" role="status"></p><button id="save-token-reload" type="button" hidden>刷新页面同步令牌</button><ol id="save-details"></ol><div id="save-conflicts"></div>
   <div class="bar"><button id="confirm-save" disabled>确认写入</button><button id="retry-preview">重新预览</button><button data-close="save-modal">返回</button></div></section></dialog>
 <dialog id="card-modal" aria-labelledby="title">
   <nav class="modal-nav"><button id="previous" aria-label="上一张">←</button><span id="position"></span><button id="next" aria-label="下一张">→</button>

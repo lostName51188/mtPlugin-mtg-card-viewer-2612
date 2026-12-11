@@ -48,3 +48,5 @@ form input,form select { width:100%; min-width:0 }
   #draft-count { flex-basis:100% }
   .entry-table { min-width:52rem }
 }
+
+#token-notice button { margin-inline-start:.5rem }

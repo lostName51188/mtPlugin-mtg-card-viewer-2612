@@ -140,3 +140,5 @@ dialog::backdrop { background:#071613bb }
   background:var(--dv-panel); border:1px solid var(--dv-line); border-radius:12px; color:var(--dv-ink);
 }
 .singleton-dormant button { color:var(--dv-accent) }
+
+#conflict, .notice.server-offline { padding:.7rem; background:#8c2028; color:white; font-weight:bold }
