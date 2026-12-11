@@ -1,5 +1,6 @@
 """Project-only acceptance tests. All databases, lock files and documents are temporary."""
 import ast
+import gzip
 import hashlib
 import io
 import json
@@ -11,13 +12,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import closing, contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
-from test_card_vault import ROOT, tree, seed_v3_vault
-from card_vault import cli, db, deck_input, projections
+from test_card_vault import FakeClock, ROOT, tree, seed_v3_vault
+from card_vault import cli, colors, db, deck_input, projections
 from card_vault.config import CONFIG_NAME, DEFAULT_CONFIG, Paths
 
 
@@ -1424,6 +1427,113 @@ sys.exit(cli.main(sys.argv[1:]))
             self.assertEqual(json.loads((self.repo/data["metadata_file"]).read_text()), data["metadata_snapshot"])
         ring = self.call("card", "lookup", "Sol Ring")["data"]["card"]
         self.assertEqual((ring["color_identity"], ring["zh_name"]), ("G", "已有译名"))
+
+    def test_fetch_metadata_oracle_batches_and_shared_interval(self):
+        ids = [f"{i:036x}" for i in range(16)] + [f"{i:064x}" for i in range(16, 32)]
+        cards = [{"name": f"Card {i}", "oracle_id": oid} for i, oid in enumerate(ids)]
+        cards[0] = {"name": "Front // Back", "card_faces": [{"oracle_id": ids[0]}]}
+        cards.append({"name": "Alias", "oracle_id": ids[0]})
+        names = [c["name"] for c in cards]
+        batches, starts = [], []
+        clock = FakeClock()
+
+        def reply(req, timeout):
+            starts.append(clock.now)
+            self.assertEqual(req.get_header("Accept-encoding"), "gzip")
+            if req.data:
+                identifiers = [i["name"] for i in json.loads(req.data)["identifiers"]]
+                data = [] if identifiers == ["Color"] else cards
+            else:
+                params = parse_qs(urlsplit(req.full_url).query)
+                q = params.pop("q")[0]
+                self.assertEqual(params, {"unique": ["prints"], "order": ["released"], "dir": ["desc"]})
+                self.assertLessEqual(len(q), 900)
+                self.assertTrue(q.startswith("(") and q.endswith(") lang:zhs"))
+                terms = q.removeprefix("(").removesuffix(") lang:zhs").split(" OR ")
+                batch = [term.removeprefix("oracleid:") for term in terms]
+                self.assertTrue(all(term.startswith("oracleid:") for term in terms))
+                batches.append(batch)
+                data = []
+                for oid in batch:
+                    data.extend([{"oracle_id": oid, "lang": "zhs", "printed_name": " "},
+                                 {"oracle_id": oid, "lang": "zht", "printed_name": "繁體"},
+                                 {"card_faces": [{"oracle_id": oid}], "lang": "zhs", "printed_name": "简" + oid},
+                                 {"oracle_id": oid, "lang": "zhs", "printed_name": "较旧"}])
+            response = io.BytesIO(gzip.compress(json.dumps({"data": data}).encode()))
+            response.headers = {"Content-Encoding": "gzip"}
+            return response
+
+        with patch.object(colors, "_LAST_SCRYFALL_AT", None), patch.object(deck_input.urllib.request, "urlopen", reply), \
+                patch.object(deck_input.time, "monotonic", clock.monotonic), patch.object(deck_input.time, "sleep", clock.sleep):
+            colors.fetch_scryfall_colors(["Color"])
+            result = deck_input.fetch_metadata(names)
+        self.assertEqual(batches, [ids[:16], ids[16:27], ids[27:]])
+        self.assertEqual(len(starts), 5)
+        self.assertTrue(all(b - a >= 0.5 for a, b in zip(starts, starts[1:])))
+        self.assertEqual([r["zh_name"] for r in result["data"]], ["简" + oid for oid in [*ids, ids[0]]])
+
+    def test_fetch_metadata_search_pagination_origin(self):
+        oid = "abcdef12"
+        for invalid in ["http://api.scryfall.com/cards/search", "https://example.test/cards/search",
+                        "https://api.scryfall.com:443/cards/search", "https://u@api.scryfall.com/cards/search",
+                        "https://:p@api.scryfall.com/cards/search", "https://api.scryfall.com/cards/named",
+                        "https://api.scryfall.com:bad/cards/search", "https://[", None]:
+            searches = []
+
+            def reply(url, **kwargs):
+                if kwargs.get("data"):
+                    return {"data": [{"name": "Card", "oracle_id": oid}]}
+                searches.append(url)
+                self.assertEqual(len(searches), 1)
+                return {"data": [], "has_more": True, "next_page": invalid}
+
+            with self.subTest(url=invalid), patch.object(colors, "scryfall_json_request", reply):
+                self.assertEqual(deck_input.fetch_metadata(["Card"])["data"][0]["zh_name"], "")
+                self.assertEqual(len(searches), 1)
+
+    def test_fetch_metadata_page_limit_and_single_name_fallback(self):
+        cards = [{"name": "Hit", "oracle_id": "aaaaaaaa"}, {"name": "Deep", "oracle_id": "bbbbbbbb"},
+                 {"name": "Invalid", "oracle_id": "bad value"}, {"name": "Missing"}]
+        pages, singles = [], []
+
+        def reply(url, **kwargs):
+            if kwargs.get("data"):
+                return {"data": cards}
+            query = parse_qs(urlsplit(url).query)
+            q = query.get("q", [""])[0]
+            if q.startswith("lang:zhs"):
+                singles.append(q)
+                if q == 'lang:zhs !"Deep"':
+                    return {"data": [{"lang": "zhs", "name": "Deep", "printed_name": "深"}]}
+                raise urllib.error.HTTPError(url, 404, "Missing", {}, None)
+            n = int(query.get("page", ["1"])[0])
+            pages.append(n)
+            data = [{"lang": "zhs", "printed_name": "中", "oracle_id": "aaaaaaaa"}] if n == 20 else []
+            return {"data": data, "has_more": True, "next_page": f"https://api.scryfall.com/cards/search?page={n+1}"}
+
+        with patch.object(colors, "scryfall_json_request", reply):
+            result = deck_input.fetch_metadata([c["name"] for c in cards])
+        self.assertEqual(pages, list(range(1, 21)))
+        self.assertEqual(singles, ['lang:zhs !"Deep"', 'lang:zhs !"Invalid"', 'lang:zhs !"Missing"'])
+        self.assertEqual([r["zh_name"] for r in result["data"]], ["中", "深", "", ""])
+
+    def test_fetch_metadata_batch_429_retry_then_404(self):
+        starts = []
+        clock = FakeClock()
+
+        def reply(req, timeout):
+            starts.append(clock.now)
+            if req.data:
+                return io.BytesIO(b'{"data":[{"name":"Card","oracle_id":"aaaaaaaa"}]}')
+            if len(starts) == 2:
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+            raise urllib.error.HTTPError(req.full_url, 404, "Missing", {}, None)
+
+        with patch.object(colors, "_LAST_SCRYFALL_AT", None), patch.object(colors, "_SCRYFALL_COOLDOWN_UNTIL", 0.0), \
+                patch.object(deck_input.urllib.request, "urlopen", reply), \
+                patch.object(deck_input.time, "monotonic", clock.monotonic), patch.object(deck_input.time, "sleep", clock.sleep):
+            self.assertEqual(deck_input.fetch_metadata(["Card"])["data"][0]["zh_name"], "")
+        self.assertEqual(starts, [0, 0.505, 30.505])
 
     def test_fetch_metadata_skips_empty_shell_printings(self):
         prints_by_name = {

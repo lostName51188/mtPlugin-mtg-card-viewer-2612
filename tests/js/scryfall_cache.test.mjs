@@ -24,14 +24,245 @@ function setup(t, respond, limit, options = {}) {
     const url = new URL(input);
     calls.push({url, options, time:performance.now()});
     assert.equal(options.headers['User-Agent'],USER_AGENT);
-    if (url.hostname !== 'images.mtgch.com') assert.equal(options.headers.Accept,'application/json');
+    if (['images.mtgch.com', 'cards.scryfall.io'].includes(url.hostname)) {
+      assert.deepEqual(options.headers, { 'User-Agent': USER_AGENT });
+      assert.equal(options.redirect, 'error');
+    } else assert.equal(options.headers.Accept,'application/json');
     assert.ok(options.signal instanceof AbortSignal);
     const result = await respond(url,options);
     if (result instanceof Response) return result;
     return result ? Response.json(result) : new Response(null,{status:404});
   };
-  return {dir,store,calls,client:new ScryfallClient(store,{fetchImpl,mtgchMinIntervalMs:0,...options})};
+  return {dir,store,calls,client:new ScryfallClient(store,{fetchImpl,mtgchMinIntervalMs:0,
+    scryfallIntervalMs:1,scryfallSlowIntervalMs:1,...options})};
 }
+
+const apiOrigin = 'https://api.scryfall.com';
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+const rateLimited = { status: 429, code: 'SCRYFALL_RATE_LIMITED',
+  message: 'Scryfall 请求过于频繁，请稍后重试（HTTP 429）' };
+
+test('Scryfall 默认间隔和图片并发数', t => {
+  const client = new ScryfallClient(setup(t, assert.fail).store);
+  assert.deepEqual([client.scryfallSlowIntervalMs, client.scryfallIntervalMs, client.scryfallMaxImages], [500, 100, 6]);
+});
+
+test('慢端点按实际发包打点，等待慢端点的间隔时普通端点仍可启动', async t => {
+  const starts = [];
+  let normalJob;
+  const { client, calls } = setup(t, url => {
+    starts.push({ path: url.pathname, all: client.lastStart, slow: client.lastSlowStart });
+    if (url.pathname === '/cards/random') normalJob = client.json('/cards/tst/7');
+    return {};
+  }, undefined, { scryfallIntervalMs: 4, scryfallSlowIntervalMs: 120 });
+  const gate = deferred();
+  client.turn = gate.promise;
+  const slowPaths = ['/cards/random', '/cards/named', '/cards/search', '/cards/collection'];
+  const jobs = slowPaths.map(path => client.json(path));
+  await new Promise(resolve => setTimeout(resolve, 130)); // First slow request is waiting in the general queue.
+  gate.resolve();
+  await Promise.all([...jobs, jobs[0].then(() => normalJob)]);
+  assert.deepEqual(starts.map(s => s.path), [slowPaths[0], '/cards/tst/7', ...slowPaths.slice(1)]);
+  const slow = starts.filter(s => slowPaths.includes(s.path));
+  const slowCalls = calls.filter(c => slowPaths.includes(c.url.pathname));
+  for (const [i, start] of slow.entries()) {
+    assert.equal(start.slow, start.all);
+    if (i) {
+      assert.ok(start.slow - slow[i - 1].slow >= 120);
+      assert.ok(slowCalls[i].time - slowCalls[i - 1].time >= 115);
+    }
+  }
+  for (let i = 1; i < starts.length; i++) {
+    assert.ok(starts[i].all - starts[i - 1].all >= 4);
+    assert.ok(calls[i].time >= starts[i].all);
+  }
+  for (const url of [apiOrigin + '/cards/search/extra', apiOrigin + '/cards/named/rulings',
+    'https://example.test/cards/search']) {
+    await client.request(url);
+    assert.equal(client.lastSlowStart, slow.at(-1).slow);
+  }
+});
+
+test('取消排队前及等待中的 API 请求均保留上次发包时间', async t => {
+  const { client, calls } = setup(t, () => ({}));
+  await client.json('/cards/random');
+  const stamps = [client.lastStart, client.lastSlowStart];
+  const gate = deferred();
+  client.turn = gate.promise;
+  const controller = new AbortController();
+  const options = { signal: controller.signal };
+  const jobs = ['/cards/tst/1', '/cards/search'].map(path => client.json(path, options));
+  await nextTurn();
+  controller.abort();
+  gate.resolve();
+  await Promise.all(jobs.map(job => assert.rejects(job, { name: 'AbortError' })));
+  await assert.rejects(client.json('/cards/random', options), { name: 'AbortError' });
+  assert.deepEqual([client.lastStart, client.lastSlowStart], stamps);
+  assert.equal(calls.length, 1);
+});
+
+test('Scryfall 429 接受整数秒和 HTTP-date，缺省 30 秒并夹紧至 5 至 120 秒', async t => {
+  let now = 1800000000000;
+  t.mock.method(Date, 'now', () => now);
+  for (const [value, seconds] of [['17', 17], [new Date(now + 41000).toUTCString(), 41],
+    [null, 30], ['invalid', 30], ['0', 5], ['999', 120]]) {
+    const { client, calls } = setup(t, () => new Response(null, {
+      status: 429, headers: value === null ? {} : { 'Retry-After': value },
+    }));
+    await assert.rejects(client.json('/cards/random'), rateLimited);
+    assert.equal(client.scryfallCooldownUntil, now + seconds * 1000);
+    await assert.rejects(client.json('/cards/tst/1'), rateLimited);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('429 拦下已经排队的快慢请求，冷却到期后两个队列继续工作', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const reply = deferred();
+  const { client, calls } = setup(t, () => calls.length === 1 ? reply.promise : {});
+  const first = client.json('/cards/named');
+  await nextTurn();
+  const stamps = [client.lastStart, client.lastSlowStart];
+  const gate = deferred();
+  client.turn = gate.promise;
+  const queued = ['/cards/tst/1', '/cards/collection'].map(path => client.json(path));
+  reply.resolve(new Response(null, { status: 429 }));
+  await assert.rejects(first, rateLimited);
+  gate.resolve();
+  await Promise.all(queued.map(job => assert.rejects(job, rateLimited)));
+  assert.deepEqual([client.lastStart, client.lastSlowStart], stamps);
+  assert.equal(calls.length, 1);
+  now = client.scryfallCooldownUntil;
+  await Promise.all([client.json('/cards/tst/1'), client.json('/cards/collection')]);
+  assert.equal(calls.length, 3);
+});
+
+test('较晚收到的 429 保留较长的冷却期限', async t => {
+  const now = 1800000000000;
+  t.mock.method(Date, 'now', () => now);
+  const late = deferred();
+  const { client } = setup(t, url => url.pathname.endsWith('/1') ? late.promise :
+    new Response(null, { status: 429, headers: { 'Retry-After': '90' } }));
+  const first = client.json('/cards/tst/1');
+  await assert.rejects(client.json('/cards/tst/2'), rateLimited);
+  late.resolve(new Response(null, { status: 429, headers: { 'Retry-After': '5' } }));
+  await assert.rejects(first, rateLimited);
+  assert.equal(client.scryfallCooldownUntil, now + 90000);
+});
+
+test('首批 collection 遇 429 立即终止，印次查询只为简中写短期退避', async t => {
+  const { client, store, calls } = setup(t, () => new Response(null, { status: 429 }));
+  const batches = t.mock.method(client, 'json');
+  await assert.rejects(client.prefetchCollection(Array.from({ length: 76 }, (_, i) => 'Card ' + i)), rateLimited);
+  assert.equal(batches.mock.callCount(), 1);
+  for (const lang of ['en', '', 'zhs']) {
+    const key = printingKey('tst', '7', lang);
+    if (lang === 'zhs') store.writePrinting(key, { status: 'not_found', savedAt: Date.now() - DAY });
+    const load = client.getPrintingImage('tst', '7', lang);
+    if (lang === 'zhs') {
+      assert.equal(await load, null);
+      const record = store.readPrinting(key);
+      assert.equal(record.status, 'unavailable');
+      assert.ok(record.zhRetryAt > Date.now());
+    } else {
+      await assert.rejects(load, rateLimited);
+      assert.equal(store.readPrinting(key), undefined);
+    }
+  }
+  assert.equal(calls.length, 1);
+});
+
+test('Scryfall 图片读流限并发，取消等待者后下一位能接手槽位', async t => {
+  const bodies = [];
+  const { client, calls } = setup(t, url => url.origin === apiOrigin ? {} : new Response(new ReadableStream({
+    start(controller) { bodies.push(controller); },
+  })), undefined, { scryfallMaxImages: 2 });
+  const url = new URL(uris('image').normal);
+  const controller = new AbortController();
+  const first = client.downloadImage(url);
+  const second = client.downloadImage(url);
+  const cancelled = client.downloadImage(url, controller.signal);
+  const last = client.downloadImage(url);
+  controller.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.equal(bodies.length, 2);
+  assert.equal(client.lastStart, -Infinity);
+  await client.json('/cards/named');
+  client.scryfallCooldownUntil = Date.now() + 30000;
+  const otherHost = client.downloadImage(new URL(sourceImage));
+  assert.equal(bodies.length, 3);
+  const finish = body => { body.enqueue(jpeg); body.close(); };
+  finish(bodies[0]);
+  await first;
+  await nextTurn();
+  assert.equal(bodies.length, 4);
+  for (const body of bodies.slice(1)) finish(body);
+  assert.deepEqual(await Promise.all([second, last, otherHost]), [jpeg, jpeg, jpeg]);
+  assert.equal(calls.filter(c => c.url.origin === url.origin).length, 3);
+});
+
+test('图片 404 等响应体取消完成后才归还槽位', async t => {
+  const gate = deferred();
+  let cancelStarted = false;
+  const { client, calls } = setup(t, url => {
+    if (url.pathname.endsWith('/missing.jpg')) return new Response(new ReadableStream({
+      cancel() { cancelStarted = true; return gate.promise; },
+    }), { status:404 });
+    return new Response(jpeg);
+  }, undefined, { scryfallMaxImages:1 });
+  const first = client.downloadImage(new URL(uris('missing').normal));
+  const next = client.downloadImage(new URL(uris('next').normal));
+  await nextTurn();
+  assert.equal(cancelStarted, true);
+  assert.equal(calls.length, 1);
+  gate.resolve();
+  assert.deepEqual(await Promise.all([first, next]), [null, jpeg]);
+  assert.equal(calls.length, 2);
+});
+
+test('图片 404 的响应体取消失败仍返回 null，并将槽位交给下一请求', async t => {
+  const { client, calls } = setup(t, url => {
+    if (url.pathname.endsWith('/missing.jpg')) return new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError('terminated')); },
+    }), { status:404 });
+    return new Response(jpeg);
+  }, undefined, { scryfallMaxImages:1 });
+  const first = client.downloadImage(new URL(uris('missing').normal));
+  const next = client.downloadImage(new URL(uris('next').normal));
+  assert.deepEqual(await Promise.all([first, next]), [null, jpeg]);
+  assert.equal(calls.length, 2);
+});
+
+test('槽位已交接但下载尚未启动时取消，由新持有者继续交接', async t => {
+  const gate = deferred();
+  const { client, calls } = setup(t, async url => {
+    if (url.pathname.endsWith('/first.jpg')) await gate.promise;
+    return new Response(jpeg);
+  }, undefined, { scryfallMaxImages: 1 });
+  const download = (name, signal) => client.downloadImage(new URL(uris(name).normal), signal);
+  const first = download('first');
+  const controller = new AbortController();
+  const any = t.mock.method(AbortSignal, 'any');
+  const cancelled = download('cancelled', controller.signal);
+  const waiterSignal = any.mock.calls[0].result;
+  const remove = waiterSignal.removeEventListener.bind(waiterSignal);
+  t.mock.method(waiterSignal, 'removeEventListener', (...args) => {
+    remove(...args);
+    queueMicrotask(() => controller.abort());
+  });
+  const last = download('last');
+  gate.resolve();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.deepEqual(await Promise.all([first, last]), [jpeg, jpeg]);
+  assert.deepEqual(calls.map(c => c.url.href), [uris('first').normal, uris('last').normal]);
+});
 
 test('named 精确失败后 fuzzy；按最近发行查简中，中文别名与图片持久化', async t => {
   const {client,store,calls,dir} = setup(t,url => {
@@ -53,7 +284,6 @@ test('named 精确失败后 fuzzy；按最近发行查简中，中文别名与�
   assert.deepEqual(await client.getCardDetails('Sol Ring'),card);
   assert.equal(calls.length,3);
   assert.equal(store.aliases['阳光戒'],'Sol Ring');
-  assert.ok(calls[1].time-calls[0].time >= 99);
   const bytes = await client.getCardImage(id,0,'zh');
   const cold = new ScryfallClient(new CacheStore(dir),{fetchImpl:assert.fail});
   assert.deepEqual(await cold.getCardImage(id,0,'zh'),bytes);
@@ -650,7 +880,7 @@ test('指定简中版本的临时错误保留英文图并退避，默认印刷�
     const start = Date.now();
     const load = () => client.getPrintingImage('tst', '7', 'zhs');
     const result = await load();
-    if (stage === 'default') assert.equal(result, null);
+    if (['default', 'scryfall'].includes(stage)) assert.equal(result, null);
     else assert.equal(result.fallback, true);
     assertRetry(store.readPrinting(printingKey('tst', '7', 'zhs')), 'zhPrintingVersion', start);
     if (['scryfall', 'disabled'].includes(stage)) assert.ok(calls.every(c => c.url.hostname !== 'mtgch.com'));

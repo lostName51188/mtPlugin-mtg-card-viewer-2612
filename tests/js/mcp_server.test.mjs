@@ -2,12 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync,mkdtempSync,writeFileSync,readFileSync,realpathSync,rmSync,symlinkSync } from 'node:fs';
+import { existsSync,statSync,mkdirSync,mkdtempSync,writeFileSync,readFileSync,realpathSync,rmSync,symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openClient } from './stdio_client.mjs';
 import { CacheStore } from '../../plugins/mtg-card-viewer/core/cache_store.mjs';
+
+import { setTimeout as delay } from 'node:timers/promises';
+import { preferredPort, startHttp } from '../../plugins/mtg-card-viewer/server/http_server.mjs';
 
 const id = '00000000-1234-5678-abcd-000000000001';
 function fixture(t) {
@@ -315,4 +318,179 @@ test('临时 v5 项目的真实牌册保存、聚焦与版本冲突', async t =>
     { op: 'delete_entry', entry_id: binder.entries[0].entry_id }, { op: 'delete_binder', binder_id: binderId },
   ] });
   assert.equal(cleanup.status, 200);
+});
+
+function lifecycle(env) {
+  const file = join(env.WORKBUDDY_MTG_CACHE_DIR, 'mcp-lifecycle.log');
+  return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+}
+async function logged(env, event) {
+  for (let i = 0; i < 200; i++) {
+    const row = lifecycle(env).find(row => row.event === event);
+    if (row) return row;
+    await delay(15);
+  }
+  assert.fail('未收到事件 ' + event);
+}
+const tokenFrom = async url => (await (await fetch(url)).text()).match(/name="viewer-token" content="([^"]+)"/)[1];
+
+test('预热直接提供健康检查和事件流，首批 HTTP 读共享一次真实字典刷新', async t => {
+  const { env, tmp, repo, project } = fixture(t);
+  const cli = fileURLToPath(new URL('../../plugins/mtg-card-viewer/engine/mtg_cards.py', import.meta.url));
+  for (const args of [['init'], ['precon', 'add', 'Fixture Relic', '--source', '测试预组', '--bucket', '神器与无色', '--color-identity', 'C']]) {
+    execFileSync('python3', ['-B', cli, '--repo-dir', repo, ...args, '--agent', 'test', '--reason', '测试', '--json']);
+  }
+  const blocker = await startHttp({projectId:project,api:{}});
+  t.after(() => blocker.server.close());
+  const trace = join(tmp, 'engine-calls');
+  const client = openClient(t, {cwd:tmp, env:{...env, WORKBUDDY_WORKSPACE_DIR:repo}, preload:`
+    import { ChildProcess } from 'node:child_process';
+    import { appendFileSync } from 'node:fs';
+    const spawn = ChildProcess.prototype.spawn;
+    ChildProcess.prototype.spawn = function(options) {
+      appendFileSync(${JSON.stringify(trace)}, JSON.stringify(options.args) + '\\n');
+      return spawn.call(this, options);
+    };
+  `});
+  await client.init();
+  const listening = await logged(env, 'http_listening');
+  const url = 'http://127.0.0.1:' + listening.port;
+  const headers = {'X-Viewer-Token':await tokenFrom(url)};
+  const get = async path => {
+    const response = await fetch(url + '/api/' + path, {headers});
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  assert.equal((await get('health')).vault_dict_count, 0);
+  const events = await fetch(url + '/api/events', {headers});
+  await events.body.cancel();
+  assert.equal(existsSync(trace), false);
+  const results = await Promise.all([get('search?q=Fixture'), get('search?q=Fixture'), get('conversation-cards')]);
+  assert.equal(results[0].results[0].en_name, 'Fixture Relic');
+  assert.deepEqual(results[0], results[1]);
+  assert.equal((await get('health')).vault_dict_count, 1);
+  const commands = readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(commands.filter(args => args.includes('inventory')).length, 2);
+  assert.equal(commands.filter(args => args.includes('deck')).length, 1);
+  const status = await client.call('mtg_vault_status');
+  assert.equal(status.preferred_port, preferredPort(project));
+  assert.equal(status.port_fallback, true);
+  assert.equal(status.base_url, url);
+  assert.match(status.guidance, /项目牌册就绪/);
+  assert.match(status.guidance, /首选端口|端口已占用/);
+});
+
+test('预热无工作区时两个并发工具调用只创建一次显式会话', async t => {
+  const {repo, tmp, env} = fixture(t);
+  let listings = 0;
+  const client = openClient(t, {cwd:tmp, env, roots:() => { listings++; return []; }});
+  await client.init();
+  const replies = await Promise.all([1, 2].map(() => client.call('mtg_open_viewer', {repo_dir:repo})));
+  assert.equal(listings, 2);
+  assert.equal(replies[0].viewer_url, replies[1].viewer_url);
+  assert.equal(lifecycle(env).filter(row => row.event === 'http_listening').length, 1);
+  assert.equal((await logged(env, 'warm_bind_skipped')).reason, 'no_workspace');
+});
+
+test('首次预热与再次监听都失败后，工具无需重传目录即可重试', async t => {
+  const {repo, tmp, env} = fixture(t);
+  let listings = 0;
+  const client = openClient(t, {cwd:tmp, env, roots:() => ++listings === 1 ? [{uri:pathToFileURL(repo).href}] : [],
+    preload:`import { Server } from 'node:http';
+      const listen = Server.prototype.listen;
+      let failures = 2;
+      Server.prototype.listen = function(...args) {
+        if (failures-- <= 0) return listen.apply(this, args);
+        queueMicrotask(() => this.emit('error', Object.assign(Error('private detail'), {code:'EACCES'})));
+        return this;
+      };`});
+  await client.init();
+  assert.equal((await logged(env, 'warm_bind_failed')).error_code, 'EACCES');
+  const failed = await client.rpc('tools/call',{name:'mtg_open_viewer',arguments:{}});
+  assert.equal(failed.result.isError, true);
+  const replies = await Promise.all([client.call('mtg_open_viewer'),client.call('mtg_open_viewer')]);
+  assert.equal(replies[0].base_url, replies[1].base_url);
+  assert.equal(listings, 1);
+  assert.equal(lifecycle(env).filter(row => row.event === 'http_error').length, 2);
+  assert.equal(lifecycle(env).filter(row => row.event === 'http_listening').length, 1);
+});
+
+test('意外关闭后进程内重绑保留写入令牌、提及和 Scryfall 限流窗口', async t => {
+  const {repo, tmp, env} = fixture(t);
+  const client = openClient(t, {cwd:tmp, env, preload:`
+    import { Server } from 'node:http';
+    const listen = Server.prototype.listen;
+    let closed = false, requests = 0;
+    globalThis.fetch = async () => ++requests === 1
+      ? new Response('', {status:429, headers:{'retry-after':'60'}})
+      : Response.json({data:[]});
+    Server.prototype.listen = function(...args) {
+      this.on('request', (req, res) => {
+        if (closed || !req.url.startsWith('/api/rulings')) return;
+        closed = true;
+        this.emit('error', Object.assign(Error('private socket detail'), {code:'ECONNRESET'}));
+        res.once('finish', () => this.close());
+      });
+      return listen.apply(this, args);
+    };`});
+  await client.init();
+  const original = await client.call('mtg_open_viewer', {repo_dir:repo, card:'Sol Ring'});
+  const token = await tokenFrom(original.viewer_url);
+  const get = async (base, path) => (await fetch(base + '/api/' + path, {headers:{'X-Viewer-Token':token}})).json();
+  const route = 'rulings?id=00000000-1234-5678-abcd-000000000099';
+  assert.match((await get(original.base_url, route)).error, /429/);
+  await logged(env, 'http_closed_unexpected');
+  const socketError = await logged(env, 'http_error');
+  assert.equal(socketError.error_name, 'Error');
+  assert.equal(socketError.error_code, 'ECONNRESET');
+  assert.equal(JSON.stringify(socketError).includes('private'), false);
+  const calls = await Promise.all([client.call('mtg_open_viewer'), client.call('mtg_open_viewer')]);
+  assert.equal(calls[0].base_url, calls[1].base_url);
+  assert.equal(await tokenFrom(calls[0].viewer_url), token);
+  assert.match((await get(calls[0].base_url, route)).error, /429/);
+  assert.equal((await get(calls[0].base_url, 'conversation-cards')).cards[0].en_name, 'Sol Ring');
+  assert.equal(lifecycle(env).filter(row => row.event === 'rebind_start').length, 1);
+});
+
+for (const [trigger, code, event] of [
+  ['stdin', 0, 'stdin_close'], ['SIGINT', 130, 'signal'], ['SIGTERM', 143, 'signal'],
+  ['throw', 1, 'uncaught_exception'], ['reject', 1, 'unhandled_rejection'],
+]) test('生命周期日志权限、轮转、脱敏与退出码 · ' + trigger, async t => {
+  const {repo, tmp, env} = fixture(t);
+  const file = join(env.WORKBUDDY_MTG_CACHE_DIR, 'mcp-lifecycle.log');
+  writeFileSync(file, ' '.repeat(256 * 1024), {mode:0o644});
+  const client = openClient(t, {cwd:tmp, env:{...env,WORKBUDDY_WORKSPACE_DIR:repo}, expectedExit:code, preload:`
+    process.stdin.on('data', chunk => {
+      if (!chunk.toString().includes('fixture-fault')) return;
+      const fields = ${JSON.stringify(trigger)} === 'throw'
+        ? {name:'abcdef01'.repeat(8), code:'ABCDEF01'.repeat(8)} : {name:'private/path', code:'private code'};
+      const error = Object.assign(Error('private detail'), fields);
+      if (${JSON.stringify(trigger)} === 'reject') Promise.reject(error);
+      else setImmediate(() => { throw error; });
+    });`});
+  await client.init();
+  const listening = await logged(env, 'http_listening');
+  const token = await tokenFrom('http://127.0.0.1:' + listening.port);
+  if (trigger === 'stdin') client.proc.stdin.end();
+  else if (event === 'signal') client.proc.kill(trigger);
+  else client.send({method:'fixture-fault'});
+  assert.deepEqual(await client.exit, [code, null]);
+  for (const path of [file, file + '.1']) {
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.ok(statSync(path).size <= 256 * 1024);
+  }
+  const rows = lifecycle(env);
+  assert.deepEqual(rows.map(row => row.event), ['start', 'initialize', 'http_listening', event, 'exit']);
+  assert.equal(rows.at(-1).code, code);
+  if (event === 'signal') assert.equal(rows.at(-2).signal, trigger);
+  if (trigger === 'throw' || trigger === 'reject') {
+    assert.ok(!Object.hasOwn(rows.at(-2), 'error_name'));
+    assert.ok(!Object.hasOwn(rows.at(-2), 'error_code'));
+  }
+  const keys = new Set(['ts','pid','event','project_id','port','preferred_port','port_fallback','source','reason','signal','code','error_name','error_code']);
+  for (const row of rows) assert.ok(Object.keys(row).every(k => keys.has(k)));
+  const raw = readFileSync(file, 'utf8');
+  for (const secret of [token, tmp, repo, 'private', 'token', 'abcdef01'.repeat(8), 'ABCDEF01'.repeat(8)]) {
+    assert.equal(raw.includes(secret), false);
+  }
 });

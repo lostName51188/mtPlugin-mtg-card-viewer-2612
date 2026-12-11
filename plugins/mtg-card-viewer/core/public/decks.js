@@ -12,21 +12,18 @@ const host = window.__MTG_HOST__ || {};
 const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
 const meta = name => document.querySelector('meta[name="' + name + '"]')?.content || '';
 const project = params('project') || meta('viewer-project');
-async function request(path, query, body, signal) {
-  const token = meta('viewer-token');
-  const transport = (path === '/api/image' && host.imageFetch) || host.fetch || fetch;
-  const response = await transport(path + '?' + new URLSearchParams({ ...query, ...(project && { project }) }), {
-    signal,
-    method: body ? 'POST' : 'GET',
-    headers: { ...(token && { 'X-Viewer-Token': token }), ...(body && { 'Content-Type': 'application/json' }) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (response.status === 409) $('conflict').hidden = false;
-  return response;
-}
+const connection = window.createViewerConnection({
+  project, host, meta, inactive: () => hiddenPage || singleton?.isDormant(),
+  interruptStream: () => eventController?.abort(),
+  stop() { clearTimeout(timer); clearTimeout(reconnect); eventController?.abort(); },
+  recover() {
+    void loadDecks($('deck-select').value || params('deck'));
+  },
+});
+const { request } = connection;
 async function api(path, query = {}, body) {
   const response = await request('/api/' + path, query, body);
-  const data = await response.json();
+  const data = await connection.readJson(response);
   if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
   return data;
 }
@@ -405,6 +402,7 @@ function enrich(seq, result, attempt = 0) {
   $('deck-status').textContent = pending ? '正在补齐卡图元数据…' : result.missing_meta_count ? '部分卡图暂无元数据' : '';
   if (!pending) return;
   timer = setTimeout(async () => {
+    if (connection.offline || connection.conflict) return;
     try {
       const next = await api('deck', { id: data.deck.deck_id });
       if (seq !== deckSeq) return;
@@ -995,15 +993,16 @@ document.addEventListener('keydown', e => {
   } else if (e.key === '/') { e.preventDefault(); $('search').focus(); }
 });
 async function subscribe() {
-  if (host.skipSse) return;
+  if (host.skipSse || connection.conflict || hiddenPage || singleton?.isDormant()) return;
   const controller = eventController = new AbortController();
   try {
     const response = await request('/api/events', {}, null, controller.signal);
     if (!response.ok) throw Error('HTTP ' + response.status);
+    if (!await connection.connected(controller.signal)) return;
     const reader = response.body.getReader(), decoder = new TextDecoder();
     let buffer = '';
     while (!controller.signal.aborted) {
-      const { done, value } = await reader.read();
+      const { done, value } = await connection.read(reader, controller.signal);
       if (done || controller.signal.aborted) break;
       buffer += decoder.decode(value, { stream:true });
       let end;
@@ -1019,7 +1018,7 @@ async function subscribe() {
   } catch { /* The manual deck selector remains available during reconnection. */ }
   finally {
     controller.abort();
-    if (!hiddenPage && controller === eventController) reconnect = setTimeout(subscribe, 1500);
+    if (!connection.conflict && !hiddenPage && controller === eventController) reconnect = setTimeout(subscribe, 1500);
   }
 }
 let copyFeedbackTimer;
@@ -1058,10 +1057,13 @@ $('copy-wide').onclick = async () => {
 };
 
 function start() {
+  if (connection.conflict) return;
+  clearTimeout(reconnect);
+  eventController?.abort();
   syncWideLink(params('deck'));
   hiddenPage = false;
   void subscribe();
-  void loadDecks();
+  if (!connection.offline) void loadDecks();
 }
 function onSuspend() {
   hiddenPage = true; ++deckSeq; ++listSeq; ++modalSeq;

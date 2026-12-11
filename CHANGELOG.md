@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-11
+
+- Enforce Scryfall tiered rate limits (`500 ms` on search/named/random/collection, `100 ms` on standard API endpoints) and shared `HTTP 429` cooldowns across Node and Python, decouple `cards.scryfall.io` image downloads into a bounded concurrency pool, block cross-origin HTTP redirects in Python Scryfall fetches, and batch `deck import --fetch-scryfall` Chinese lookups by `oracle_id` (#11).
+- Decouple MCP session initialization from HTTP server binding with lightweight `notifications/initialized` warm bind, in-process HTTP self-recovery that preserves write tokens and Scryfall cooldowns, `0600` rotating sanitized lifecycle logs, explicit `port_fallback` reporting, and cross-project-safe disconnect recovery with `VIEWER_TOKEN_INVALID` reload guidance across `/`, `/decks`, and `/binders` (#18).
+- Include upstream empty-shell Chinese cache self-healing, deck-ownership lookup fixes, interrupted first-init recovery (#16), and Python 3.10 engine test compatibility in the marketplace package.
+
 ## [1.5.0] - 2026-12-11
 
 - Manage physical binders in list, image grid, and paged pocket views. Preview and save a session draft across binders, with per-change conflict resolution.

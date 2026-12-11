@@ -7,7 +7,7 @@ import { binderBodyLimit, tokenMatches } from '../core/binder_payload.mjs';
 const pages = new Map([['/', '/index.html'], ['/decks', '/decks.html'], ['/binders', '/binders.html']]);
 const csp = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'";
 const assets = new Map([['/styles.css', 'text/css'], ['/app.js', 'application/javascript'],
-  ['/viewer_singleton.js', 'application/javascript'], ['/binders.css', 'text/css'], ['/binders.js', 'application/javascript'], ['/decks.css', 'text/css'], ['/decks.js', 'application/javascript']]);
+  ['/viewer_connection.js', 'application/javascript'], ['/viewer_singleton.js', 'application/javascript'], ['/binders.css', 'text/css'], ['/binders.js', 'application/javascript'], ['/decks.css', 'text/css'], ['/decks.js', 'application/javascript']]);
 const asset = path => new URL('../core/public' + path, import.meta.url);
 const conflict = '该链接属于另一项目，请在当前对话重新打开';
 
@@ -44,7 +44,7 @@ class ViewerServer extends Server {
   }
 }
 
-export async function startHttp({ projectId, api, token = randomBytes(32).toString('hex'), allowedOrigins = process.env.WORKBUDDY_ALLOWED_ORIGINS || '' }) {
+export async function startHttp({ projectId, api, token = randomBytes(32).toString('hex'), allowedOrigins = process.env.WORKBUDDY_ALLOWED_ORIGINS || '', onError }) {
   const origins = new Set(allowedOrigins.split(',').map(s => s.trim()).filter(s => s && s !== 'null' && s !== '*'));
   const cooldown = new Map();
   async function handle(req, res) {
@@ -94,8 +94,12 @@ export async function startHttp({ projectId, api, token = randomBytes(32).toStri
       }
       const site = req.headers['sec-fetch-site'], origin = req.headers.origin;
       const local = ['127.0.0.1', 'localhost', '[::1]'].some(host => origin === 'http://' + host + ':' + port);
-      if (!tokenMatches(req.headers['x-viewer-token'], token) || (site !== undefined && site !== 'same-origin') ||
-          (origin !== undefined && !local && !allowed)) return json(403, { error: '无权保存牌册' });
+      if ((site !== undefined && site !== 'same-origin') || (origin !== undefined && !local && !allowed)) {
+        return json(403, { error: '无权保存牌册', error_code: 'FORBIDDEN_ORIGIN' });
+      }
+      if (!tokenMatches(req.headers['x-viewer-token'], token)) {
+        return json(403, { error: '牌册写入令牌已失效，请刷新页面后重试', error_code: 'VIEWER_TOKEN_INVALID' });
+      }
     } else if (!(allowed || req.headers['x-viewer-token'] === token || ['none', 'same-origin'].includes(req.headers['sec-fetch-site']))) {
       return json(403, { error: '请从本项目查牌面板访问' });
     }
@@ -129,12 +133,16 @@ export async function startHttp({ projectId, api, token = randomBytes(32).toStri
     const handler = api.routes.get(req.method + ' ' + path);
     if (!handler) return json(404, { error: '未知接口' });
     const query = Object.fromEntries(url.searchParams);
-    let expires;
+    let expires, readiness;
     if (query.refresh === '1') {
-      const now = Date.now();
-      for (const [key, expires] of cooldown) if (expires <= now) cooldown.delete(key);
       const reference = path === '/api/rulings' ? query.id : query.name;
       if (!reference?.trim()) return json(400, { error: '缺少牌名或 ID' });
+      if (api.ensureReady && path !== '/api/rulings') {
+        readiness = Promise.resolve(api.ensureReady());
+        await readiness;
+      }
+      const now = Date.now();
+      for (const [key, expires] of cooldown) if (expires <= now) cooldown.delete(key);
       const key = api.refreshKey(path, query);
       if (cooldown.has(key) || (path !== '/api/rulings' && cooldown.has(reference.trim().toLowerCase()))) return json(429, { error: '同一张牌请在 10 秒后再刷新' });
       expires = now + 10000;
@@ -147,7 +155,7 @@ export async function startHttp({ projectId, api, token = randomBytes(32).toStri
       res.once('close', () => { clearTimeout(timeout); imageRequest.abort(); });
     }
     const result = await handler(req.method === 'POST' ? await readBody(req, binderWrite ? binderBodyLimit : undefined) : query,
-      binderWrite ? { token: req.headers['x-viewer-token'] } : imageRequest?.signal);
+      binderWrite ? { token: req.headers['x-viewer-token'] } : imageRequest?.signal, readiness);
     if (res.destroyed) return;
     // A first lookup can resolve an unknown name to a printing ID.
     if (expires && result?.card?.id) cooldown.set(result.card.id, expires);
@@ -163,10 +171,15 @@ export async function startHttp({ projectId, api, token = randomBytes(32).toStri
         ...(error.status && error.code && { error_code: error.code }) }));
     });
   });
-  try { await listen(server, preferredPort(projectId)); }
+  const preferred = preferredPort(projectId);
+  let portFallback = false;
+  try { await listen(server, preferred); }
   catch (error) {
     if (error.code !== 'EADDRINUSE') throw error;
+    portFallback = true;
     await listen(server, 0);
   }
-  return { server, baseUrl: 'http://127.0.0.1:' + server.address().port };
+  server.on('error', err => onError?.(err));
+  const port = server.address().port;
+  return { server, baseUrl: 'http://127.0.0.1:' + port, port, preferredPort: preferred, portFallback };
 }

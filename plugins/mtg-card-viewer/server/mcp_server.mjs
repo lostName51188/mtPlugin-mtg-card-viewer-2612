@@ -1,7 +1,7 @@
 console.log = console.info = console.error.bind(console);
 const { connectStdio, RpcError } = await import('./mcp_transport.mjs');
 const { createHash, randomBytes } = await import('node:crypto');
-const { realpathSync, statSync } = await import('node:fs');
+const { appendFileSync, chmodSync, existsSync, mkdirSync, realpathSync, renameSync, statSync } = await import('node:fs');
 const { fileURLToPath } = await import('node:url');
 const { join, isAbsolute } = await import('node:path');
 const { CacheStore, cacheDirectory } = await import('../core/cache_store.mjs');
@@ -58,9 +58,96 @@ function directory(path) {
   if (!path || !isAbsolute(path)) return null;
   try { return statSync(path).isDirectory() ? realpathSync(path) : null; } catch { return null; }
 }
-let supportsRoots = false, initialized = false, sessionJob = null, running, closed = false;
-async function bind(explicit, request) {
-  let repoDir;
+const lifecycleEvents = new Set(['start', 'initialize', 'warm_bind_skipped', 'warm_bind_failed', 'http_listening',
+  'http_error', 'http_closed_unexpected', 'rebind_start', 'stdin_close', 'signal', 'uncaught_exception',
+  'unhandled_rejection', 'exit']);
+
+const lifecycleErrorNames = new Set(['Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
+  'URIError', 'AggregateError', 'AbortError', 'TimeoutError']);
+const lifecycleErrorCodes = new Set(['EACCES', 'EADDRINUSE', 'EADDRNOTAVAIL', 'ECONNREFUSED',
+  'ECONNRESET', 'EPIPE', 'ENOENT', 'EPERM', 'EMFILE', 'ETIMEDOUT', 'ERR_SERVER_NOT_RUNNING',
+  'ERR_STREAM_DESTROYED', 'ERR_INVALID_ARG_TYPE', 'VAULT_ERROR', 'VAULT_LOCKED', 'VAULT_WRITE_TIMEOUT']);
+
+function logLifecycle(event, fields = {}, error) {
+  try {
+    if (!lifecycleEvents.has(event)) return;
+    const row = { ts: new Date().toISOString(), pid: process.pid, event };
+    if (typeof fields.project_id === 'string' && /^[a-f0-9]{12}$/.test(fields.project_id)) row.project_id = fields.project_id;
+    for (const key of ['port', 'preferred_port', 'code']) if (Number.isInteger(fields[key])) row[key] = fields[key];
+    if (typeof fields.port_fallback === 'boolean') row.port_fallback = fields.port_fallback;
+    if (fields.reason === 'no_workspace') row.reason = fields.reason;
+    if (['roots', 'env', 'explicit'].includes(fields.source)) row.source = fields.source;
+    if (['SIGINT', 'SIGTERM'].includes(fields.signal)) row.signal = fields.signal;
+    const errorName = error?.name, errorCode = error?.code;
+    if (lifecycleErrorNames.has(errorName)) row.error_name = errorName;
+    if (lifecycleErrorCodes.has(errorCode)) row.error_code = errorCode;
+    const dir = cacheDirectory(), file = join(dir, 'mcp-lifecycle.log');
+    const line = JSON.stringify(row) + '\n';
+    if (event === 'start') mkdirSync(dir, { recursive: true });
+    if (existsSync(file) && statSync(file).size + Buffer.byteLength(line) > 256 * 1024) {
+      chmodSync(file, 0o600);
+      renameSync(file, file + '.1');
+    }
+    appendFileSync(file, line, { mode: 0o600 });
+    chmodSync(file, 0o600);
+  } catch { /* Diagnostics must not interrupt stdio. */ }
+}
+
+let supportsRoots = false, initialized = false, sessionJob = null, boundSession, running, closed = false;
+logLifecycle('start');
+process.on('exit', code => logLifecycle('exit', { code }));
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => {
+  logLifecycle('signal', { signal: sig });
+  closed = true;
+  process.exitCode = sig === 'SIGTERM' ? 143 : 130;
+  running?.close();
+  setTimeout(() => process.exit(process.exitCode), 1000).unref();
+});
+for (const [name, event] of [['uncaughtException', 'uncaught_exception'], ['unhandledRejection', 'unhandled_rejection']]) {
+  process.on(name, error => {
+    logLifecycle(event, {}, error);
+    process.exit(1);
+  });
+}
+
+const envWorkspace = () => [process.env.CODEBUDDY_PROJECT_DIR, process.env.CLAUDE_PROJECT_DIR,
+  process.env.WORKBUDDY_WORKSPACE_DIR, process.env.MTG_WORKBUDDY_REPO_DIR];
+
+async function bindHttp(session, { rebind = false } = {}) {
+  if (closed) return null;
+  if (session.http?.server.listening) return session.http;
+  if (session.httpJob) return session.httpJob;
+  const gen = ++session.httpGen;
+  const fields = { project_id: session.projectId };
+  if (rebind) logLifecycle('rebind_start', fields);
+  const onError = error => logLifecycle('http_error', fields, error);
+  session.http = null;
+  const job = startHttp({ projectId: session.projectId, api: session.api, token: session.token, onError })
+    .then(http => {
+      if (closed) { http.server.close(); return null; }
+      session.http = http;
+      running = http.server;
+      logLifecycle('http_listening', { ...fields, port: http.port, preferred_port: http.preferredPort,
+        port_fallback: http.portFallback, source: session.source });
+      http.server.once('close', () => {
+        if (closed || gen !== session.httpGen) return;
+        logLifecycle('http_closed_unexpected', fields);
+        session.http = null;
+        if (running === http.server) running = null;
+      });
+      return http;
+    }, error => { onError(error); throw error; })
+    .finally(() => { if (session.httpJob === job) session.httpJob = null; });
+  session.httpJob = job;
+  return job;
+}
+
+async function bindSession(explicit, request, { warm = false } = {}) {
+  if (boundSession) {
+    await bindHttp(boundSession, { rebind: true });
+    return boundSession;
+  }
+  let repoDir, source = 'roots';
   if (supportsRoots) {
     try {
       const { roots } = await request('roots/list', {});
@@ -71,9 +158,16 @@ async function bind(explicit, request) {
       }
     } catch { /* Continue with the documented workspace sources. */ }
   }
-  repoDir ||= directory(process.env.CODEBUDDY_PROJECT_DIR) || directory(process.env.CLAUDE_PROJECT_DIR)
-    || directory(process.env.WORKBUDDY_WORKSPACE_DIR) || directory(process.env.MTG_WORKBUDDY_REPO_DIR) || directory(explicit);
   if (!repoDir) {
+    for (const candidate of envWorkspace()) {
+      repoDir = directory(candidate);
+      if (repoDir) break;
+    }
+    source = 'env';
+  }
+  if (!repoDir) { repoDir = directory(explicit); source = 'explicit'; }
+  if (!repoDir) {
+    if (warm) { logLifecycle('warm_bind_skipped', { reason: 'no_workspace' }); return null; }
     throw new RpcError(-32602, '必须先设定一个工作区/项目目录并与用户确认；请在首次调用传入存在的项目绝对目录 repo_dir');
   }
   const projectId = createHash('sha256').update(repoDir).digest('hex').slice(0,12);
@@ -85,23 +179,50 @@ async function bind(explicit, request) {
     // Keep unsafe IDs distinct and leave room for the .json.tmp suffix.
     sessionId = '~' + createHash('sha256').update(sessionId).digest('hex');
   }
-  const session = new SessionMentions(cacheDirectory(), projectId, sessionId);
+  const mentions = new SessionMentions(cacheDirectory(), projectId, sessionId);
   const scryfall = new ScryfallClient(store);
   const token = randomBytes(32).toString('hex');
-  const api = createApi({ writeToken: token, store, vault, scryfall, session, translator: new Translator(store), projectId });
-  if (isInitialized(repoDir)) await vault.refresh();
-  const http = await startHttp({ projectId, api, token });
-  running = http.server;
-  if (closed) running.close();
-  return { api, vault, http, projectId, scryfall };
+  const session = { repoDir, projectId, source, store, vault, scryfall, token, vaultRefreshed: false,
+    vaultRefreshJob: null, http: null, httpJob: null, httpGen: 0,
+    ensureRefreshed() {
+      if ((session.vaultRefreshed && vault.ok) || !isInitialized(repoDir)) return false;
+      session.vaultRefreshJob ??= vault.refresh().then(() => {
+        session.vaultRefreshed = vault.ok;
+        return vault.ok;
+      }).finally(() => { session.vaultRefreshJob = null; });
+      return session.vaultRefreshJob;
+    },
+  };
+  session.api = createApi({ writeToken: token, store, vault, scryfall, session: mentions,
+    translator: new Translator(store), projectId, ensureReady: session.ensureRefreshed });
+  boundSession = session;
+  await bindHttp(session);
+  return session;
 }
 
 async function call(name, args, ctx) {
   validate(name, args);
-  sessionJob ??= bind(args.repo_dir, ctx.request).catch(error => { sessionJob = null; throw error; });
-  const { api, vault, http, projectId, scryfall } = await sessionJob;
+  let session;
+  while (!session) {
+    const observed = sessionJob;
+    if (observed) session = await observed;
+    if (!session && (sessionJob === observed || !sessionJob)) {
+      const job = bindSession(args.repo_dir, ctx.request).catch(error => {
+        if (sessionJob === job) sessionJob = null;
+        throw error;
+      });
+      sessionJob = job;
+      session = await job;
+    }
+  }
+  const { api, vault, projectId, scryfall } = session;
   ctx.signal.throwIfAborted();
-  if (args.repo_dir && vault.repoDir && directory(args.repo_dir) !== vault.repoDir) throw new RpcError(-32602, '当前进程已绑定另一项目');
+  if (args.repo_dir && directory(args.repo_dir) !== session.repoDir) throw new RpcError(-32602, '当前进程已绑定另一项目');
+  const http = await bindHttp(session, { rebind: !session.http });
+  ctx.signal.throwIfAborted();
+  if (!http) throw new Error('本地查牌服务已关闭');
+  await session.ensureRefreshed();
+  ctx.signal.throwIfAborted();
   const link = name => http.baseUrl + '/?' + new URLSearchParams(name ? { card: name, project: projectId } : { project: projectId });
   const panelUrl = link();
   const deckLink = id => http.baseUrl + '/decks?' + new URLSearchParams(id ? { deck: id, project: projectId } : { project: projectId });
@@ -118,7 +239,8 @@ async function call(name, args, ctx) {
       if (!status.vault_initialized) guidance = '请先展示 workspace_dir 的完整路径并取得用户明确确认，再在该项目建册、导入或只查牌。';
       else if (schema.vault_error) guidance = '项目牌册读取失败（' + (schema.vault_error_code || 'VAULT_ERROR') + '）：' + schema.vault_error;
       else if (schema.migration_required) guidance = '先执行 schema migrate --dry-run 核对迁移预览，再执行 schema migrate --apply。';
-      return { ...base, ...status, ...schema, ...await buildWriteCommandPrefixes(vault.repoDir, vault.python),
+      if (http.portFallback) guidance += ' 首选端口已占用，请使用本次返回的面板链接。';
+      return { ...base, preferred_port: http.preferredPort, port_fallback: http.portFallback, ...status, ...schema, ...await buildWriteCommandPrefixes(vault.repoDir, vault.python),
         workspace_dir: vault.repoDir, workspace_confirmation_required: !status.vault_initialized,
         python_available: Boolean(await vault.python), guidance };
     }
@@ -195,11 +317,26 @@ async function call(name, args, ctx) {
 }
 
 connectStdio(async (method, params, ctx) => {
-  if (ctx.notification) return;
+  if (ctx.notification) {
+    if (method === 'notifications/initialized' && initialized && !closed && !sessionJob) {
+      if (supportsRoots || envWorkspace().some(Boolean)) {
+        const warmJob = new Promise(resolve => setImmediate(resolve))
+          .then(() => closed ? null : bindSession(undefined, ctx.request, { warm: true }))
+          .catch(error => { logLifecycle('warm_bind_failed', {}, error); return null; })
+          .then(session => {
+            if (!session && sessionJob === warmJob) sessionJob = null;
+            return session;
+          });
+        sessionJob = warmJob;
+      } else logLifecycle('warm_bind_skipped', { reason: 'no_workspace' });
+    }
+    return;
+  }
   if (method === 'ping') return {};
   if (method === 'initialize') {
     if (initialized || typeof params.protocolVersion !== 'string') throw new RpcError(-32602, '无效的初始化请求');
     initialized = true;
+    logLifecycle('initialize');
     supportsRoots = Boolean(params.capabilities?.roots);
     return { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions.at(-1),
       capabilities: { tools: {} }, serverInfo: { name: 'mtg-card-viewer', version: PLUGIN_VERSION } };
@@ -214,4 +351,8 @@ connectStdio(async (method, params, ctx) => {
     if (error instanceof RpcError) throw error;
     return { isError: true, content: [{ type: 'text', text: error.message }] };
   }
-}, () => { closed = true; running?.close(); });
+}, () => {
+  logLifecycle('stdin_close');
+  closed = true;
+  running?.close();
+});
