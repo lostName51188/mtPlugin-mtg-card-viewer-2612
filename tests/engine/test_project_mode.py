@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -637,16 +638,13 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
                 db.set_meta(conn, key, "5" if key == "schema_version" else "logical")
 
     def test_init_conflicts_and_empty_vault(self):
-        for name in ("deck_lists.py", "vault", "01_x.txt", "dk_abcdef12_x.txt"):
+        for name in ("deck_lists.py", "01_x.txt", "dk_abcdef12_x.txt"):
             path = self.repo/name
-            if name == "vault":
-                path.mkdir()
-            else:
-                path.write_text("original")
+            path.write_text("original")
             self.call("init", "--force-overwrite", ok=False)
             self.assertTrue(path.exists())
             self.assertFalse(self.database.exists())
-            path.rmdir() if path.is_dir() else path.unlink()
+            path.unlink()
         ignore = self.repo/".gitignore"
         ignore.write_text("user\n")
         self.assertEqual(len(self.call("init")["data"]["gitignore_recommended"]), 5)
@@ -661,6 +659,24 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         self.assertEqual(before, self.database.read_bytes())
         err = self.call("card", "lookup", "missing", ok=False)
         self.assertEqual(err["data"]["error_code"], "CARD_NOT_FOUND")
+
+    def test_init_accepts_empty_vault_with_nested_directories(self):
+        (self.repo/"vault/nested/empty").mkdir(parents=True)
+        self.call("init")
+
+    def test_init_rejects_files_in_projection_directories(self):
+        docs = self.repo/"custom-docs"
+        for directory in (self.repo/"vault", docs):
+            with self.subTest(directory=directory):
+                nested = directory/"nested"
+                nested.mkdir(parents=True)
+                existing = nested/"keep.txt"
+                existing.touch()
+                error = self.call("init", "--db", self.database, "--docs-dir", docs, ok=False)
+                self.assertEqual(error["errors"], ["项目含已有牌册文件，请换目录"])
+                self.assertTrue(existing.is_file())
+                self.assertFalse(self.database.exists())
+                existing.unlink()
 
     def test_import_owner_friend_sources_and_canonical_txt(self):
         self.call("init")
@@ -1215,8 +1231,254 @@ sys.exit(cli.main(sys.argv[1:]))
             return real_replace(src, dest)
         with patch.object(os, "replace", fail):
             self.call("init", ok=False)
-        for path in (self.database, self.repo/CONFIG_NAME, self.repo/"deck_lists.py", self.repo/"vault"):
+        for path in (self.database, self.repo/CONFIG_NAME, self.repo/"deck_lists.py",
+                     self.repo/"vault/套牌总览.md", self.repo/"vault/我的牌册.md"):
             self.assertFalse(path.exists(), path)
+        self.call("init")
+        self.audit()
+
+    def interrupt_replace(self, target, *args):
+        script = """
+import os, sys
+from pathlib import Path
+from card_vault import cli
+
+target = Path(sys.argv[1])
+replace = os.replace
+
+def interrupt(src, dest):
+    if dest == target:
+        os._exit(73)
+    return replace(src, dest)
+
+os.replace = interrupt
+sys.exit(cli.main(sys.argv[2:]))
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(target),
+                                 "--repo-dir", str(self.repo), "--agent", "test", "--reason", "故障注入", *map(str, args)],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
+        pending = list(self.database.parent.glob("backups/*/pending"))
+        self.assertEqual(len(pending), 1, pending)
+        self.assertTrue(pending[0].is_file())
+        return pending[0]
+
+    def interrupt_first_publication(self):
+        pending = self.interrupt_replace(self.database, "init")
+        self.assertFalse(self.database.exists())
+        self.assertTrue((self.repo / CONFIG_NAME).is_file())
+        self.assertTrue((self.repo / "deck_lists.py").is_file())
+        self.assertTrue((self.repo / "vault/套牌").is_dir())
+        return pending
+
+    def test_interrupted_first_publication_can_retry(self):
+        pending = self.interrupt_first_publication()
+        manifest = pending.parent/"manifest.json"
+        record = json.loads(manifest.read_text())
+        record["init_dirs_created"] = ["vault", "vault/套牌"]
+        manifest.write_text(json.dumps(record))
+        self.call("init")
+        self.audit()
+        self.assertFalse(pending.exists())
+        self.assertTrue(pending.parent.is_dir())
+
+    def test_interrupted_first_publication_preserves_external_edit(self):
+        pending = self.interrupt_first_publication()
+        edited = self.repo / "deck_lists.py"
+        content = edited.read_bytes() + b"\n# external edit\n"
+        edited.write_bytes(content)
+        error = self.call("init", ok=False)
+        self.assertEqual(error["errors"], ["EXTERNAL_DRIFT 目标投影文件被外部修改"])
+        self.assertEqual(error["data"], {"error_code": "EXTERNAL_DRIFT", "path": "repo:deck_lists.py"})
+        self.assertEqual(edited.read_bytes(), content)
+        self.assertFalse(self.database.exists())
+        self.assertTrue(pending.exists())
+
+    def test_init_preserves_custom_db_committed_legacy_pending(self):
+        docs = self.repo/"vault"
+        first = self.database.with_name("a.db")
+        second = self.database.with_name("b.sqlite3")
+        self.call("init", "--db", first, "--docs-dir", docs)
+        script = """
+import os, sys
+from pathlib import Path
+from card_vault import cli
+
+unlink = Path.unlink
+def interrupt(path, *args, **kwargs):
+    if path.name == "pending":
+        os._exit(73)
+    return unlink(path, *args, **kwargs)
+
+Path.unlink = interrupt
+sys.exit(cli.main(sys.argv[1:]))
+"""
+        crashed = subprocess.run([sys.executable, "-B", "-c", script, "--repo-dir", str(self.repo),
+                                  "binder", "add", "Forest", "--qty", "3"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+        pending, = first.parent.glob("backups/*/pending")
+        manifest = json.loads((pending.parent/"manifest.json").read_text())
+        self.assertNotIn("operation", manifest)
+        self.assertEqual(self.call("card", "lookup", "Forest")["data"]["binder_items"][0]["qty"], 3)
+        self.audit()
+        projection_paths = [self.repo/CONFIG_NAME, self.repo/"deck_lists.py", *docs.glob("*.md")]
+        projections_before = {path: path.read_bytes() for path in projection_paths}
+        pending_before = pending.read_bytes()
+        backup_before = tree(pending.parent)
+        error = self.call("init", "--db", second, "--docs-dir", docs, ok=False)
+        for path, content in projections_before.items():
+            with self.subTest(projection=path.name):
+                self.assertEqual(path.read_bytes(), content)
+        self.assertEqual(pending.read_bytes(), pending_before)
+        self.assertEqual(tree(pending.parent), backup_before)
+        self.assertTrue(error["errors"][0].startswith(f"孤立 pending {pending.parent.name}: "))
+        self.assertFalse(second.exists())
+        self.audit()
+
+    def test_init_preserves_legacy_pending_and_reports_manual_recovery(self):
+        pending = self.interrupt_first_publication()
+        manifest = pending.parent/"manifest.json"
+        record = json.loads(manifest.read_text())
+        # The 108daa6 manifest has no init metadata or per-file temp path.
+        legacy = ("schema", "database_key", "vault_id", "tx_id")
+        manifest.write_text(json.dumps(dict({k: record[k] for k in legacy}, files=[
+            {k: entry[k] for k in ("key", "copy", "after")} for entry in record["files"]
+        ])))
+        docs = self.repo/"vault"
+        temporary = docs/"tmp_abc"
+        temporary.write_bytes(b"unidentified temporary file")
+
+        def project_snapshot():
+            return {path.relative_to(self.repo): path.read_bytes() if path.is_file() else None
+                    for path in self.repo.rglob("*")}
+
+        before = project_snapshot()
+        error = self.call("init", ok=False)
+        self.assertEqual(error["errors"], [
+            f"孤立 pending {pending.parent.name}: 检测到旧格式中断记录，记录目录为 {pending.parent}。"
+            "若确认这是旧版本留下的首次建册中断记录，且该目录里的投影没有需要保留的内容，"
+            "请删除本次建册留下的投影文件、配置文件，把投影目录里以 tmp 开头、无法确认归属的残留文件移出项目留存，"
+            "再删除这个备份目录，重新执行 init。"
+        ])
+        self.assertEqual(project_snapshot(), before)
+
+        # Following the printed manual steps must let init succeed in place.
+        for path in (self.repo/"deck_lists.py", docs/"套牌总览.md", docs/"我的牌册.md", self.repo/CONFIG_NAME):
+            path.unlink()
+        retained = temporary.rename(self.base/temporary.name)
+        shutil.rmtree(pending.parent)
+        self.assertTrue((docs/"套牌").is_dir())
+        self.call("init")
+        self.assertEqual(retained.read_bytes(), b"unidentified temporary file")
+
+    def test_init_preserves_projections_owned_by_other_published_db(self):
+        docs = self.repo/"vault"
+        second = self.repo/"storage-b/b.sqlite3"
+        config = self.repo/CONFIG_NAME
+        config.write_text(json.dumps(dict(DEFAULT_CONFIG, db=second.relative_to(self.repo).as_posix())))
+        pending = self.interrupt_replace(self.database, "init", "--db", self.database, "--docs-dir", docs)
+        self.assertFalse(self.database.exists())
+        self.call("init", "--db", second, "--docs-dir", docs, "--force-overwrite")
+        self.assertTrue(second.is_file())
+        self.audit()
+        history_before = self.call("history")["data"]
+        pending_before = tree(pending.parent)
+        projections_before = tree(docs), config.read_bytes(), (self.repo/"deck_lists.py").read_bytes()
+
+        with self.subTest(check="init rejects the occupied project"):
+            error = self.call("init", "--db", self.database, "--docs-dir", docs, ok=False)
+            self.assertIn("项目投影已归其他数据库", str(error["errors"]))
+        with self.subTest(check="pending is unchanged"):
+            self.assertEqual(tree(pending.parent), pending_before)
+        self.assertEqual((tree(docs), config.read_bytes(), (self.repo/"deck_lists.py").read_bytes()),
+                         projections_before)
+        self.assertTrue((docs/"套牌").is_dir())
+        self.assertEqual(self.call("history")["data"], history_before)
+        self.audit()
+        self.assertFalse(self.database.exists())
+
+    def test_init_no_sync_preserves_interrupted_publication(self):
+        pending = self.interrupt_first_publication()
+        before = tree(self.repo)
+        error = self.call("init", "--no-sync", ok=False)
+        self.assertIn("init 必须同步初始投影", error["errors"])
+        self.assertTrue(pending.is_file(), "init --no-sync removed the pending record")
+        self.assertEqual(tree(self.repo), before)
+        self.assertTrue((self.repo/"vault/套牌").is_dir())
+        self.assertFalse(self.database.exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file permissions")
+    def test_init_registry_keeps_baseline_file_permissions(self):
+        previous_umask = os.umask(0o022)
+        try:
+            self.call("init")
+        finally:
+            os.umask(previous_umask)
+        self.assertEqual(oct(stat.S_IMODE((self.repo/"deck_lists.py").stat().st_mode)), "0o600")
+
+    def test_init_rejects_pending_for_other_database_or_docs(self):
+        for mismatch in ("database", "docs"):
+            with self.subTest(mismatch=mismatch):
+                self.repo = self.base/mismatch
+                self.repo.mkdir()
+                pending = self.interrupt_first_publication()
+                before = tree(self.repo/"vault")
+                pending_before = tree(pending.parent)
+                database = self.database.with_name("other.sqlite3") if mismatch == "database" else self.database
+                docs = self.repo/("other-docs" if mismatch == "docs" else "vault")
+                error = self.call("init", "--db", database, "--docs-dir", docs, ok=False)
+                self.assertEqual(tree(self.repo/"vault"), before)
+                self.assertEqual(tree(pending.parent), pending_before)
+                self.assertIn("孤立 pending", str(error["errors"]))
+                self.assertFalse(database.exists())
+
+    def test_init_retries_after_interrupted_projection_replace(self):
+        docs = self.repo/"vault"
+        target = docs/"套牌总览.md"
+        pending = self.interrupt_replace(target, "init")
+        self.assertFalse(target.exists())
+        temporary, = docs.iterdir()
+        self.assertGreater(temporary.stat().st_size, 0)
+        unrelated = self.repo/"手记.txt"
+        unrelated.write_bytes(b"keep this")
+        self.call("init")
+        self.audit()
+        self.assertFalse(temporary.exists())
+        self.assertFalse(pending.exists())
+        self.assertEqual(unrelated.read_bytes(), b"keep this")
+
+    def test_init_retries_after_interrupted_nested_projection_replace(self):
+        docs = self.repo/"vault/notes"
+        args = ("init", "--db", self.database, "--docs-dir", docs)
+        self.interrupt_replace(docs/"套牌总览.md", *args)
+        self.call(*args)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file permissions")
+    def test_init_retry_preserves_user_created_vault_directory(self):
+        registry = self.repo/"deck_lists.py"
+        pending = self.interrupt_replace(registry, "init")
+        self.assertFalse(registry.exists())
+        docs = self.repo/"vault"
+        docs.mkdir()
+        docs.chmod(0o700)
+        inode = docs.stat().st_ino
+
+        self.call("init")
+        after = docs.stat()
+        self.assertEqual((after.st_ino, stat.S_IMODE(after.st_mode)), (inode, 0o700))
+        self.assertFalse(pending.exists())
+
+    def test_init_keeps_pending_until_projection_directory_can_retry(self):
+        docs = self.repo/"vault"
+        pending = self.interrupt_replace(docs/"套牌总览.md", "init")
+        temporary, = docs.iterdir()
+        unrelated = docs/"手记.txt"
+        unrelated.write_bytes(b"keep this")
+        self.call("init", ok=False)
+        self.assertTrue(pending.exists())
+        self.assertFalse(temporary.exists())
+        self.assertEqual(unrelated.read_bytes(), b"keep this")
+        unrelated.rename(self.repo/unrelated.name)
         self.call("init")
         self.audit()
 
