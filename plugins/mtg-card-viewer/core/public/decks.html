@@ -20,8 +20,8 @@
     <button id="singleton-reclaim" type="button">在此接管为唯一页面</button>
   </section>
 <header class="toolbar"><div class="toolbar-inner">
-      <nav aria-label="查看收藏"><a id="nav-card" href="/">单卡</a> · <a id="nav-binders" href="/binders">牌册</a></nav>
-  <label class="deck-picker">套牌 <select id="deck-select"></select></label>
+  <nav class="nav-tabs" aria-label="页面切换"><a id="nav-card" class="nav-tab" href="/">单卡</a><span class="nav-tab" aria-current="page">套牌</span><a id="nav-binders" class="nav-tab" href="/binders">牌册</a></nav>
+  <label class="deck-picker"><span class="sr-only">套牌</span><select id="deck-select" aria-label="选择套牌"></select></label>
   <div class="segments" aria-label="视图"><button id="visual">卡图</button><button id="text">文本</button></div>
   <select id="group" aria-label="分组方式"><option value="category">按类别</option><option value="mana">按法术力值</option><option value="state">按实体状态</option><option value="flat">平铺</option></select>
   <input id="search" type="search" placeholder="查找牌名、系列、编号、语言或工艺（/）" aria-label="套牌内搜索">

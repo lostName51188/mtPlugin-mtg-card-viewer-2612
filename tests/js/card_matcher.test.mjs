@@ -80,3 +80,17 @@ test('单标签页无 card= 参数的本地面板链接保留方括号内牌名�
   const uiLink = dictionary.match([{ step_index: 0, text: '点击 [Open viewer](http://127.0.0.1:41731/?project=abc) 查看。' }]);
   assert.deepEqual(uiLink, []);
 });
+
+test('缓存译名优先，新旧译名与正面别名均可搜索和扫描；共享正面的缓存不串牌', () => {
+  const row = (en_name, zh_name) => ({ en_name, zh_name });
+  const meta = [row('Front // Back','新版正面 // 新版背面'), row('Twin // One','其一'), row('Twin // Two','其二')];
+  const dict = new CardMatcher([row('Front','旧版正面 // 旧版背面**'),row('Twin','旧版*'),row('Other','本地**')],
+    [], { '替代译名*': 'Front', '仅有别名**': 'Alias Only' }, new Map(meta.map(c => [c.en_name.toLowerCase(), c])));
+  for (const alias of ['Front','旧版正面','新版正面','替代译名','旧版正面 // 旧版背面']) {
+    assert.equal(dict.search(alias)[0].zh_name, meta[0].zh_name);
+    assert.equal(dict.match([{text:'[[' + alias + ']]',step_index:1}])[0].zh_name, meta[0].zh_name);
+  }
+  assert.equal(dict.search('Twin')[0].zh_name, '旧版');
+  assert.equal(dict.search('Other')[0].zh_name, '本地');
+  assert.equal(dict.search('仅有别名')[0].zh_name, '仅有别名');
+});

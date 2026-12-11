@@ -1012,3 +1012,27 @@ test('仅传输错误标记离线，嵌入页跳过 SSE，探活成功后清除�
   await nextRender();
   assert.notEqual(badFrame.byId('server-offline').hidden, false);
 });
+
+test('共图多面牌标题与列表同用完整中英文名，独立双面按当前牌面展示', async () => {
+  const card = { ...balaGed, zh_name:'正面 // 背面',
+    faces:balaGed.faces.map((face, i) => ({ ...face, printed_name:i ? '背面' : '正面' })) };
+  const shared = await viewer({ ...card, separate_images:false });
+  assert.equal(shared.byId('title').textContent, card.zh_name);
+  assert.equal(shared.subtitle(), card.en_name);
+  const separate = await viewer(card);
+  assert.equal(separate.byId('title').textContent, '正面');
+  separate.flip();
+  assert.equal(separate.byId('title').textContent, '背面');
+});
+
+test('三页顶栏导航保持固定顺序的单卡/套牌/牌册页签且当前页带 aria-current', () => {
+  for (const [file, active] of [['index.html', '单卡'], ['decks.html', '套牌'], ['binders.html', '牌册']]) {
+    const nav = asset(file).match(/<nav class="nav-tabs"[^>]*>([\s\S]*?)<\/nav>/)?.[1] || '';
+    const tabs = [...nav.matchAll(/<(a|span)\b([^>]*)>([^<]+)<\/\1>/g)].map(([, tag, attrs, label]) => ({
+      tag, label, current: /\baria-current="page"/.test(attrs),
+    }));
+    assert.deepEqual(tabs.map(t => t.label), ['单卡', '套牌', '牌册'], file);
+    assert.deepEqual(tabs.filter(t => t.current).map(t => t.label), [active], file);
+    assert.ok(tabs.every(t => (t.current ? t.tag === 'span' : t.tag === 'a')), file);
+  }
+});

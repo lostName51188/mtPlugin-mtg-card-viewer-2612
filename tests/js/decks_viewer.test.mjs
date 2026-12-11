@@ -245,6 +245,23 @@ test('实际面板脚本：文本/卡图切换、曲线筛选、增量补图、�
   assert.ok(calls.filter(u=>u.pathname==='/api/deck').every(u=>!u.searchParams.has('refresh')));
 });
 
+for (const separate of [false,true]) test('套牌详情 · ' + (separate ? '翻面切换中英文标题' : '共图多面牌保留完整中英文标题'), async () => {
+  const card = {en_name:'Front // Back',zh_name:'正面 // 背面',separate_images:separate,
+    faces:[{name:'Front',printed_name:'正面'},{name:'Back',printed_name:'背面'}]};
+  const cards = [slot(card.en_name,'神器',2)];
+  const {context,get,pending} = await startPanel({deck,cards,stats:deckStats(cards),tactics:[]});
+  const opening = context.openCard(card.en_name);
+  pending[0](reply({card,vault:{found:false}})); await opening;
+  assert.equal(get('card-modal').open,true);
+  const titles = () => ['title','subtitle'].map(id => get(id).textContent);
+  assert.equal(get('flip').hidden,!separate);
+  if (separate) {
+    assert.deepEqual(titles(),['正面','Front']);
+    get('flip').click();
+    assert.deepEqual(titles(),['背面','Back']);
+  } else assert.deepEqual(titles(),[card.zh_name,card.en_name]);
+});
+
 test('过期元数据没有缺项时仍轮询，替换 404 卡图并释放已显示的旧图', async () => {
   const printing = (name, version, cmc) => {
     const card_id = name + '-' + version;
@@ -285,15 +302,15 @@ test('过期元数据没有缺项时仍轮询，替换 404 卡图并释放已显
   assert.equal(timers.length,0);
 });
 
-test('元数据仍缺失但预取已结束时，退避重拉最多五次', async () => {
+test('元数据仍缺失但预取已结束时，退避重拉最多八次', async () => {
   const detail = {deck,cards:[],stats:deckStats([]),tactics:[],prefetching:false,missing_meta_count:1};
   const {timers,calls} = await startPanel(detail);
-  for (const delay of [1500,3000,6000,6000,6000]) {
+  for (const delay of [1500,3000,5000,6000,6000,6000,6000,6000]) {
     assert.equal(timers[0].ms,delay);
     await timers.shift().fn();
   }
   assert.equal(timers.length,0);
-  assert.equal(calls.filter(u=>u.pathname==='/api/deck').length,6);
+  assert.equal(calls.filter(u=>u.pathname==='/api/deck').length,9);
 });
 
 test('自定义战术目录、库状态与链接白名单', async t => {
@@ -618,4 +635,38 @@ for (const conflict of ['409', 'project_id', null]) test('套牌页事件流中�
     assert.equal(lists(), before + 1);
     assert.equal(ui.calls.filter(url => url.pathname === '/api/deck').at(-1).searchParams.get('id'), '01');
   }
+});
+
+test('单个主将或牌张缓存不可读时，/api/decks 与 /api/deck 回退牌库译名并正常返回其余套牌', async () => {
+  const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+  const goodRecord = { savedAt: Date.now(), zhChecked: true, card: { id, en_name: 'Good Card', zh_name: '缓存译名', faces: [{ name: 'Good Card' }] } };
+  const store = {
+    metaByName: new Map(),
+    readCard(name) {
+      if (name === 'Blocked Commander') throw denied;
+      if (name === 'Good Card') return goodRecord;
+      return null;
+    },
+  };
+  const decks = [
+    { ...deck, deck_id: '01', commanders: [{ en_name: 'Blocked Commander', zh_name: '旧主将译名*' }] },
+    { ...deck, deck_id: '02', commanders: [{ en_name: 'Good Card', zh_name: '旧牌名' }] },
+  ];
+  const vault = {
+    repoDir: '',
+    listDecks: async () => ({ vault_initialized: true, decks }),
+    getDeck: async () => ({ vault_initialized: true, deck: decks[0], cards: [
+      slot('Blocked Commander', '主将', 3, { role: 'commander', zh_name: '旧主将译名*' }),
+      slot('Good Card', '神器', 1, { zh_name: '旧牌名' }),
+    ] }),
+  };
+  const scryfall = { fresh: Boolean, async prefetchCollection() {} };
+  const api = createApi({ store, vault, scryfall });
+  const listRes = await api.routes.get('GET /api/decks')({});
+  assert.equal(listRes.decks.length, 2);
+  assert.equal(listRes.decks[0].commanders[0].zh_name, '旧主将译名');
+  assert.equal(listRes.decks[1].commanders[0].zh_name, '缓存译名');
+  const deckRes = await api.routes.get('GET /api/deck')({ id: '01' });
+  assert.equal(deckRes.cards[0].zh_name, '旧主将译名');
+  assert.equal(deckRes.cards[1].zh_name, '缓存译名');
 });
