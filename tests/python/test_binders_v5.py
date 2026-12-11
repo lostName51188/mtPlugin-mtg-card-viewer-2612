@@ -372,6 +372,42 @@ class BinderTest(unittest.TestCase):
                 conn.execute("INSERT INTO binder_entries(entry_id,en_name,qty,created_at,updated_at) "
                              "VALUES (NULL,?,1,'2026','2026')", (nfd_name,))
 
+    def test_deck_show_attaches_ordered_binder_entries_only_for_unowned_slots(self):
+        p = self.paths
+        (p.repo / CONFIG_NAME).write_text(json.dumps(DEFAULT_CONFIG))
+        seed_vault(p.db, p.docs, p.repo)
+        self.call("sync", "--force-overwrite")
+        b1 = self.call("binder", "create", "--name", "主卡本")["binder_id"]
+        b2 = self.call("binder", "create", "--name", "备卡本")["binder_id"]
+        # Seeded Beta is in pool (qty=2); move it to 主卡本 P2-#4, add another copy to pool and 备卡本 P1-#2.
+        beta_eid = self.call("card", "lookup", "Beta")["binder_entries"][0]["entry_id"]
+        self.apply(
+            dict(op="update_binder", binder_id=b1, sort_order=1),
+            dict(op="update_binder", binder_id=b2, sort_order=2),
+            dict(op="move_entry", entry_id=beta_eid, binder_id=b1, page=2, pocket=4),
+            dict(op="add_entry", binder_id=None, page=None, pocket=None, en_name="Beta", qty=1),
+            dict(op="add_entry", binder_id=b2, page=1, pocket=2, en_name="Beta", qty=1),
+            dict(op="add_entry", binder_id=None, page=None, pocket=None, en_name="Alpha", qty=1),
+        )
+        # Import an owner deck with unowned slots: Beta (in binders + pool), Maybe (not in binder), Alpha (genuine in deck).
+        deck_file = p.db.parent / "import_26.txt"
+        deck_file.write_text("1 Beta\n1 Maybe\n97 Forest\n\n1 Alpha\n", encoding="utf-8")
+        sources = p.db.parent / "sources.json"
+        sources.write_text(json.dumps({"Alpha": "new", "Beta": "unowned", "Maybe": "unowned", "Forest": "unowned"}), encoding="utf-8")
+        self.call("deck", "import", "26", str(deck_file), "--owner", "--default-source", "unowned",
+                  "--source-json", str(sources), "--title", "规划套牌")
+        cards = {c["en_name"]: c for c in self.call("deck", "show", "26")["cards"]}
+        # Named binders come first in sort_order/page/pocket order, followed by unallocated pool.
+        self.assertEqual(cards["Beta"]["physical_status"], "unowned")
+        self.assertEqual(
+            [(e["binder_name"], e["page"], e["pocket"], e["qty"]) for e in cards["Beta"]["binder_entries"]],
+            [("主卡本", 2, 4, 2), ("备卡本", 1, 2, 1), (None, None, None, 1)],
+        )
+        # Truly unowned card has empty binder_entries; genuine in-deck card does not attach binder_entries.
+        self.assertEqual(cards["Maybe"]["binder_entries"], [])
+        self.assertEqual(cards["Alpha"]["physical_status"], "genuine")
+        self.assertEqual(cards["Alpha"]["binder_entries"], [])
+
 
 class WriteGateTest(unittest.TestCase):
     def test_binder_writes_use_binders_module(self):
