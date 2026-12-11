@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.4] - 2026-12-12
+
+- Replace single-select deck status buttons and `#physical` dropdown with multi-select presence-status chips (`正版` / `代牌` / `在途` / `在牌册中` / `未持有`) displaying live per-status card counts, combining cleanly with `仅 GC`, category, color identity, mana curve, and search filters, and auto-hiding on friend decks (#34).
+- Add host-neutral `host.inPlaceNav` support (`wirePeerLink` `inPlace` option plus internal links on `/`, `/decks`, and `/binders`) so embedded sidecars switch views in-place via `_self` while keeping **大屏打开 ↗** (now on all three pages including single-card view) for opening the loopback browser and preserving independent three-tab coexistence in browsers (#34).
+
 ## [1.5.3] - 2026-12-11
 
 - Display unallocated deck cards that already exist in your binders as **在牌册中** instead of **未持有** on `/decks`, showing binder name and page/pocket location (or unfiled pool), aggregating same-slot copies, separating `in_binder_count` from `unowned_count` in overview stats, adding the **仅在牌册中** quick filter, status dropdown/grouping, binder-name search, modal asset badge alignment, and live/deferred `binder_updated` refresh (#31).
