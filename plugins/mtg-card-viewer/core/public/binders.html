@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewer-token" content=""><meta name="viewer-project" content=""><meta name="viewer-browser-url" content="">
+  <title>我的牌册 · MTG</title>
+  <link rel="stylesheet" href="/decks.css"><link rel="stylesheet" href="/binders.css">
+  <script src="/viewer_singleton.js" defer></script><script src="/binders.js" defer></script>
+</head><body>
+<section id="singleton-dormant" class="singleton-dormant" role="alert" hidden>
+  <p id="singleton-dormant-text"></p><button id="singleton-reclaim">在此接管为唯一页面</button>
+</section>
+<header class="toolbar"><div class="toolbar-inner">
+  <nav aria-label="查看收藏"><a id="nav-card" href="/">单卡</a> · <a id="nav-decks" href="/decks">套牌</a></nav>
+  <label class="deck-picker">牌册 <select id="binder-select"></select></label>
+  <button id="new-binder" disabled>+ 新建牌册</button><button id="edit-binder" disabled>⚙ 牌册设置</button>
+  <button id="add-card" disabled>+ 添加牌张</button><button id="reload">刷新</button><button id="theme">主题</button>
+  <a id="open-wide" class="wide-link" target="_blank" rel="noopener noreferrer" hidden>大屏打开 ↗</a>
+  <button id="copy-wide" hidden>复制大屏链接</button><input id="wide-url-fallback" aria-label="手动复制大屏链接" readonly hidden>
+</div></header>
+<main>
+  <p id="migration-banner" class="notice" hidden>当前牌库为 Schema v4，只读浏览已启用。请运行 schema migrate --apply 升级至 Schema v5 后编辑。</p>
+  <p id="external-update-banner" class="notice" role="status" hidden>外部数据已更新，保存时将自动核对冲突</p>
+  <h1 id="scope-title">我的牌册</h1><p id="binder-status" role="status"></p>
+  <div class="bar view-controls">
+    <div class="segments" aria-label="浏览方式"><button id="view-list">文字列表</button><button id="view-grid">卡图网格</button><button id="view-binder">牌册模拟</button></div>
+    <label>分组 <select id="group"><option value="location">按位置/页码</option><option value="mana">按法术力值</option><option value="category">按类别</option><option value="color">按颜色</option><option value="flat">平铺</option></select></label>
+    <input id="search" type="search" aria-label="搜索馆藏" placeholder="搜索牌名、版本、备注（/）">
+  </div>
+  <section class="panel filter-panel" aria-label="馆藏筛选">
+    <div class="bar"><span>标识色</span><div id="colors" class="bar"></div>
+      <select id="color-mode" aria-label="标识色匹配方式"><option value="include">包含</option><option value="exact">精确</option><option value="subset">指挥官子集</option></select>
+      <small id="color-hint" hidden>无色牌在子集模式下已自动包含</small></div>
+    <div class="bar"><span>法术力值</span><div id="cmcs" class="bar"></div>
+      <select id="category" aria-label="类别"><option value="">全部类别</option></select></div>
+    <div class="bar"><div id="quick" class="bar"></div><button id="clear">清除筛选</button><span id="shown" role="status"></span></div>
+  </section>
+  <section id="pager" class="bar" aria-label="牌册翻页" hidden>
+    <button id="prev-page">上一页 ←</button><select id="page-select" aria-label="跳至页码"></select><button id="next-page">下一页 →</button>
+    <select id="spread-mode" aria-label="翻页方式"><option value="single">单页</option><option value="spread">双页对开 1-2</option><option value="book">封面首页 1 / 2-3</option></select>
+    <label><input type="checkbox" id="hit-pages">仅看含筛选命中页</label>
+  </section>
+  <div id="groups"></div>
+</main>
+<aside id="draft-bar" hidden><div class="bar"><strong id="draft-count"></strong><button id="draft-preview">查看变更并确认保存</button><button id="draft-discard">放弃修改</button></div></aside>
+<dialog id="binder-modal" aria-labelledby="binder-heading"><form id="binder-form">
+  <h2 id="binder-heading">新建牌册</h2><label>名称<input id="binder-name" maxlength="64" required></label>
+  <div class="bar" id="presets" aria-label="格位预设"></div>
+  <div class="fields"><label>每页行数<input id="rows" type="number" required min="1" max="8"></label><label>每页列数<input id="cols" type="number" required min="1" max="8"></label><label>总页数<input id="pages" type="number" required min="1" max="200"></label></div>
+  <label>备注<input id="binder-notes" maxlength="500"></label>
+  <div id="layout-controls"><label>布局<select id="layout"><option value="preserve">保留原页格</option><option value="reflow">按序整格重排</option></select></label>
+    <label>超出容量<select id="overflow"><option value="reject">禁止缩容</option><option value="pool">超界牌移回未入册牌仓</option></select></label></div>
+  <p id="capacity-warning" role="status"></p><div class="bar"><button type="submit">加入草稿</button><button type="button" data-close="binder-modal">取消</button><button type="button" id="delete-binder">删除牌册</button></div>
+</form></dialog>
+<dialog id="entry-modal" aria-labelledby="entry-heading"><form id="entry-form">
+  <h2 id="entry-heading">添加牌张</h2>
+  <label>牌名<input id="entry-name" maxlength="200" required autocomplete="off" placeholder="输入中英文牌名"></label><div id="suggestions" class="bar"></div>
+  <label>数量<input id="qty" type="number" min="1" required></label>
+  <label>选择印刷版本<select id="printings"></select></label><p id="printing-status" role="status"></p>
+  <div class="fields"><label>系列代码<input id="set-code" maxlength="10" pattern="[a-zA-Z0-9]{2,10}"></label><label>收藏编号<input id="collector-number" maxlength="32"></label><button id="clear-printing" type="button">清除版本</button></div>
+  <div class="fields"><label>语言<select id="lang"></select></label><label>工艺<select id="finish"></select></label></div>
+  <label>放入位置<select id="dest"></select></label>
+  <div id="coordinates" class="fields"><label>页码<input id="entry-page" type="number" min="1"></label><label>格位<input id="entry-pocket" type="number" min="1"></label></div>
+  <p id="occupants"></p><label>条目备注<input id="note" maxlength="300"></label><p id="entry-error" role="alert"></p>
+  <div class="bar"><button type="submit">加入草稿</button><button type="button" data-close="entry-modal">取消</button></div>
+</form></dialog>
+<dialog id="slot-modal" aria-labelledby="slot-heading"><section class="dialog-content"><h2 id="slot-heading"></h2><ol id="slot-entries"></ol><div class="bar"><button id="slot-add">+ 向此格加牌</button><button data-close="slot-modal">完成</button></div></section></dialog>
+<dialog id="save-modal" aria-labelledby="save-heading"><section class="dialog-content"><h2 id="save-heading">确认牌册变更</h2><p id="save-status" role="status"></p><ol id="save-details"></ol><div id="save-conflicts"></div>
+  <div class="bar"><button id="confirm-save" disabled>确认写入</button><button id="retry-preview">重新预览</button><button data-close="save-modal">返回</button></div></section></dialog>
+<dialog id="card-modal" aria-labelledby="title">
+  <nav class="modal-nav"><button id="previous" aria-label="上一张">←</button><span id="position"></span><button id="next" aria-label="下一张">→</button>
+    <button id="refresh">刷新单卡</button>
+    <a id="open-single" class="modal-link" hidden>在单卡页打开 ↗</a>
+    <button id="edit-current">编辑此条</button><button id="dismiss" aria-label="关闭单卡">关闭 ×</button></nav>
+  <p id="status" role="status"></p>
+  <article id="detail" hidden>
+    <aside class="art-pane"><button id="zoom" aria-label="放大卡图"><img id="art" alt=""></button>
+      <div class="segments"><button id="art-printing" hidden>牌册版本</button><button id="art-en">英文卡图</button><button id="art-zh">中文卡图</button></div>
+      <div class="bar"><button id="flip" hidden>🔄 翻转</button><a id="external" target="_blank" rel="noopener noreferrer">Scryfall ↗</a></div>
+    </aside>
+    <div class="info-pane"><header class="card-head"><h2 id="title"></h2><div class="bar"><span id="subtitle"></span><span id="mana"></span></div>
+      <p id="type-line"></p><div id="traits"></div></header>
+      <section class="panel" id="rules">
+        <div class="bar"><h2>规则说明</h2><div class="segments" role="group" aria-label="规则语言"><button data-mode="zh">中文</button><button data-mode="en">英文</button></div><button id="copy">复制</button></div>
+        <div id="rule-text"></div><small id="copy-status" role="status"></small>
+      </section>
+      <details id="rulings-box" class="panel rulings-box">
+        <summary class="rulings-toggle">
+          <span id="rulings-label">展开规则</span>
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z M14 3v5h5 M9 12h6 M9 16h6"/>
+          </svg>
+        </summary>
+        <div id="rulings-list" aria-live="polite"></div>
+      </details>
+      <section class="panel">
+        <div class="bar"><h2>我的牌册资产</h2><span id="ownership"></span><button id="stock">刷新库存</button></div>
+        <div id="assets"></div>
+      </section>
+
+    </div>
+  </article>
+</dialog>
+<dialog id="lightbox" aria-label="卡图大图"><button id="close">关闭</button><img id="large" alt="放大卡图"></dialog>
+</body></html>

@@ -158,10 +158,8 @@ async function startPanel(detail, { imageResponse, urlClass = URL, deckList = ()
       assert.fail(path);
     }};
   get('group').value = 'category';
-  if (singleton) {
-    runInNewContext(asset('viewer_singleton.js'), context);
-    window.MTGViewerSingleton.createController = singleton;
-  }
+  runInNewContext(asset('viewer_singleton.js'), context);
+  if (singleton) window.MTGViewerSingleton.createController = singleton;
   runInNewContext(script,context);
   await wait();
   return {context,get,observed,timers,calls,signals,pending,seen,modes,filters,eventSignal};

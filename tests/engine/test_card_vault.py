@@ -228,6 +228,7 @@ def seed_vault(db_path, docs_dir, repo_dir):
             en_name="Ancient Tomb", qty=1, cost_or_color="无色",
             status_label="闲置代牌", notes="原有备注", sort_order=1, updated_at=ts,
         ))
+        db.backfill_binder_entries(conn)
         paths = Paths(db_path, docs_dir, repo_dir)
         tactics_file = repo_dir / "tactics/01_test.tactics.json"
         save_state(conn, paths, tactics_file, projections.digest(tactics_file.read_bytes()), "seed")
@@ -305,7 +306,8 @@ class VaultTest(unittest.TestCase):
             conn.execute("PRAGMA foreign_keys=OFF")
             conn.execute("PRAGMA ignore_check_constraints=ON")
             from card_vault import printings
-            printings.assign(conn, "binder", "Beta", dict(set_code="abc", collector_number="10"), 1)
+            from card_vault import binders
+            binders.entries_set_printing(conn, "Beta", dict(set_code="abc", collector_number="10"), 1)
             conn.execute("UPDATE item_printings SET qty=1.5,lang='english'")
             put(conn, "card_printings", dict(en_name="Beta", set_code="abc", collector_number="99", updated_at=now()))
             errors = {r["code"] for r in validate_all(conn)}
@@ -614,7 +616,7 @@ class VaultTest(unittest.TestCase):
             tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
             references = {t for t in tables for fk in conn.execute(f'PRAGMA foreign_key_list("{t}")')
                           if fk[2] == "cards" and fk[4] == "en_name"}
-        self.assertLessEqual(references, set(RENAME_TABLES))
+        self.assertEqual(references - set(RENAME_TABLES), {"binder_items", "binder_entries", "item_printings"})
 
     def seed_active_printings(self):
         self.call("printing", "set", "Alpha", "--location", "deck:01", "--set", "cmm", "--collector-number", "7")
@@ -1354,7 +1356,7 @@ class VaultTest(unittest.TestCase):
         self.call("schema", "migrate", "--apply", "--reason", "旧库升级")
         self.call("catalog", "sync-colors", "--from-json", str(path), "--agent", "test-agent", "--reason", "旧库回填")
         with closing(connect(self.db)) as conn:
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "4")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "5")
         self.assertEqual(self.lookup("Beta")["card"]["color_identity"], "G")
         self.assertEqual(self.call("audit", "--check-projections")["errors"], [])
 

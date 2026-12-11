@@ -2,8 +2,12 @@ import { randomBytes } from 'node:crypto';
 import { Server } from 'node:http';
 import { readFileSync, statSync } from 'node:fs';
 
+import { binderBodyLimit, tokenMatches } from '../core/binder_payload.mjs';
+
+const pages = new Map([['/', '/index.html'], ['/decks', '/decks.html'], ['/binders', '/binders.html']]);
+const csp = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'";
 const assets = new Map([['/styles.css', 'text/css'], ['/app.js', 'application/javascript'],
-  ['/viewer_singleton.js', 'application/javascript'], ['/decks.css', 'text/css'], ['/decks.js', 'application/javascript']]);
+  ['/viewer_singleton.js', 'application/javascript'], ['/binders.css', 'text/css'], ['/binders.js', 'application/javascript'], ['/decks.css', 'text/css'], ['/decks.js', 'application/javascript']]);
 const asset = path => new URL('../core/public' + path, import.meta.url);
 const conflict = '该链接属于另一项目，请在当前对话重新打开';
 
@@ -19,16 +23,16 @@ function listen(server, port) {
   });
 }
 
-async function readBody(req) {
+async function readBody(req, limit = 256 * 1024) {
   const chunks = [];
   let size = 0;
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 256 * 1024) throw Object.assign(new Error('粘贴内容过长'), { status: 413 });
+    if (size > limit) throw Object.assign(new Error('请求内容过长'), { status: 413, code: 'PAYLOAD_TOO_LARGE' });
     chunks.push(chunk);
   }
   try { return JSON.parse(Buffer.concat(chunks).toString()); }
-  catch { throw Object.assign(new Error('无效的 JSON'), { status: 400 }); }
+  catch { throw Object.assign(new Error('无效的 JSON'), { status: 400, code: 'INVALID_INPUT' }); }
 }
 
 class ViewerServer extends Server {
@@ -40,12 +44,12 @@ class ViewerServer extends Server {
   }
 }
 
-export async function startHttp({ projectId, api, allowedOrigins = process.env.WORKBUDDY_ALLOWED_ORIGINS || '' }) {
+export async function startHttp({ projectId, api, token = randomBytes(32).toString('hex'), allowedOrigins = process.env.WORKBUDDY_ALLOWED_ORIGINS || '' }) {
   const origins = new Set(allowedOrigins.split(',').map(s => s.trim()).filter(s => s && s !== 'null' && s !== '*'));
-  const token = randomBytes(32).toString('hex');
   const cooldown = new Map();
   async function handle(req, res) {
     function send(status, type, body) {
+      if (type.startsWith('text/html')) res.setHeader('Content-Security-Policy', csp);
       res.writeHead(status, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
       res.end(body);
     }
@@ -58,11 +62,11 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
     const url = new URL(req.url, 'http://127.0.0.1');
     const path = url.pathname;
     if (url.searchParams.getAll('project').some(id => id !== projectId)) {
-      if (['/', '/decks'].includes(path)) return send(409, 'text/html; charset=utf-8', '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><h1>' + conflict + '</h1></html>');
+      if (pages.has(path)) return send(409, 'text/html; charset=utf-8', '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><h1>' + conflict + '</h1></html>');
       return json(409, { error: conflict });
     }
-    if (req.method === 'GET' && ['/', '/decks'].includes(path)) {
-      let html = readFileSync(asset(path === '/decks' ? '/decks.html' : '/index.html'), 'utf8')
+    if (req.method === 'GET' && pages.has(path)) {
+      let html = readFileSync(asset(pages.get(path)), 'utf8')
         .replace('name="viewer-token" content=""', 'name="viewer-token" content="' + token + '"')
         .replace('name="viewer-project" content=""', 'name="viewer-project" content="' + projectId + '"');
       for (const name of assets.keys()) {
@@ -83,7 +87,16 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
         return send(204, 'text/plain', '');
       }
     }
-    if (!(allowed || req.headers['x-viewer-token'] === token || ['none', 'same-origin'].includes(req.headers['sec-fetch-site']))) {
+    const binderWrite = req.method === 'POST' && path.startsWith('/api/binders/');
+    if (binderWrite) {
+      if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+        return json(415, { error: '需要 application/json', error_code: 'UNSUPPORTED_MEDIA_TYPE' });
+      }
+      const site = req.headers['sec-fetch-site'], origin = req.headers.origin;
+      const local = ['127.0.0.1', 'localhost', '[::1]'].some(host => origin === 'http://' + host + ':' + port);
+      if (!tokenMatches(req.headers['x-viewer-token'], token) || (site !== undefined && site !== 'same-origin') ||
+          (origin !== undefined && !local && !allowed)) return json(403, { error: '无权保存牌册' });
+    } else if (!(allowed || req.headers['x-viewer-token'] === token || ['none', 'same-origin'].includes(req.headers['sec-fetch-site']))) {
       return json(403, { error: '请从本项目查牌面板访问' });
     }
     if (req.method === 'GET' && path === '/api/events') {
@@ -96,11 +109,19 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
       const unsubscribeDeck = api.onDeckFocusChange?.(focus => {
         res.write('event: deck_focus\ndata: ' + JSON.stringify(focus) + '\n\n');
       });
+      const unsubscribeBinder = api.onBinderFocusChange?.(focus => {
+        res.write('event: binder_focus\ndata: ' + JSON.stringify(focus) + '\n\n');
+      });
+      const unsubscribeUpdates = api.onBinderUpdate?.(({ revision }) => {
+        res.write('event: binder_updated\ndata: ' + JSON.stringify({ revision }) + '\n\n');
+      });
       const heartbeat = setInterval(() => res.write(': ping\n\n'), 25000);
       res.once('close', () => {
         clearInterval(heartbeat);
         unsubscribe();
         unsubscribeDeck?.();
+        unsubscribeBinder?.();
+        unsubscribeUpdates?.();
         server.streams.delete(res);
       });
       return;
@@ -125,7 +146,8 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
       const timeout = setTimeout(() => imageRequest.abort(), 12000);
       res.once('close', () => { clearTimeout(timeout); imageRequest.abort(); });
     }
-    const result = await handler(req.method === 'POST' ? await readBody(req) : query, imageRequest?.signal);
+    const result = await handler(req.method === 'POST' ? await readBody(req, binderWrite ? binderBodyLimit : undefined) : query,
+      binderWrite ? { token: req.headers['x-viewer-token'] } : imageRequest?.signal);
     if (res.destroyed) return;
     // A first lookup can resolve an unknown name to a printing ID.
     if (expires && result?.card?.id) cooldown.set(result.card.id, expires);
@@ -135,8 +157,10 @@ export async function startHttp({ projectId, api, allowedOrigins = process.env.W
   }
   const server = new ViewerServer((req,res) => {
     handle(req,res).catch(error => {
+      if (error.status === 413) res.setHeader('Connection', 'close');
       res.writeHead(error.status || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: error.status ? error.message : '本地查牌服务读取失败' }));
+      res.end(JSON.stringify({ error: error.status ? error.message : '本地查牌服务读取失败',
+        ...(error.status && error.code && { error_code: error.code }) }));
     });
   });
   try { await listen(server, preferredPort(projectId)); }

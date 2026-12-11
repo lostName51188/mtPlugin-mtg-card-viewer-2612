@@ -925,3 +925,157 @@ for (const kind of ['单卡', '指定印刷']) {
     assert.deepEqual(calls.map(c => c.url.href), [source]);
   });
 }
+
+// 空壳印次：带 lang 但 printed_name 为空。取 data[0] 会把「有中文印次」误当成「有中文」。
+const shell = { printed_name: null, set: 'pl24', collector_number: '7', released_at: '2024-02-08' };
+const solid = { printed_name: '龙袭风暴', set: 'ima', collector_number: '125', released_at: '2017-11-17' };
+const dualFace = { printed_name: null, set: 'tst', collector_number: '1',
+  card_faces: [{ printed_name: '酸液吐息' }, { printed_name: '酸液吞咽' }] };
+
+test('chinese() 跳过空壳印次，取第一条真带中文名的印次', async t => {
+  const { client } = setup(t, url => url.pathname === '/cards/search' ? { data: [shell, solid] } : null);
+  assert.equal((await client.chinese(base.oracle_id, 'zhs'))?.printed_name, '龙袭风暴');
+});
+
+test('chinese() 双面牌：顶层 printed_name 为空时看 card_faces', async t => {
+  const { client } = setup(t, url => url.pathname === '/cards/search' ? { data: [shell, dualFace] } : null);
+  assert.equal((await client.chinese(base.oracle_id, 'zhs'))?.set, 'tst');
+});
+
+test('chinese() 全部是空壳印次时返回 null，交回 lookupChinese 回落 mtgch', async t => {
+  const { client } = setup(t, url => url.pathname === '/cards/search' ? { data: [shell, shell] } : null);
+  assert.equal(await client.chinese(base.oracle_id, 'zhs'), null);
+});
+
+test('印刷查询转义、跨页合并语言与工艺、三页上限及七天磁盘缓存', async t => {
+  const name = 'A "B" \\ C';
+  const print = { set: 'tst', set_name: 'Test', collector_number: '1', released_at: '2025-01-01', id, rarity: 'rare' };
+  let failure = '';
+  const { client, dir, store, calls } = setup(t, url => {
+    if (failure === '404') return null;
+    if (failure) throw Error('离线');
+    assert.equal(url.pathname, '/cards/search');
+    const p = url.searchParams;
+    assert.equal(p.get('q'), '!"A \\"B\\" \\\\ C"');
+    for (const [k, v] of Object.entries({ unique: 'prints', include_multilingual: 'true', order: 'released', dir: 'desc' })) assert.equal(p.get(k), v);
+    const n = Number(p.get('page') || 1);
+    return { data: [{ ...print, lang: ['zhs', 'ja', 'en'][n-1], finishes: n === 2 ? ['foil'] : ['nonfoil'] }], has_more: true };
+  });
+  const result = await client.getCardPrintings(name);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(result, { truncated: true, printings: [{ set_code: 'tst', set_name: 'Test', collector_number: '1',
+    released_at: '2025-01-01', rarity: 'rare', finishes: ['nonfoil', 'foil'], langs: ['en', 'ja', 'zhs'], scryfall_id: id }] });
+  assert.deepEqual(new CacheStore(dir).readPrintings(name), result);
+  assert.deepEqual(await client.getCardPrintings(name), result);
+  assert.equal(calls.length, 3);
+  const [file] = readdirSync(join(dir, 'printing-lists'));
+  assert.match(file, /^[a-f0-9]{40}\.json$/);
+  writeFileSync(join(dir, 'printing-lists', file), JSON.stringify({ savedAt: Date.now() - 7 * DAY, data: result }));
+  assert.equal(store.readPrintings(name), null);
+  for (failure of ['404', 'offline']) {
+    const error = await client.getCardPrintings(name, { refresh: true });
+    assert.deepEqual(error.printings, []); assert.equal(error.truncated, false); assert.ok(error.error);
+  }
+});
+
+test('牌册快照补全正面 CMC、指定版本双面图和离线地牌，后台补取缺项', async () => {
+  const names = [], seen = [];
+  const record = { card: { en_name: 'Front // Back', zh_name: '正面', cmc: 9, layout: 'modal_dfc', separate_images: true,
+    has_zh_print: true, color_identity: 'UR', scryfall_uri: 'https://scryfall.com/card/tst/1',
+    faces: [{ type_line: 'Creature', mana_cost: '{1}{U}', image_url_en: '/en', image_url_zh: '/zh' }] } };
+  const entries = [{ en_name: 'Front // Back', set_code: 'tst', collector_number: '1', lang: 'ja' },
+    { en_name: 'Land', primary_category: '地牌', mana_cost: '{2}', scryfall_uri: 'https://foreign.example/card' }];
+  const api = createApi({ store: { readCard: name => name.startsWith('Front') ? record : null, metaByName: new Map() },
+    scryfall: { fresh: Boolean, async prefetchCollection(batch) { names.push(...batch); } },
+    vault: { async getBinder(scope) { seen.push(scope); return { state_revision: 'snapshot', entries }; } } });
+  const get = api.routes.get('GET /api/binder');
+  assert.equal((await get({ id: 'bd_a' })).status, 400);
+  const result = await get({});
+  assert.deepEqual(seen, ['pool']);
+  assert.equal(result.state_revision, 'snapshot');
+  assert.equal(result.missing_meta_count, 1);
+  assert.equal(result.prefetching, true);
+  assert.deepEqual(names, ['Land']);
+  const [front, land] = result.entries;
+  assert.deepEqual([front.cmc, front.mana_cost, front.zh_name, front.image_url_en, front.image_url_zh], [2, '{1}{U}', '正面', '/en', '/zh']);
+  assert.equal(new URL(front.printing_image_url_back, 'http://viewer').searchParams.get('face'), '1');
+  assert.equal(land.cmc, 0); assert.equal(land.scryfall_uri, '');
+});
+
+test('getCardDetails() 在 Scryfall 全部空壳时实际回落 mtgch', async t => {
+  const { client, store, calls } = setup(t, url => {
+    if (url.pathname === '/cards/named') return base;
+    if (url.pathname === '/cards/search') return { data: [shell, { ...shell, printed_name: '   ' }] };
+    if (url.hostname === 'mtgch.com') return { items: [mtgchItem] };
+    return null;
+  });
+  const card = await client.getCardDetails(base.name);
+  assert.deepEqual(calls.map(c => c.url.pathname), ['/cards/named', '/cards/search', '/api/v2/result']);
+  assert.equal(card.has_zh_print, true);
+  assert.equal(card.zh_source, 'mtgch');
+  assert.equal(card.zh_name, '阳光戒');
+  assert.equal(store.readCard(base.name).zhCheckedVersion, 2);
+});
+
+test('存量空壳中毒缓存（v1.3/v1.4）会在下次读取时自动自愈', async t => {
+  for (const legacy of [
+    { zh_source: 'scryfall', zhCheckedVersion: 2 },
+    { zh_source: undefined, zhCheckedVersion: undefined },
+  ]) {
+    const { client, store, calls } = setup(t, url => {
+      if (url.pathname === '/cards/search') return { data: [shell, solid] };
+      return null;
+    });
+    const poisoned = {
+      savedAt: Date.now(), zhChecked: true, images: { en: [uris('sol').normal], zh: [uris('pl24').normal] },
+      ...(legacy.zhCheckedVersion ? { zhCheckedVersion: legacy.zhCheckedVersion } : {}),
+      card: {
+        id, oracle_id: base.oracle_id, en_name: base.name, zh_name: '', has_zh_print: true,
+        ...(legacy.zh_source ? { zh_source: legacy.zh_source } : {}),
+        zh_print_set: 'pl24', zh_print_set_name: 'Year of the Dragon 2024',
+        layout: 'normal', separate_images: false, mana_cost: '', cmc: null, scryfall_uri: '',
+        commander_legal: 'legal', prices: {}, is_game_changer: false, color_identity: 'C',
+        faces: [{ name: base.name, printed_name: '', printed_type_line: '', printed_text: '',
+          type_line: '', oracle_text: base.oracle_text, mana_cost: '', power: null, toughness: null,
+          loyalty: null, image_url_en: '/api/image?id=' + id + '&face=0&lang=en', image_url_zh: null }],
+      },
+    };
+    store.writeCard(poisoned);
+    const healed = await client.getCardDetails(base.name);
+    assert.equal(healed.zh_name, '龙袭风暴');
+    assert.equal(healed.zh_print_set, 'ima');
+    assert.equal(healed.zh_source, 'scryfall');
+    assert.deepEqual(calls.map(c => c.url.pathname), ['/cards/search']);
+    await client.getCardDetails(base.name);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('空壳中毒缓存自愈遇到 mtgch 临时故障时写入十分钟退避', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { client, store, calls } = setup(t, url => {
+    if (url.pathname === '/cards/search' && url.searchParams.get('q')?.endsWith('lang:zhs')) return { data: [shell] };
+    if (url.hostname === 'mtgch.com') return new Response(null, { status: 503 });
+    return null;
+  });
+  store.writeCard({
+    savedAt: now, zhChecked: true, zhCheckedVersion: 2, images: { en: [uris('sol').normal], zh: [] },
+    card: {
+      id, oracle_id: base.oracle_id, en_name: base.name, zh_name: '', has_zh_print: true,
+      zh_source: 'scryfall', zh_print_set: 'mrd', zh_print_set_name: 'Mirrodin',
+      layout: 'normal', separate_images: false, mana_cost: '', cmc: null, scryfall_uri: '',
+      commander_legal: 'legal', prices: {}, is_game_changer: false, color_identity: 'C',
+      faces: [{ name: base.name, printed_name: '', printed_type_line: '', printed_text: '',
+        type_line: '', oracle_text: base.oracle_text, mana_cost: '', power: null, toughness: null,
+        loyalty: null, image_url_en: '/api/image?id=' + id + '&face=0&lang=en', image_url_zh: null }],
+    },
+  });
+  const card = await client.getCardDetails(base.name);
+  assert.equal(card.has_zh_print, false);
+  const saved = store.readCard(base.name);
+  assertRetry(saved, 'zhCheckedVersion', now);
+  const count = calls.length;
+  await client.getCardDetails(base.name);
+  assert.equal(calls.length, count);
+});

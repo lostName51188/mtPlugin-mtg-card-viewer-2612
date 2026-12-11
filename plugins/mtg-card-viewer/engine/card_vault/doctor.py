@@ -65,13 +65,13 @@ def run(args):
     def database(conn, p):
         info = db.raw_schema_info(conn)
         v = info["schema_version"]
-        legacy = v in ("1", "2", "3")
-        level = "PASS" if v == "4" else "WARN" if legacy else "FAIL"
+        legacy = v in db.SUPPORTED_SCHEMA_VERSIONS and v != db.SCHEMA_VERSION
+        level = "PASS" if v == db.SCHEMA_VERSION else "WARN" if legacy else "FAIL"
         add("schema_version", level, f"{v}，可执行 schema migrate" if legacy or v == "3-local" else v)
         add("schema_family", ("PASS" if info["schema_family"] == db.SCHEMA_FAMILY else "FAIL")
-            if v == "4" else "SKIP", info["schema_family"])
-        columns = (db.V4_TABLE_COLUMNS if v == "4" else
-                   {**db.V3_TABLE_COLUMNS, **migrate.LOCAL_COLUMNS} if v == "3-local" else db.V3_TABLE_COLUMNS)
+            if v in ("4", "5") else "SKIP", info["schema_family"])
+        columns = ({**db.V3_TABLE_COLUMNS, **migrate.LOCAL_COLUMNS} if v == "3-local"
+                   else db.VERSION_TABLE_COLUMNS.get(v, db.V3_TABLE_COLUMNS))
         actual = set(info["tables"])
         extra = sorted(actual - columns.keys())
         missing = sorted(columns.keys() - actual)
