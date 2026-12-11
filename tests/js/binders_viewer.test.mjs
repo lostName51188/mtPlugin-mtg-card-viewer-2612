@@ -42,7 +42,7 @@ function element(tag) {
   };
 }
 const reply = (data,status = 200) => ({ok:status < 400,status,json:async () => structuredClone(data)});
-async function panel({state = snapshot(),storage = new Map(),id = bid,loopback = '',response,binderServer,readDetail,cardDetail,health = assert.fail,skipSse = true} = {}) {
+async function panel({state = snapshot(),storage = new Map(),id = bid,loopback = '',response,binderServer,readDetail,cardDetail,cardVault,health = assert.fail,skipSse = true,topLevel = true} = {}) {
   const nodes = new Map();
   for (const [tagMarkup, tag, id] of html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
     const node = element(tag);
@@ -57,8 +57,8 @@ async function panel({state = snapshot(),storage = new Map(),id = bid,loopback =
   const docNodes = new Map(['main','header.toolbar','.info-pane'].map(k => [k,element('div')]));
   const timers = [], listeners = new Map(), peers = [], requests = [], observed = new Set(), imageSignals = [];
   let owner, observe, eventController;
-  const controller = {isTopLevel:()=>true,isDormant:()=>false,windowTarget:kind=>'test-'+kind,
-    openPeer(...args) { peers.push(args); return true; },reclaim() { owner.onDormantChange(false); owner.onResume(); }};
+  const controller = {isTopLevel:()=>topLevel,isDormant:()=>false,windowTarget:kind=>'test-'+kind,
+    openPeer(...args) { peers.push(args); return topLevel; },reclaim() { owner.onDormantChange(false); owner.onResume(); }};
   const window = {__MTG_HOST__:{skipSse,browserUrl:loopback},confirm:()=>true,
     addEventListener(k,fn) { listeners.set(k,fn); }, removeEventListener(k,fn) { if (listeners.get(k) === fn) listeners.delete(k); },
     matchMedia:()=>({matches:false,addEventListener(){}})};
@@ -95,7 +95,7 @@ async function panel({state = snapshot(),storage = new Map(),id = bid,loopback =
         return new Promise((_,reject) => opts.signal.addEventListener('abort',()=>reject(Error('aborted'))));
       }
       if (route === '/api/card') return reply({card:cardDetail || {id:'id',en_name:'Sol Ring',faces:[{name:'Sol Ring',oracle_text:'Add mana.'}],scryfall_uri:'https://scryfall.com/card/cmm/410'},
-        vault:{found:false}});
+        vault:cardVault || {found:false}});
       assert.fail('Unhandled '+route);
     }};
   for (const [k,v] of Object.entries({group:'location','color-mode':'include','spread-mode':'single'})) get(k).value = v;
@@ -287,6 +287,33 @@ test('单例聚焦、两种休眠原因、回收、侧边栏链接与独立的�
   const wide = await panel({loopback:'http://127.0.0.1:48321/decks?project=p&deck=01'});
   assert.equal(wide.get('open-wide').href,'http://127.0.0.1:48321/binders?project=p&binder='+bid);
   assert.equal(wide.get('nav-decks').target,'_blank'); assert.equal(wide.get('nav-card').href,'http://127.0.0.1:48321/?project=p');
+});
+test('同源 iframe 内三处出口改为同框切换，loopback 外链保持新窗口',async () => {
+  const cardVault = {found:true,own_deck_cards:[{deck_id:'01',deck_title:'龙族军团',qty:1,physical_status:'genuine'}],
+    friend_deck_cards:[],binder_items:[],binder_entries:[],idle_proxies:[],in_transit_items:[]};
+  const p = await panel({topLevel:false,cardVault});
+  for (const id of ['nav-card','nav-decks']) {
+    assert.equal(p.get(id).target,'_self');
+    assert.equal(p.get(id).onclick,undefined);
+    assert.equal(p.get(id).rel,undefined);
+  }
+  p.get('nav-card').click(); p.get('nav-decks').click();
+  assert.deepEqual(p.peers,[]);
+  await p.find('阳光戒指 · Sol Ring').click(); await wait();
+  assert.equal(p.get('open-single').target,'_self');
+  const event = {button:0,preventDefault(){ this.defaultPrevented = true; }};
+  p.get('open-single').onclick(event);
+  assert.ok(!event.defaultPrevented);
+  assert.ok(p.get('card-modal').open);
+  const deck = allNodes(p.get('assets')).find(n => n.tag === 'a' && n.className === 'deck-link');
+  assert.equal(deck.href,'/decks?deck=01&project=p');
+  assert.equal(deck.target,'_self');
+  deck.onclick(event);
+  assert.ok(!event.defaultPrevented);
+  const wide = await panel({topLevel:false,loopback:'http://127.0.0.1:48321/decks?project=p&deck=01'});
+  assert.equal(wide.get('nav-decks').target,'_blank');
+  assert.equal(wide.get('nav-decks').rel,'noopener noreferrer');
+  assert.equal(wide.get('nav-card').target,'_blank');
 });
 test('CSP、DOM 安全、主题切换与 WCAG AA 实际文字色组合',async () => {
   assert.doesNotMatch(html+script,/innerHTML|src=["']https?:/);

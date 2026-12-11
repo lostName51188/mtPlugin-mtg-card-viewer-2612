@@ -343,9 +343,15 @@
     if (project) params.set('project', project);
     if (validBinder(binderId)) params.set('binder', binderId);
     link.href = loopback ? loopback[kind + 'Url'](binderId) : paths[kind] + (params.size ? '?' + params : '');
-    if (loopback || !controller?.isTopLevel()) {
+    if (loopback) {
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
+      return;
+    }
+    // A same-origin frame cannot open a popup, so it switches pages in place.
+    if (!controller?.isTopLevel()) {
+      link.target = '_self';
+      link.removeAttribute('rel');
       return;
     }
     link.target = controller.windowTarget(kind);

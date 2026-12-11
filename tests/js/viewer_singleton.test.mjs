@@ -58,7 +58,7 @@ function browser() {
         }
       }
     };
-    runInNewContext(script, { window: win, location: win.location, URL, Date: { now: () => time } });
+    runInNewContext(script, { window: win, location: win.location, URL, URLSearchParams, Date: { now: () => time } });
     const api = win.MTGViewerSingleton;
     const controller = api.createController({ kind, scope, canYield, initialCommand,
       onSuspend: () => events.push('suspend'), onResume: () => events.push('resume'),
@@ -442,6 +442,33 @@ test('storage 传输接管，拒绝重复 nonce，最多保留最近 64 条', ()
   for (let i = 0; i < 64; ++i) send(String(i));
   send('first');
   assert.equal(next.commands.length, 66);
+});
+
+test('同源 iframe 无外部浏览器地址时改为同框切换，loopback 与顶层页出口不变', () => {
+  const b = browser();
+  const frame = b.tab('frame', 'card', { frame: true }), top = b.tab('top', 'card');
+  assert.equal(frame.controller.isTopLevel(), false);
+  const anchor = () => ({ href: '', target: '', rel: '', onclick: null, removeAttribute(key) { delete this[key]; } });
+  const framed = anchor();
+  frame.api.wirePeerLink(framed, 'decks', { project: 'p', controller: frame.controller });
+  assert.equal(framed.href, '/decks?project=p');
+  assert.equal(framed.target, '_self');
+  assert.equal(framed.onclick, null);
+  assert.ok(!('rel' in framed));
+  const framedBinder = anchor();
+  frame.api.wirePeerLink(framedBinder, 'binders', { project: 'p', controller: frame.controller, binderId: 'bd_0a' });
+  assert.equal(framedBinder.href, '/binders?project=p&binder=bd_0a');
+  assert.equal(framedBinder.target, '_self');
+  const wide = anchor();
+  frame.api.wirePeerLink(wide, 'decks', { project: 'p', controller: frame.controller, browserUrl: origin + '/decks?project=p' });
+  assert.equal(wide.href, origin + '/decks?project=p');
+  assert.equal(wide.target, '_blank');
+  assert.equal(wide.rel, 'noopener noreferrer');
+  const named = anchor();
+  top.api.wirePeerLink(named, 'decks', { project: 'p', controller: top.controller });
+  assert.equal(named.href, '/decks?project=p');
+  assert.equal(named.target, 'mtg-viewer:decks:p');
+  assert.equal(typeof named.onclick, 'function');
 });
 
 test('宿主拒绝存储、通道或窗口操作时页面仍可用', () => {

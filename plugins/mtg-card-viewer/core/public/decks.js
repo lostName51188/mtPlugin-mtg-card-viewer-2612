@@ -848,7 +848,7 @@ function syncSingleLink(cardName) {
     link.title = '在浏览器单卡页打开';
     return;
   }
-  link.target = singleton?.isTopLevel() ? singleton.windowTarget('card') : '_blank';
+  link.target = singleton?.isTopLevel() ? singleton.windowTarget('card') : '_self';
   link.removeAttribute('rel');
   link.title = '在单卡页打开';
   link.onclick = e => {

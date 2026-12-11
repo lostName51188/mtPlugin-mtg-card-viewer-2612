@@ -122,7 +122,7 @@ function deckLink(id, label) {
   const link = el('a', label, 'deck-link');
   const urls = window.MTGViewerSingleton.parseLoopbackBrowserUrls(host.browserUrl || meta('viewer-browser-url'));
   link.href = urls ? urls.decksUrl(String(id)) : '/decks?' + new URLSearchParams({ deck:id, ...(project && {project}) });
-  link.target = urls || !singleton?.isTopLevel() ? '_blank' : singleton.windowTarget('decks');
+  link.target = urls ? '_blank' : singleton?.isTopLevel() ? singleton.windowTarget('decks') : '_self';
   link.rel = 'noopener noreferrer';
   if (!urls) link.onclick = e => {
     if (!e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0 &&
@@ -425,7 +425,7 @@ function syncSingleLink(cardName) {
     link.title = '在浏览器单卡页打开';
     return;
   }
-  link.target = singleton?.isTopLevel() ? singleton.windowTarget('card') : '_blank';
+  link.target = singleton?.isTopLevel() ? singleton.windowTarget('card') : '_self';
   link.removeAttribute('rel');
   link.title = '在单卡页打开';
   link.onclick = e => {

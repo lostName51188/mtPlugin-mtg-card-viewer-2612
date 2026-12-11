@@ -604,6 +604,28 @@ test('弹窗直达单卡页，保留修饰键、拦截回退和外链；休眠�
   }
 });
 
+test('同源 iframe 内单卡出口与页签改为同框切换，不拦截默认导航', async () => {
+  const opened = [];
+  const singleton = () => ({ isDormant: () => false, isTopLevel: () => false, windowTarget: k => 'test:' + k,
+    openPeer(...args) { opened.push(structuredClone(args)); return false; } });
+  const cards = [slot('A & B', '神器', 3)];
+  const detail = { deck, cards, stats: deckStats(cards), tactics: [] };
+  const { context, get } = await startPanel(detail, { singleton });
+  void context.openCard('A & B');
+  const link = get('open-single');
+  assert.equal(link.href, '/?card=A+%26+B&project=p');
+  assert.equal(link.target, '_self');
+  const event = { button: 0, preventDefault() { this.defaultPrevented = true; } };
+  link.onclick(event);
+  assert.ok(!event.defaultPrevented);
+  assert.ok(get('card-modal').open);
+  assert.deepEqual(opened.length, 1);
+  for (const id of ['nav-card', 'nav-binders']) {
+    assert.equal(get(id).target, '_self');
+    assert.equal(get(id).onclick, undefined);
+  }
+});
+
 for (const conflict of ['409', 'project_id', null]) test('套牌页事件流中断后核对原项目和所选套牌 · ' + (conflict || '同项目'), async () => {
   let stream, probes = 0;
   const detail = {deck, cards:[], stats:deckStats([]), tactics:[]};

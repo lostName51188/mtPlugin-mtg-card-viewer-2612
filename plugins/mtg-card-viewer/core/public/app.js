@@ -189,7 +189,7 @@ function deckLink(id, label) {
     link.rel = 'noopener noreferrer';
     link.title = '在浏览器套牌页打开';
   } else {
-    link.target = singleton?.isTopLevel() ? singleton.windowTarget('decks') : '_blank';
+    link.target = singleton?.isTopLevel() ? singleton.windowTarget('decks') : '_self';
     link.title = '在套牌页打开';
     link.onclick = e => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;

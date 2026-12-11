@@ -754,7 +754,7 @@ test('资产套牌默认收起，合法链接保留项目，中文规则标记 m
       const link = group.children[1].children.find(n => n.tag === 'a');
       assert.equal(link.href, custom?.startsWith('/custom') ? custom : '/decks?deck=' + id + '&project=a%26b');
       assert.equal(link.className, 'deck-link');
-      assert.equal(link.target, '_blank');
+      assert.equal(link.target, '_self');
       assert.equal(typeof link.onclick, 'function');
     }
     assert.ok([friend, transit].every(group => !group.children[2].children.some(n => n.tag === 'a')));
@@ -809,6 +809,31 @@ test('单卡资产复用同源套牌页，保留修饰键和原生回退，休�
   assert.equal(native.target, '_blank');
   assert.equal(native.rel, 'noopener noreferrer');
   assert.equal(native.onclick, undefined);
+});
+
+test('同源 iframe 内套牌、牌册位置与页签改为同框切换，不拦截默认导航', async () => {
+  const opened = [];
+  const singleton = () => ({ isTopLevel: () => false, isDormant: () => false, windowTarget: k => 'test:' + k,
+    openPeer(...args) { opened.push(structuredClone(args)); return false; } });
+  const vault = { found: true, own_deck_cards: [{ deck_id: '01', deck_title: '本人', qty: 1, physical_status: 'genuine' }],
+    friend_deck_cards: [], binder_items: [{ qty: 2 }],
+    binder_entries: [{ binder_name: '主卡本', binder_id: 'bd_12', page: 1, pocket: 3, qty: 2 }], idle_proxies: [], in_transit_items: [], precon_maybe_items: [] };
+  const ui = await viewer(balaGed, vault, { singleton, events: () => new Promise(() => {}) });
+  const event = { button: 0, preventDefault() { this.defaultPrevented = true; } };
+  const deck = ui.byId('assets').children[0].children[1].children.find(n => n.tag === 'a');
+  assert.equal(deck.href, '/decks?deck=01&project=project-a');
+  assert.equal(deck.target, '_self');
+  deck.onclick(event);
+  assert.ok(!event.defaultPrevented);
+  const location = ui.byId('assets').children[1].children[1].children.find(n => n.tag === 'a');
+  assert.equal(location.href, '/binders?project=project-a&binder=bd_12');
+  assert.equal(location.target, '_self');
+  assert.equal(location.onclick, undefined);
+  for (const id of ['nav-decks', 'nav-binders']) {
+    assert.equal(ui.byId(id).target, '_self');
+    assert.equal(ui.byId(id).onclick, undefined);
+  }
+  assert.deepEqual(opened.length, 1);
 });
 
 for (const conflict of ['409', 'project_id', null]) test('单卡页断连后核验项目再同步 · ' + (conflict || '同项目'), async () => {
