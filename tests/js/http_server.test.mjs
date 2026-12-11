@@ -18,7 +18,15 @@ test('项目端口冲突回退、HTML 注入、跨项目及跨站校验和刷新
   t.after(()=>first.server.close());
   assert.equal(first.server.address().address,'127.0.0.1');
   assert.equal(first.server.address().port,preferredPort(projectId));
-  const second = await startHttp({projectId,api});
+  let runtimeError;
+  const second = await startHttp({projectId,api,onError:error => { runtimeError = error; }});
+  const socketError = new Error('socket');
+  second.server.emit('error', socketError);
+  assert.equal(runtimeError, socketError);
+  assert.equal(first.portFallback, false);
+  assert.equal(second.portFallback, true);
+  assert.equal(second.port, second.server.address().port);
+  assert.equal(second.preferredPort, first.port);
   t.after(()=>second.server.close());
   assert.notEqual(first.baseUrl,second.baseUrl);
   const url = first.baseUrl;
@@ -178,10 +186,16 @@ test('牌册页面、严格写鉴权、流式限制与仅含版本号的更新�
   const post = (headers, body = JSON.stringify(batch)) => fetch(endpoint, { method: 'POST', body, headers });
   const auth = { 'Content-Type': 'application/json; charset=utf-8', 'X-Viewer-Token': token };
   for (const headers of [{}, { Origin: 'https://preview.example' }, { 'X-Viewer-Token': '00000' }]) {
-    assert.equal((await post({ 'Content-Type': 'application/json', ...headers })).status, 403);
+    const refused = await post({ 'Content-Type': 'application/json', ...headers });
+    assert.equal(refused.status, 403);
+    assert.equal((await refused.json()).error_code, 'VIEWER_TOKEN_INVALID');
   }
   for (const site of ['cross-site', 'same-site', 'none']) assert.equal((await post({ ...auth, 'Sec-Fetch-Site': site })).status, 403);
-  assert.equal((await post({ ...auth, Origin: 'https://other.example' })).status, 403);
+  for (const headers of [{ Origin: 'https://other.example' }, { 'Sec-Fetch-Site': 'cross-site' }]) {
+    const refused = await post({ 'Content-Type': 'application/json', ...headers });
+    assert.equal(refused.status, 403);
+    assert.deepEqual(await refused.json(), {error:'无权保存牌册', error_code:'FORBIDDEN_ORIGIN'});
+  }
   assert.equal((await post({ 'Content-Type': 'text/plain' })).status, 415);
   assert.equal((await post(auth, 'x'.repeat(512 * 1024 + 1))).status, 413);
   assert.equal((await post(auth, '{')).status, 400);
@@ -267,4 +281,43 @@ test('两端共享引擎错误码映射', async () => {
       assert.equal((await res.json()).error_code, code);
     }
   }
+});
+
+test('单卡刷新请求共用一次就绪检查，后续请求可重试', async t => {
+  let attempts = 0;
+  const api = createApi({
+    vault:{dictionary:[], lookupCard:async () => ({})}, store:{metaByName:new Map()},
+    scryfall:{getCardDetails:async name => ({en_name:name})},
+    async ensureReady() {
+      attempts++;
+      if (attempts === 1) throw Error('字典暂不可用');
+      return attempts > 2;
+    },
+  });
+  const http = await startHttp({projectId:'cafe', api, token:'fixture'});
+  t.after(() => http.server.close());
+  const card = query => fetch(http.baseUrl + '/api/card?name=Opt' + query, {headers:{'X-Viewer-Token':'fixture'}});
+  assert.equal((await card('&refresh=1')).status, 500);
+  assert.equal(attempts, 1);
+  const retried = await card('&refresh=1');
+  assert.equal(retried.status, 200);
+  assert.equal((await retried.json()).card.en_name, 'Opt');
+  assert.equal(attempts, 2);
+  assert.equal((await card('')).status, 200);
+  assert.equal(attempts, 3);
+});
+
+test('所有牌库路由在读取或写入之前等待就绪，健康探活跳过刷新', async () => {
+  const vault = {dictionary:[], checkInitialized:() => false};
+  const waiting = Error('等候项目字典');
+  let attempts = 0;
+  const api = createApi({projectId:'test', vault, scryfall:{catalog:{names:[]}}, translator:{},
+    ensureReady:async () => { attempts++; throw waiting; }});
+  assert.equal(api.routes.get('GET /api/health')().ok, true);
+  assert.equal(attempts, 0);
+  for (const [route, handler] of api.routes) {
+    if (route === 'GET /api/health') continue;
+    await assert.rejects(handler({}), error => error === waiting, route);
+  }
+  assert.equal(attempts, api.routes.size - 1);
 });

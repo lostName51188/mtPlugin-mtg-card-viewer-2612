@@ -122,6 +122,63 @@ function retryAfterMs(value) {
   return Math.min(60, Math.max(1, seconds)) * 1000;
 }
 
+const slowPaths = new Set(['/cards/search', '/cards/named', '/cards/random', '/cards/collection']);
+function isSlowScryfallPath(url) {
+  return url.origin === api && slowPaths.has(url.pathname);
+}
+
+function scryfallRetryAfterMs(value) {
+  let ms = 30000;
+  if (/^\d+$/.test(value)) ms = Number(value) * 1000;
+  else if (/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(value)) {
+    const date = Date.parse(/GMT$/i.test(value) ? value : value + ' GMT');
+    if (Number.isFinite(date)) ms = date - Date.now();
+  }
+  return Math.min(120000, Math.max(5000, ms));
+}
+
+function scryfallRateLimited() {
+  return Object.assign(new Error('Scryfall 请求过于频繁，请稍后重试（HTTP 429）'), {
+    status: 429, code: 'SCRYFALL_RATE_LIMITED',
+  });
+}
+
+async function waitForInterval(lastStart, interval) {
+  let remaining;
+  while ((remaining = interval - (performance.now() - lastStart)) > 0) await delay(Math.ceil(remaining));
+}
+
+async function withImageSlot(pool, limit, signal, fn) {
+  signal?.throwIfAborted();
+  if (pool.active < limit) {
+    pool.active++;
+  } else {
+    await new Promise((grant, reject) => {
+      function onAbort() {
+        const index = pool.waiters.indexOf(waiter);
+        if (index < 0) return;
+        pool.waiters.splice(index, 1);
+        reject(signal.reason);
+      }
+      const waiter = { grant, signal, onAbort };
+      pool.waiters.push(waiter);
+      signal?.addEventListener('abort', waiter.onAbort, { once: true });
+    });
+  }
+  try {
+    signal?.throwIfAborted();
+    return await fn();
+  } finally {
+    const next = pool.waiters.shift();
+    if (next) {
+      next.signal?.removeEventListener('abort', next.onAbort);
+      next.grant();
+    } else {
+      pool.active--;
+    }
+  }
+}
+
 // Match Python str.strip()/re \s, including NEL and the four ASCII separators.
 const stripPrintingField = value => value.replace(/^[\p{White_Space}\x1c-\x1f]+|[\p{White_Space}\x1c-\x1f]+$/gu, '');
 
@@ -161,6 +218,7 @@ function englishRecord(en) {
 
 export class ScryfallClient {
   constructor(store, { fetchImpl = globalThis.fetch, mtgchMinIntervalMs = 1050, mtgchMaxQueueWaitMs = 5000,
+    scryfallIntervalMs = 100, scryfallSlowIntervalMs = 500, scryfallMaxImages = 6,
     mtgchDisabled = process.env.MTG_MTGCH_DISABLED === '1' } = {}) {
     this.store = store;
     this.fetchImpl = fetchImpl;
@@ -171,8 +229,14 @@ export class ScryfallClient {
     this.mtgchPending = 0;
     this.mtgchLastStart = -Infinity;
     this.mtgchCooldownUntil = 0;
-    this.activeImages = 0;
-    this.imageWaiters = [];
+    this.scryfallIntervalMs = scryfallIntervalMs;
+    this.scryfallSlowIntervalMs = scryfallSlowIntervalMs;
+    this.scryfallMaxImages = scryfallMaxImages;
+    this.scryfallImages = { active: 0, waiters: [] };
+    this.mtgchImages = { active: 0, waiters: [] };
+    this.slowTurn = Promise.resolve();
+    this.lastSlowStart = -Infinity;
+    this.scryfallCooldownUntil = 0;
     this.turn = Promise.resolve();
     this.lastStart = -Infinity;
     this.catalog = store.readCatalog() || { names: [], savedAt: 0 };
@@ -184,20 +248,48 @@ export class ScryfallClient {
   }
 
   async request(url, options = {}) {
-    let response;
-    this.turn = this.turn.then(async () => {
-      if (options.signal?.aborted) return;
-      while (performance.now() - this.lastStart < 100) await delay(100 - (performance.now() - this.lastStart));
-      if (options.signal?.aborted) return;
-      this.lastStart = performance.now();
-      const signal = options.signal || AbortSignal.timeout(12000);
-      response = Promise.resolve().then(() => this.fetchImpl(url, {
-        ...options, headers: { ...headers, ...options.headers }, signal, redirect: 'error',
-      }));
-    });
-    await this.turn;
-    if (!response) options.signal?.throwIfAborted();
+    options.signal?.throwIfAborted();
+    if (Date.now() < this.scryfallCooldownUntil) throw scryfallRateLimited();
+    const slow = isSlowScryfallPath(new URL(url));
+    let response, cooldownError;
+    const skip = () => {
+      if (Date.now() < this.scryfallCooldownUntil) cooldownError = scryfallRateLimited();
+      return options.signal?.aborted || cooldownError;
+    };
+    const enterTurn = () => {
+      this.turn = this.turn.then(async () => {
+        if (skip()) return;
+        await waitForInterval(this.lastStart, this.scryfallIntervalMs);
+        if (skip()) return;
+        const init = { ...options, headers: { ...headers, ...options.headers },
+          signal: options.signal || AbortSignal.timeout(12000), redirect: 'error' };
+        this.lastStart = performance.now();
+        if (slow) this.lastSlowStart = this.lastStart;
+        // Start fetch here. Its result and any synchronous error belong to the caller.
+        response = (async () => this.fetchImpl(url, init))();
+      });
+      return this.turn;
+    };
+    if (slow) {
+      this.slowTurn = this.slowTurn.then(async () => {
+        if (skip()) return;
+        await waitForInterval(this.lastSlowStart, this.scryfallSlowIntervalMs);
+        if (!skip()) await enterTurn();
+      });
+      await this.slowTurn;
+    } else {
+      await enterTurn();
+    }
+    if (!response) {
+      options.signal?.throwIfAborted();
+      throw cooldownError;
+    }
     const result = await response;
+    if (result.status === 429) {
+      this.scryfallCooldownUntil = Math.max(this.scryfallCooldownUntil,
+        Date.now() + scryfallRetryAfterMs(result.headers?.get?.('retry-after')));
+      throw scryfallRateLimited();
+    }
     if (result.status === 404) return null;
     if (!result.ok) throw new Error('Scryfall HTTP ' + result.status);
     return result;
@@ -451,6 +543,12 @@ export class ScryfallClient {
 
   async loadPrinting(key, set, cn, lang) {
     const path = api + '/cards/' + [set, cn].map(encodeURIComponent).join('/');
+    const deferChinese = () => {
+      const previous = this.store.readPrinting(key);
+      const record = previous?.status === 'ok' ? previous : { status: 'unavailable' };
+      return this.store.writePrinting(key, { ...record, savedAt: Date.now(),
+        zhPrintingVersion: 1, zhRetryAt: Date.now() + RETRY_MS });
+    };
     let localized, retry = false;
     if (lang) {
       try {
@@ -458,6 +556,7 @@ export class ScryfallClient {
         if (response) localized = await response.json();
       } catch (error) {
         if (lang !== 'zhs') throw error;
+        if (error.code === 'SCRYFALL_RATE_LIMITED') return deferChinese();
         retry = true;
       }
     }
@@ -487,9 +586,7 @@ export class ScryfallClient {
         if (response) data = await response.json();
       } catch (error) {
         if (lang !== 'zhs') throw error;
-        const previous = this.store.readPrinting(key);
-        return this.store.writePrinting(key, { ...(previous || { status: 'unavailable' }), savedAt: Date.now(),
-          zhPrintingVersion: 1, zhRetryAt: Date.now() + RETRY_MS });
+        return deferChinese();
       }
     }
     const record = { savedAt: Date.now(), status: 'not_found' };
@@ -510,18 +607,17 @@ export class ScryfallClient {
   async downloadImage(url, signal) {
     const timeout = AbortSignal.timeout(12000);
     signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    if (url.origin !== mtgchImages) return readImageBytes(await this.request(url, { signal }));
-    if (this.activeImages >= 4) await new Promise(resolve => this.imageWaiters.push(resolve));
-    else this.activeImages++;
-    try {
-      signal.throwIfAborted();
+    const mtgch = url.origin === mtgchImages;
+    const pool = mtgch ? this.mtgchImages : this.scryfallImages;
+    return withImageSlot(pool, mtgch ? 4 : this.scryfallMaxImages, signal, async () => {
       const response = await this.fetchImpl(url, { headers: { 'User-Agent': USER_AGENT }, redirect: 'error', signal });
-      return response.ok ? await readImageBytes(response) : null;
-    } finally {
-      const next = this.imageWaiters.shift();
-      if (next) next();
-      else this.activeImages--;
-    }
+      if (!response.ok) {
+        try { await response.body?.cancel?.(); } catch { /* Preserve the HTTP status if the stream already failed. */ }
+        if (!mtgch && response.status !== 404) throw new Error('Scryfall HTTP ' + response.status);
+        return null;
+      }
+      return readImageBytes(response);
+    });
   }
 
   async getPrintingImage(setCode, collectorNumber, lang, face = 0, { expectedName = '', signal } = {}) {

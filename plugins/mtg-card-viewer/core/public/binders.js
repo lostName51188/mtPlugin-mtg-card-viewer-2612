@@ -12,20 +12,23 @@ const host = window.__MTG_HOST__ || {};
 const params = key => new URLSearchParams(location.search).get(key) || new URLSearchParams(host.search).get(key);
 const meta = name => document.querySelector('meta[name="' + name + '"]')?.content || '';
 const project = params('project') || meta('viewer-project');
-async function request(path, query, body, signal) {
-  const token = meta('viewer-token');
-  const transport = (path === '/api/image' && host.imageFetch) || host.fetch || fetch;
-  const response = await transport(path + '?' + new URLSearchParams({ ...query, ...(project && { project }) }), {
-    signal,
-    method: body ? 'POST' : 'GET',
-    headers: { ...(token && { 'X-Viewer-Token': token }), ...(body && { 'Content-Type': 'application/json' }) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return response;
-}
+const connection = window.createViewerConnection({
+  project, host, meta, inactive: () => hiddenPage || singleton?.isDormant(),
+  interruptStream: () => eventController?.abort(),
+  stop() {
+    clearInterval(pollTimer); clearTimeout(reconnect); eventController?.abort();
+    $('token-notice').hidden = $('save-token-reload').hidden = true;
+  },
+  recover() {
+    if (!hasDirtyDraft() && !document.querySelector('dialog[open]')) safeReloadPage();
+    else $('token-notice').hidden = false;
+  },
+});
+const { request } = connection;
 async function api(path, query = {}, body) {
   const response = await request('/api/' + path, query, body);
-  const data = await response.json();
+  const data = await connection.readJson(response);
+  if (path === 'binders/apply' && response.status === 409 && !data.error_code) connection.showConflict();
   if (!response.ok) throw Object.assign(new Error(data.error || 'HTTP ' + response.status), { code: data.error_code, status: response.status });
   return data;
 }
@@ -597,8 +600,22 @@ function persist(operationsChanged = true) {
   try {
     if (hasDirtyDraft()) sessionStorage.setItem(draftKey, JSON.stringify(draft));
     else sessionStorage.removeItem(draftKey);
-  } catch { $('binder-status').textContent = '浏览器无法保存会话草稿，请在关闭页面前确认保存。'; }
+    return true;
+  } catch { $('binder-status').textContent = '浏览器无法保存会话草稿，请在关闭页面前确认保存。'; return false; }
 }
+function safeReloadPage() {
+  if (connection.conflict) return;
+  if (!persist(false) && hasDirtyDraft()) return;
+  const url = new URL(location.href);
+  if (project && !url.searchParams.has('project')) {
+    url.searchParams.set('project', project);
+    history.replaceState(null, '', url);
+  }
+  window.removeEventListener('beforeunload', preventUnload);
+  protecting = false;
+  (host.reload || (() => location.reload()))();
+}
+$('token-reload').onclick = $('save-token-reload').onclick = safeReloadPage;
 const option = (value, label) => { const node = el('option', label); node.value = value; return node; };
 function button(label, action, cls) {
   const node = el('button', label, cls);
@@ -1311,6 +1328,7 @@ async function applyDraft(dryRun) {
   if (saving || readOnly || !hasDirtyDraft()) return;
   const payload = batch(), signature = JSON.stringify(payload);
   if (!dryRun && signature !== verified) return;
+  $('save-token-reload').hidden = true;
   show('save-modal'); showSaveItems();
   if (draft.items.some(i => i.conflict)) { $('save-status').textContent = '请逐项核对冲突后重新预览。'; return; }
   saving = true; verified = ''; syncSaveControls(); ++snapshotRequest;
@@ -1334,10 +1352,14 @@ async function applyDraft(dryRun) {
     }
   } catch (e) {
     $('save-status').textContent = e.message;
-    if (!dryRun && e.status >= 400 && e.status < 500) {
+    const invalidToken = e.status === 403 && e.code === 'VIEWER_TOKEN_INVALID';
+    if (invalidToken || (!dryRun && e.status >= 400 && e.status < 500)) {
       draft.uncertain = wasUncertain; persist(false);
     }
-    if (!dryRun && (e.status === 504 || e.code === 'VAULT_WRITE_TIMEOUT')) {
+    if (invalidToken) {
+      $('save-status').textContent = '本地查牌服务已重启，当前页面写入令牌已失效。未保存草稿已自动保留，请刷新页面后再确认保存。';
+      $('save-token-reload').hidden = false;
+    } else if (!dryRun && (e.status === 504 || e.code === 'VAULT_WRITE_TIMEOUT')) {
       draft.uncertain = true; persist();
       $('save-status').textContent = '写入超时，服务端可能已完成保存；请先重新预览并核对当前牌册，防止重复写入。';
     } else if (e.status === 409 && e.code === 'VAULT_CONFLICT') {
@@ -1379,7 +1401,7 @@ async function revisionChanged(revision) {
   else await reload();
 }
 async function poll() {
-  if (document.hidden || hiddenPage || saving) return;
+  if (connection.offline || connection.conflict || document.hidden || hiddenPage || saving) return;
   try { const list = await api('binders'); if (!hiddenPage) await revisionChanged(list.state_revision); }
   catch (e) { $('binder-status').textContent = e.message; }
 }
@@ -1402,15 +1424,16 @@ function receiveEvent(text) {
   if (lines.includes('event: binder_updated')) void revisionChanged(event.revision);
 }
 async function subscribe() {
-  if (host.skipSse) return;
+  if (host.skipSse || connection.conflict || hiddenPage || singleton?.isDormant()) return;
   const controller = eventController = new AbortController();
   try {
     const res = await request('/api/events',{},null,controller.signal);
     if (!res.ok) throw Error();
+    if (!await connection.connected(controller.signal)) return;
     const reader = res.body.getReader(), decoder = new TextDecoder();
     let buffer = '';
     while (!controller.signal.aborted) {
-      const {value,done} = await reader.read(); if (done || controller.signal.aborted) break;
+      const {value,done} = await connection.read(reader, controller.signal); if (done || controller.signal.aborted) break;
       buffer += decoder.decode(value,{stream:true});
       let end;
       while ((end = buffer.indexOf('\n\n')) >= 0) {
@@ -1420,7 +1443,7 @@ async function subscribe() {
   } catch { /* Reconnect while active. */ }
   finally {
     controller.abort();
-    if (!hiddenPage && eventController === controller) reconnect = setTimeout(subscribe,1500);
+    if (!connection.conflict && !hiddenPage && eventController === controller) reconnect = setTimeout(subscribe,1500);
   }
 }
 function onSuspend() {
@@ -1428,8 +1451,11 @@ function onSuspend() {
   for (const id of ['lightbox','card-modal','slot-modal','binder-modal','entry-modal']) if ($(id).open) $(id).close();
 }
 function start() {
+  if (connection.conflict) return;
   hiddenPage = false; clearInterval(pollTimer); clearTimeout(reconnect); eventController?.abort();
-  void subscribe(); void reload(); pollTimer = setInterval(poll,60000);
+  void subscribe();
+  if (!connection.offline) void reload();
+  pollTimer = setInterval(poll,60000);
 }
 document.addEventListener('visibilitychange',() => { if (!document.hidden) void poll(); });
 const singleton = window.MTGViewerSingleton.createController({
