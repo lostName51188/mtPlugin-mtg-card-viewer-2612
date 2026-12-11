@@ -277,6 +277,8 @@ def check_backup_pending(conn, p):
 
 
 def preflight_pending(pending, source, p):
+    # Read the config first: it may be listed in pending but still hold its old bytes.
+    config_seen = proj.digest(proj.disk(p.repo / CONFIG_NAME))
     restore = pending_restore_plan(pending, source, p)
     restored = {path: old for path, old, _ in restore or ()}
 
@@ -302,6 +304,7 @@ def preflight_pending(pending, source, p):
         latest_backup_receipt(p, pending.parent)
     else:
         preflight(source, p, read_file=expected_file)
+    expected.setdefault(config, config_seen)
     return restore, expected
 
 

@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import base64
 import tempfile
 import unittest
 import urllib.error
@@ -647,6 +648,28 @@ os._exit(0)
         with patch.object(migrate, "preflight_pending", save_after_preflight):
             result = self.call("schema", "migrate", "--apply", ok=False)["data"]
         self.assertEqual((result["error_code"], result["path"]), ("EXTERNAL_DRIFT", "docs:套牌总览.md"))
+        self.assertTrue(pending.is_file())
+        self.assertEqual(tree(self.repo), before)
+
+    def test_migration_retry_keeps_files_when_unreplaced_config_saved_after_preflight(self):
+        from card_vault import migrate
+        pending = self.interrupt_migration_at_commit("before", spill=True)
+        config = self.repo / CONFIG_NAME
+        entry = next(f for f in json.loads(pending.read_bytes())["files"] if f["key"] == "repo:" + CONFIG_NAME)
+        # Simulate an interruption before the config was replaced: it still holds its old bytes.
+        config.write_bytes(base64.b64decode(entry["before"]))
+        original = migrate.preflight_pending
+        before = {}
+
+        def save_after_preflight(*args):
+            plan = original(*args)
+            config.write_bytes(b"{not json")
+            before.update(tree(self.repo))
+            return plan
+
+        with patch.object(migrate, "preflight_pending", save_after_preflight):
+            result = self.call("schema", "migrate", "--apply", ok=False)["data"]
+        self.assertEqual((result["error_code"], result["path"]), ("EXTERNAL_DRIFT", "repo:" + CONFIG_NAME))
         self.assertTrue(pending.is_file())
         self.assertEqual(tree(self.repo), before)
 
