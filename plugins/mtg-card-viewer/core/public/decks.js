@@ -592,6 +592,12 @@ function assets() {
   group('卡本现货', vault.binder_items, r => {
     const node = el('p', join([r.qty + (r.qty_at_least ? '+' : '') + ' 张', r.bucket, r.collector_number, r.source, r.notes]), 'asset');
     node.append(badge(r.qty_verified ? '已核' : '待核', r.qty_verified ? 'owned' : 'unverified'));
+    for (const entry of vault.binder_entries || []) {
+      const where = entry.binder_id ? entry.binder_name + ' P' + entry.page + '-#' + entry.pocket : '未入册牌仓';
+      const link = el('a', where + ' ×' + entry.qty, 'deck-link');
+      wireLink(link, 'binders', entry.binder_id || 'pool');
+      node.append(el('span', ' · '), link);
+    }
     return showPrintings(node, r.printings, r.qty);
   });
   group('朋友套牌（仅参考，不计入持有）', vault.friend_deck_cards, deck, true);
@@ -1027,14 +1033,9 @@ function syncWideLink(deckId) {
   link.hidden = copy.hidden = true;
   link.removeAttribute('href');
   const base = host.browserUrl || meta('viewer-browser-url');
-  if (!base) return;
-  let url;
-  try { url = new URL(base); } catch { return; }
-  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.pathname !== '/decks' || url.username || url.password
-      || !/^\d+$/.test(url.port) || Number(url.port) < 1 || Number(url.port) > 65535) return;
-  url.searchParams.delete('deck');
-  if (deckId && /^[A-Za-z0-9_]{1,32}$/.test(deckId)) url.searchParams.set('deck', deckId);
-  link.href = url.href;
+  const urls = window.MTGViewerSingleton?.parseLoopbackBrowserUrls(base);
+  if (!urls) return;
+  link.href = urls.decksUrl(deckId);
   link.hidden = copy.hidden = false;
 }
 
@@ -1081,6 +1082,12 @@ const singleton = window.MTGViewerSingleton?.createController({
     }
   },
 });
+function wireLink(link, kind, binderId) {
+  window.MTGViewerSingleton?.wirePeerLink(link, kind, { project, controller: singleton,
+    browserUrl: host.browserUrl || meta('viewer-browser-url'), binderId });
+}
+wireLink($('nav-binders'), 'binders');
+wireLink($('nav-card'), 'card');
 const reclaim = $('singleton-reclaim');
 if (reclaim) reclaim.onclick = () => singleton?.reclaim();
 if (!singleton) {

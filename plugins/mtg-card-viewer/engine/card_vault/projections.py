@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import db, printings
-from .config import CONFIG_NAME, ROOT, guard_location, BUCKETS, CATEGORIES, filename
+from .config import VaultError, CONFIG_NAME, ROOT, guard_location, BUCKETS, CATEGORIES, filename
 from .db import initialized_at, meta, rows
 from .formats import frontmatter, read_registry, sections, slot_note_cell, table
 from .queries import slots
@@ -68,11 +68,14 @@ def format_printings_cell(groups, total_qty, fallback_cn=""):
     return " / ".join(cells)
 
 
-def document(parts):
+def document(parts, *, binder_locations=False):
     text = "\n\n".join(str(p) for p in parts if p).rstrip()+"\n"
     # Leave code spans (including existing collector numbers) and fenced English lists intact.
     front, separator, body = text.partition("\n---\n")
-    chunks = re.split(r"(```.*?```|`[^`\n]*`|\]\([^\n)]*\)|https?://[^\s)>]+)", body, flags=re.S)
+    spans = r"```.*?```|`[^`\n]*`|\]\([^\n)]*\)|https?://[^\s)>]+"
+    if binder_locations:
+        spans += r"|P\d+-#\d+"
+    chunks = re.split(f"({spans})", body, flags=re.S)
     for i in range(0, len(chunks), 2):
         chunks[i] = re.sub(r"#(\d+)", r"`#\1`", chunks[i])
     return front + separator + "".join(chunks)
@@ -182,11 +185,28 @@ def deck_note(conn, d, cards, combos, paths):
     return document(parts), overview
 
 
-def inventory_sections(conn, offset):
+def inventory_sections(conn, offset, named):
     def load(table, order):
         return rows(conn, f"SELECT i.*,c.zh_name,c.color_identity,c.is_game_changer FROM {table} i JOIN cards c USING(en_name) ORDER BY {order}")
     binder = load("binder_items", "sort_order,i.en_name")
     precon = load("precon_maybe_items", "i.en_name")
+
+    locations = defaultdict(list)
+    if named:
+        cells = rows(conn, """SELECT e.binder_id,b.name,e.page,e.pocket,e.en_name,sum(e.qty) qty
+            FROM binder_entries e LEFT JOIN binders b USING(binder_id)
+            GROUP BY e.binder_id,e.page,e.pocket,e.en_name
+            ORDER BY e.binder_id IS NULL,b.sort_order,e.binder_id,e.page,e.pocket""")
+        occupied = defaultdict(set)
+        quantities = defaultdict(int)
+        for cell in cells:
+            bid = cell["binder_id"]
+            label = "未入册"
+            if bid is not None:
+                occupied[bid].add((cell["page"], cell["pocket"]))
+                label = f"{cell['name']} P{cell['page']}-#{cell['pocket']}"
+            quantities[bid] += cell["qty"]
+            locations[cell["en_name"]].append(f"{label} ×{cell['qty']}")
 
     def display(r):
         return [r.get("display_zh_override") or r["zh_name"] or "—", f"`{r['en_name']}`",
@@ -203,6 +223,8 @@ def inventory_sections(conn, offset):
                     "待核" not in r["source"] and not r["qty_at_least"]) for r in found)
                 if explicit:
                     headers.append("张数核验")
+                if named:
+                    headers.append("位置")
                 records = []
                 for r in found:
                     zh, en, ci, cost, gc = display(r)
@@ -212,12 +234,25 @@ def inventory_sections(conn, offset):
                               zh, en, code, ci, cost, gc, r["source"], r["notes"]]
                     if explicit:
                         record.append("已核" if r["qty_verified"] else "待核")
+                    if named:
+                        record.append(" / ".join(locations[r["en_name"]]))
                     records.append(record)
                 yield md_table(headers, records)
             else:
                 yield md_table(["预组出处", "中文名", "英文名", "标识色", "费用/色组", "GC", "备注"],
                                [[r["precon_sources"], *display(r), r["notes"]] for r in found])
     yield f"## {number(offset+1)}、卡本现货（共 {len(binder)} 种）"
+    if named:
+        directory = []
+        for b in named:
+            bid = b["binder_id"]
+            size = b["page_rows"] * b["page_cols"] * b["pages"]
+            directory.append([b["name"], f"{b['page_rows']}×{b['page_cols']}，{b['pages']} 页",
+                              f"{len(occupied[bid])}/{size}", quantities[bid], b["notes"]])
+        if quantities[None]:
+            directory.append(["未入册牌仓", "—", "—", quantities[None], ""])
+        yield "### 牌册目录"
+        yield md_table(["牌册", "规格", "格位占用", "张数", "备注"], directory)
     yield from bucket_tables(binder, True)
     yield f"## {number(offset+2)}、在途备忘"
     orders = rows(
@@ -335,9 +370,11 @@ def render(conn, paths, tactics=None, target="all"):
                      "牌册备注（保留记录时的状态）" if d["binder_intro_note"] else "", d["binder_intro_note"], *deck_groups(d, cards, True)])
     raw = meta(conn, "binder_yaml")
     title = frontmatter("---\n"+raw+"\n---")[1]["title"]
+    named = rows(conn, "SELECT * FROM binders ORDER BY sort_order,binder_id")
     result[paths.docs/"我的牌册.md"] = document([yaml_block(raw, dict(updated=meta(conn, "binder_updated_date", date)), ["MTG", "EDH", "牌册"]), "# "+title,
                                            f"> [套牌总览](套牌总览.md) · 本人在组 {len(owners)} 套，共 {sum(r['qty'] for _, cs in owners for r in cs)} 张。"
-                                            + "；".join(summaries), *body, *inventory_sections(conn, len(owners))])
+                                            + "；".join(summaries), *body, *inventory_sections(conn, len(owners), named)],
+                                           binder_locations=bool(named))
     return {path: value.encode() for path, value in result.items()}
 
 
@@ -398,30 +435,28 @@ def changes(conn, paths, outputs, force=False, check=False, check_unrendered=Tru
             if digest(disk(path)) != tracked[path]:
                 issues.append({"code": "EXTERNAL_DRIFT", "path": str(path)})
     if issues and not (force or check):
-        raise ValueError("EXTERNAL_DRIFT "+", ".join(i["path"] for i in issues))
+        raise VaultError("EXTERNAL_DRIFT", "目标投影文件被外部修改", path=db.state_key(Path(issues[0]["path"]), paths))
     return result, issues
 
 
-def atomic(path, data, *, temp=None, exclusive=False, mode=None):
+def atomic(path, data, *, temp=None):
     guard_location(path)
     if data is None:
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    f = temp.open("xb") if temp is not None else tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-    temp = Path(f.name)
+    if temp is None:
+        f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        temp = Path(f.name)
+    else:
+        f = os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb")
     try:
         with f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        if not exclusive and path.exists():
-            mode = path.stat().st_mode & 0o777
-        if mode is not None:
-            os.chmod(temp, mode)
-        if exclusive:
-            os.link(temp, path)
-            return
+        if path.exists():
+            os.chmod(temp, path.stat().st_mode & 0o777)
         for attempt in range(5):
             try:
                 os.replace(temp, path)
@@ -471,7 +506,7 @@ def init_temp(path, tx, index):
     return path.with_name(f".mtg-init-{tx}-{index}.tmp")
 
 
-def backup(paths, before, tx, changes, *, init_dirs_before=None, init_temps=None):
+def backup(paths, before, tx, changes, *, init_temps=None):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     folder = paths.backups/(stamp+"_"+tx)
     folder.mkdir(parents=True)
@@ -488,9 +523,8 @@ def backup(paths, before, tx, changes, *, init_dirs_before=None, init_temps=None
         if init_temps is not None:
             files[-1]["temp"] = db.state_key(init_temps[path], paths) if path in init_temps else None
     record = dict(schema=2, database_key="self", vault_id=meta(before, "vault_id"), tx_id=tx, files=files)
-    if init_dirs_before is not None:
+    if init_temps is not None:
         record.update(operation="init", init_destination=init_destination(paths))
-        record["init_dirs_before"] = sorted(path.relative_to(paths.docs).as_posix() for path in init_dirs_before)
     (folder/"manifest.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     return folder
 

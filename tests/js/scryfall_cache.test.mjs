@@ -947,6 +947,61 @@ test('chinese() 全部是空壳印次时返回 null，交回 lookupChinese 回�
   assert.equal(await client.chinese(base.oracle_id, 'zhs'), null);
 });
 
+test('印刷查询转义、跨页合并语言与工艺、三页上限及七天磁盘缓存', async t => {
+  const name = 'A "B" \\ C';
+  const print = { set: 'tst', set_name: 'Test', collector_number: '1', released_at: '2025-01-01', id, rarity: 'rare' };
+  let failure = '';
+  const { client, dir, store, calls } = setup(t, url => {
+    if (failure === '404') return null;
+    if (failure) throw Error('离线');
+    assert.equal(url.pathname, '/cards/search');
+    const p = url.searchParams;
+    assert.equal(p.get('q'), '!"A \\"B\\" \\\\ C"');
+    for (const [k, v] of Object.entries({ unique: 'prints', include_multilingual: 'true', order: 'released', dir: 'desc' })) assert.equal(p.get(k), v);
+    const n = Number(p.get('page') || 1);
+    return { data: [{ ...print, lang: ['zhs', 'ja', 'en'][n-1], finishes: n === 2 ? ['foil'] : ['nonfoil'] }], has_more: true };
+  });
+  const result = await client.getCardPrintings(name);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(result, { truncated: true, printings: [{ set_code: 'tst', set_name: 'Test', collector_number: '1',
+    released_at: '2025-01-01', rarity: 'rare', finishes: ['nonfoil', 'foil'], langs: ['en', 'ja', 'zhs'], scryfall_id: id }] });
+  assert.deepEqual(new CacheStore(dir).readPrintings(name), result);
+  assert.deepEqual(await client.getCardPrintings(name), result);
+  assert.equal(calls.length, 3);
+  const [file] = readdirSync(join(dir, 'printing-lists'));
+  assert.match(file, /^[a-f0-9]{40}\.json$/);
+  writeFileSync(join(dir, 'printing-lists', file), JSON.stringify({ savedAt: Date.now() - 7 * DAY, data: result }));
+  assert.equal(store.readPrintings(name), null);
+  for (failure of ['404', 'offline']) {
+    const error = await client.getCardPrintings(name, { refresh: true });
+    assert.deepEqual(error.printings, []); assert.equal(error.truncated, false); assert.ok(error.error);
+  }
+});
+
+test('牌册快照补全正面 CMC、指定版本双面图和离线地牌，后台补取缺项', async () => {
+  const names = [], seen = [];
+  const record = { card: { en_name: 'Front // Back', zh_name: '正面', cmc: 9, layout: 'modal_dfc', separate_images: true,
+    has_zh_print: true, color_identity: 'UR', scryfall_uri: 'https://scryfall.com/card/tst/1',
+    faces: [{ type_line: 'Creature', mana_cost: '{1}{U}', image_url_en: '/en', image_url_zh: '/zh' }] } };
+  const entries = [{ en_name: 'Front // Back', set_code: 'tst', collector_number: '1', lang: 'ja' },
+    { en_name: 'Land', primary_category: '地牌', mana_cost: '{2}', scryfall_uri: 'https://foreign.example/card' }];
+  const api = createApi({ store: { readCard: name => name.startsWith('Front') ? record : null, metaByName: new Map() },
+    scryfall: { fresh: Boolean, async prefetchCollection(batch) { names.push(...batch); } },
+    vault: { async getBinder(scope) { seen.push(scope); return { state_revision: 'snapshot', entries }; } } });
+  const get = api.routes.get('GET /api/binder');
+  assert.equal((await get({ id: 'bd_a' })).status, 400);
+  const result = await get({});
+  assert.deepEqual(seen, ['pool']);
+  assert.equal(result.state_revision, 'snapshot');
+  assert.equal(result.missing_meta_count, 1);
+  assert.equal(result.prefetching, true);
+  assert.deepEqual(names, ['Land']);
+  const [front, land] = result.entries;
+  assert.deepEqual([front.cmc, front.mana_cost, front.zh_name, front.image_url_en, front.image_url_zh], [2, '{1}{U}', '正面', '/en', '/zh']);
+  assert.equal(new URL(front.printing_image_url_back, 'http://viewer').searchParams.get('face'), '1');
+  assert.equal(land.cmc, 0); assert.equal(land.scryfall_uri, '');
+});
+
 test('getCardDetails() 在 Scryfall 全部空壳时实际回落 mtgch', async t => {
   const { client, store, calls } = setup(t, url => {
     if (url.pathname === '/cards/named') return base;

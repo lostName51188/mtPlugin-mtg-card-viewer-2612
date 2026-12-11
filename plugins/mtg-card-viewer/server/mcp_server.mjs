@@ -1,11 +1,11 @@
 console.log = console.info = console.error.bind(console);
 const { connectStdio, RpcError } = await import('./mcp_transport.mjs');
-const { createHash } = await import('node:crypto');
+const { createHash, randomBytes } = await import('node:crypto');
 const { realpathSync, statSync } = await import('node:fs');
 const { fileURLToPath } = await import('node:url');
 const { join, isAbsolute } = await import('node:path');
 const { CacheStore, cacheDirectory } = await import('../core/cache_store.mjs');
-const { VaultClient, buildWriteCommandPrefixes, isInitialized, validDeckId } = await import('../core/vault_client.mjs');
+const { VaultClient, buildWriteCommandPrefixes, isInitialized, validBinderScope, validDeckId } = await import('../core/vault_client.mjs');
 const { Translator } = await import('../core/translator.mjs');
 const { ScryfallClient } = await import('../core/scryfall_client.mjs');
 const { createApi } = await import('../core/api_handlers.mjs');
@@ -24,6 +24,8 @@ function tool(name, description, properties, required = []) {
 }
 const tools = [
   tool('mtg_vault_status', '获取工作区真实目录并检查建册状态，返回面板链接和内置引擎写入命令前缀', {}),
+  tool('mtg_list_binders', '列出项目牌册与牌仓', {}),
+  tool('mtg_open_binder_viewer', '打开牌册页面并聚焦牌册、未入册牌仓或全部条目', { binder_id: string('牌册 ID、pool 或 all') }),
   tool('mtg_list_decks', '列出项目套牌与可点击的不可变 ID 链接', {}),
   tool('mtg_open_deck_viewer', '打开卡表面板并聚焦指定套牌', {
     deck_id: string('要聚焦的套牌 ID'), deck_ids: { type: 'array', items: string('套牌 ID') },
@@ -85,9 +87,10 @@ async function bind(explicit, request) {
   }
   const session = new SessionMentions(cacheDirectory(), projectId, sessionId);
   const scryfall = new ScryfallClient(store);
-  const api = createApi({ store, vault, scryfall, session, translator: new Translator(store), projectId });
+  const token = randomBytes(32).toString('hex');
+  const api = createApi({ writeToken: token, store, vault, scryfall, session, translator: new Translator(store), projectId });
   if (isInitialized(repoDir)) await vault.refresh();
-  const http = await startHttp({ projectId, api });
+  const http = await startHttp({ projectId, api, token });
   running = http.server;
   if (closed) running.close();
   return { api, vault, http, projectId, scryfall };
@@ -102,7 +105,8 @@ async function call(name, args, ctx) {
   const link = name => http.baseUrl + '/?' + new URLSearchParams(name ? { card: name, project: projectId } : { project: projectId });
   const panelUrl = link();
   const deckLink = id => http.baseUrl + '/decks?' + new URLSearchParams(id ? { deck: id, project: projectId } : { project: projectId });
-  const base = { decks_url: deckLink(), base_url: http.baseUrl, project_id: projectId, panel_url: panelUrl, viewer_url: panelUrl };
+  const binderLink = id => http.baseUrl + '/binders?' + new URLSearchParams(id ? { binder: id, project: projectId } : { project: projectId });
+  const base = { binders_url: binderLink(), decks_url: deckLink(), base_url: http.baseUrl, project_id: projectId, panel_url: panelUrl, viewer_url: panelUrl };
   const record = (names, focusCard) => api.record(names, name, { focusCard }).map(row => ({
     en_name: row.en_name, zh_name: row.zh_name || '', url: panelUrl, direct_url: link(row.en_name),
   }));
@@ -117,6 +121,16 @@ async function call(name, args, ctx) {
       return { ...base, ...status, ...schema, ...await buildWriteCommandPrefixes(vault.repoDir, vault.python),
         workspace_dir: vault.repoDir, workspace_confirmation_required: !status.vault_initialized,
         python_available: Boolean(await vault.python), guidance };
+    }
+    case 'mtg_list_binders':
+    case 'mtg_open_binder_viewer': {
+      const id = args.binder_id ?? 'pool';
+      if (!validBinderScope(id)) throw new Error('无效的牌册 ID');
+      const data = await vault.listBinders();
+      if (name === 'mtg_list_binders') return { ...base, ...status, ...data };
+      if (id !== 'pool' && id !== 'all' && !data.binders.some(b => b.binder_id === id)) throw new Error('BINDER_NOT_FOUND 未知牌册 ID ' + id);
+      api.setBinderFocus(id);
+      return { ...base, ...status, binder_id: id, binder_url: binderLink(id) };
     }
     case 'mtg_list_decks':
     case 'mtg_open_deck_viewer': {

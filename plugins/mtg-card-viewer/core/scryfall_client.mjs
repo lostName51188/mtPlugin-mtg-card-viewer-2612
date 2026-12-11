@@ -150,7 +150,7 @@ function englishRecord(en) {
     commander_legal: en.legalities?.commander || '', prices: en.prices || {}, is_game_changer: Boolean(en.game_changer),
     color_identity: Array.isArray(en.color_identity) ? [...'WUBRG'].filter(c => en.color_identity.includes(c)).join('') || 'C' : '',
     faces: faces.map((f, i) => ({
-      name: f.name, printed_name: '', printed_type_line: '', printed_text: '',
+      name: f.name, cmc: f.cmc ?? null, printed_name: '', printed_type_line: '', printed_text: '',
       type_line: f.type_line || '', oracle_text: f.oracle_text || '', mana_cost: f.mana_cost || '',
       power: f.power ?? null, toughness: f.toughness ?? null, loyalty: f.loyalty ?? null,
       image_url_en: images[i] ? imageRoute(en.id, i, 'en') : null, image_url_zh: null,
@@ -238,6 +238,38 @@ export class ScryfallClient {
   }
 
   fresh(record) { return record && Date.now() - record.savedAt <= 30 * DAY; }
+
+  async getCardPrintings(name, { refresh = false } = {}) {
+    try {
+      const cached = !refresh && this.store.readPrintings(name);
+      if (cached) return cached;
+      const escaped = name.replace(/["\\]/g, '\\$&');
+      const params = new URLSearchParams({ q: '!"' + escaped + '"', unique: 'prints',
+        include_multilingual: 'true', order: 'released', dir: 'desc' });
+      const byPrinting = new Map();
+      let hasMore = false;
+      for (let page = 1; page <= 3; page++) {
+        if (page > 1) params.set('page', page);
+        const list = await this.json('/cards/search?' + params);
+        if (!Array.isArray(list?.data)) throw new Error('找不到此牌的印刷版本');
+        for (const card of list.data) {
+          const key = JSON.stringify([card.set, card.collector_number]);
+          const item = byPrinting.get(key) || { set_code: card.set, set_name: card.set_name,
+            collector_number: card.collector_number, released_at: card.released_at, rarity: card.rarity,
+            finishes: [], langs: [], scryfall_id: card.id };
+          item.finishes = [...new Set([...item.finishes, ...(card.finishes || [])])];
+          if (card.lang && !item.langs.includes(card.lang)) item.langs.push(card.lang);
+          item.langs.sort();
+          byPrinting.set(key, item);
+        }
+        hasMore = Boolean(list.has_more);
+        if (!hasMore) break;
+      }
+      const result = { printings: [...byPrinting.values()], truncated: hasMore };
+      this.store.writePrintings(name, result);
+      return result;
+    } catch (error) { return { printings: [], truncated: false, error: error.message }; }
+  }
 
   async getCardRulings(id, { refresh = false } = {}) {
     if (this.pendingRulings.has(id)) return this.pendingRulings.get(id);

@@ -4,10 +4,12 @@
 
   // A window name survives navigation. Readiness belongs to the receiving document.
   const readyTarget = Symbol.for('mtg-viewer:ready-target');
-  const validKind = kind => kind === 'card' || kind === 'decks';
+  const validKind = kind => kind === 'card' || kind === 'decks' || kind === 'binders';
   const validId = id => typeof id === 'string' && id.length > 0 && id.length <= 128;
   const validSeq = seq => Number.isInteger(seq) && seq >= 0;
   const validDeck = id => typeof id === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(id);
+  const validBinder = id => id === 'pool' || id === 'all' || (typeof id === 'string' && /^bd_[0-9a-f]{2,29}$/.test(id));
+  const paths = { card: '/', decks: '/decks', binders: '/binders' };
   function cardName(raw) {
     if (typeof raw !== 'string' || /[\r\n\t\0]/.test(raw)) return '';
     const name = raw.trim();
@@ -19,16 +21,24 @@
   }
   function parseLoopbackBrowserUrls(rawUrl) {
     try {
+      const port = typeof rawUrl === 'string' && /^http:\/\/127\.0\.0\.1:(\d+)(?:[/?#]|$)/.exec(rawUrl)?.[1];
+      if (!port || Number(port) < 1 || Number(port) > 65535) return null;
       const url = new URL(rawUrl);
-      if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.pathname !== '/decks' ||
-          !/^\d+$/.test(url.port) || Number(url.port) < 1 || Number(url.port) > 65535 ||
+      if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !Object.values(paths).includes(url.pathname) ||
           url.username || url.password) return null;
-      const base = new URL('/decks', url);
+      const base = new URL('/', url);
       if (url.searchParams.has('project')) base.searchParams.set('project', url.searchParams.get('project'));
       return {
         baseUrl: base.href,
+        bindersUrl(id) {
+          const target = new URL(base);
+          target.pathname = '/binders';
+          if (validBinder(id)) target.searchParams.set('binder', id);
+          return target.href;
+        },
         decksUrl(id) {
           const target = new URL(base);
+          target.pathname = '/decks';
           if (validDeck(id)) target.searchParams.set('deck', id);
           return target.href;
         },
@@ -52,6 +62,7 @@
       Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
   }
   function normalizedCommand(cmd) {
+    if (cmd?.action === 'focus_binder' && validBinder(cmd.binderId)) return { action: cmd.action, binderId: cmd.binderId };
     if (cmd?.action === 'focus_deck' && validDeck(cmd.deckId)) return { action: cmd.action, deckId: cmd.deckId };
     const card = cmd?.action === 'focus_card' && cardName(cmd.card);
     return card ? { action: cmd.action, card } : null;
@@ -60,7 +71,7 @@
     return a.seq > b.seq || (a.seq === b.seq && (a.ts > b.ts || (a.ts === b.ts && a.id > b.id)));
   }
 
-  function createController({ kind, scope = 'default', probeTimeoutMs = 80, onSuspend, onResume, onCommand, onDormantChange }) {
+  function createController({ kind, scope = 'default', probeTimeoutMs = 80, onSuspend, onResume, onCommand, onDormantChange, canYield = () => true, initialCommand = null }) {
     if (!validKind(kind)) throw new TypeError('Invalid viewer kind');
     scope = String(scope || 'default');
     const id = randomId();
@@ -134,6 +145,16 @@
         if (probing && msg.kind === kind && probeOwner?.id === msg.id) probeOwner = null;
         return;
       }
+      if (msg.type === 'busy') {
+        if (dormant || probing || msg.kind !== kind || !myClaim || !isNewer(myClaim, msg) ||
+            (msg.ownerId !== undefined && msg.ownerId !== id) || (msg.claimSeq !== undefined && msg.claimSeq !== myClaim.seq)) return;
+        const command = normalizedCommand(initialCommand);
+        if (command) send('command', { targetKind: kind, ownerId: msg.id, command });
+        const owner = readOwner(kind);
+        if (owner?.id === id) write(ownerKey(kind), { id: msg.id, seq: msg.seq, ts: msg.ts });
+        yieldPage('peer_dirty');
+        return;
+      }
       if (msg.type !== 'claim' && msg.type !== 'owner') return;
       maxSeenSeq = Math.max(maxSeenSeq, msg.seq);
       if (msg.kind !== kind || dormant || !myClaim) return;
@@ -143,11 +164,11 @@
       }
       if (msg.type === 'claim') {
         if (!isNewer(msg, myClaim)) { send('owner'); return; }
-        dormant = true;
-        setName('');
-        onSuspend?.();
-        onDormantChange?.(true);
-        attempt(() => typeof window.close === 'function' && window.close());
+        if (!canYield()) {
+          send('busy', { ownerId: msg.id, claimSeq: msg.seq });
+          return;
+        }
+        yieldPage();
       } else if (isNewer(msg, myClaim) && claimRetries < 3) {
         claimRetries++;
         claim();
@@ -201,10 +222,19 @@
         probeTimer = undefined;
       }
     }
+    function yieldPage(reason) {
+      const clean = canYield();
+      dormant = true;
+      setName('');
+      onSuspend?.();
+      const detail = clean ? reason : 'superseded_dirty';
+      onDormantChange?.(true, detail ? { reason: detail } : undefined);
+      if (clean) attempt(() => window.close());
+    }
     function staySuspended() {
       dormant = true;
       setName('');
-      onDormantChange?.(true);
+      onDormantChange?.(true, canYield() ? undefined : { reason: 'superseded_dirty' });
     }
     function resumeClaim() {
       claimRetries = 0;
@@ -259,7 +289,7 @@
     function openPeer(targetKind, url, command) {
       if (!topLevel || destroyed || !validKind(targetKind)) return false;
       const targetName = windowTarget(targetKind, scope);
-      const path = targetKind === 'decks' ? '/decks' : '/';
+      const path = paths[targetKind];
       // An inaccessible or foreign window must never receive a fallback navigation.
       function inspect(win) {
         return attempt(() => {
@@ -306,5 +336,24 @@
       windowTarget: k => windowTarget(k, scope), openPeer, reclaim, destroy };
   }
 
-  window.MTGViewerSingleton = { windowTarget, parseLoopbackBrowserUrls, createController };
+  function wirePeerLink(link, kind, { project, browserUrl, controller, binderId }) {
+    if (!link || !validKind(kind)) return;
+    const loopback = parseLoopbackBrowserUrls(browserUrl);
+    const params = new URLSearchParams();
+    if (project) params.set('project', project);
+    if (validBinder(binderId)) params.set('binder', binderId);
+    link.href = loopback ? loopback[kind + 'Url'](binderId) : paths[kind] + (params.size ? '?' + params : '');
+    if (loopback || !controller?.isTopLevel()) {
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      return;
+    }
+    link.target = controller.windowTarget(kind);
+    link.onclick = e => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      const command = validBinder(binderId) ? { action: 'focus_binder', binderId } : null;
+      if (controller.openPeer(kind, link.href, command)) e.preventDefault();
+    };
+  }
+  window.MTGViewerSingleton = { wirePeerLink, windowTarget, parseLoopbackBrowserUrls, createController };
 })();
