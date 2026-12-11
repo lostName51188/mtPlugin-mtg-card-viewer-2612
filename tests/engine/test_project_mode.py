@@ -436,7 +436,7 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         result = subprocess.run([sys.executable, "-B", "-c", script, str(self.database), phase, str(self.repo)],
                                 cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
-        self.assertEqual(json.loads((self.repo / CONFIG_NAME).read_bytes())["engine_min_version"], "4")
+        self.assertEqual(json.loads((self.repo / CONFIG_NAME).read_bytes())["engine_min_version"], "5")
         return self.database.parent / "migrations" / "pending"
 
     def test_migration_retries_after_files_replaced_before_commit(self):
@@ -447,7 +447,7 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         self.assertIn("pending", str(self.call("schema", "migrate", "--dry-run")["data"]))
         self.assertEqual(tree(self.repo), before)
         result = self.call("schema", "migrate", "--apply")["data"]
-        self.assertEqual((result["from_schema_version"], result["schema_version"]), ("3", "4"))
+        self.assertEqual((result["from_schema_version"], result["schema_version"]), ("3", "5"))
         self.assertFalse(pending.exists())
         groups = self.call("printing", "list", "Forest")["data"]["binder_items"][0]["printings"]
         self.assertEqual([(g["set_code"], g["collector_number"], g["qty"]) for g in groups], [("cmm", "410", 3)])
@@ -457,8 +457,8 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
     def test_migration_retries_after_commit_without_replacing_files(self):
         pending = self.interrupt_migration_at_commit("after")
         self.assertTrue(pending.is_file())
-        saved, = pending.parent.glob("pre-v4-*.sqlite3")
-        (pending.parent / "pre-v4-20000101T000000000000Z.sqlite3").touch()
+        saved, = pending.parent.glob("pre-v5-*.sqlite3")
+        (pending.parent / "pre-v5-20000101T000000000000Z.sqlite3").touch()
         result = self.call("schema", "migrate", "--apply")["data"]
         self.assertTrue(result["already_migrated"])
         self.assertEqual(result["backup_path"], str(saved))
@@ -624,7 +624,7 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         for key in ("db", "docs_dir"):
             config.write_text(json.dumps(dict(DEFAULT_CONFIG, **{key: "escape/outside"})))
             self.assertIn("逃出", str(self.call("sync", ok=False)["errors"]))
-        config.write_text(json.dumps(dict(DEFAULT_CONFIG, engine_min_version="5")))
+        config.write_text(json.dumps(dict(DEFAULT_CONFIG, engine_min_version="6")))
         self.assertIn("升级", str(self.call("sync", ok=False)["errors"]))
         config.write_text(json.dumps(DEFAULT_CONFIG))
         for key, value in (("schema_version", "99"), ("state_key_mode", "absolute")):
@@ -635,7 +635,7 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
             self.call("backup", "list", ok=False)
             self.assertEqual(self.database.read_bytes(), before)
             with closing(db.connect(self.database)) as conn:
-                db.set_meta(conn, key, "4" if key == "schema_version" else "logical")
+                db.set_meta(conn, key, "5" if key == "schema_version" else "logical")
 
     def test_init_conflicts_and_empty_vault(self):
         for name in ("deck_lists.py", "01_x.txt", "dk_abcdef12_x.txt"):
@@ -727,6 +727,20 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         self.assertTrue(self.call("card", "lookup", "Front")["data"]["owned"])
         self.assertFalse(self.call("inventory", "search", "--scope", "binder")["data"])
         self.audit()
+
+    def test_card_lookup_reports_current_deck_ownership(self):
+        self.call("init")
+        title = "牌友清单"
+        did = self.import_deck("--friend", "小李", "--title", title, "--short-name", "清单")["data"]["deck_id"]
+        self.call("deck", "meta", did, "--author", "本人", "--default-source", "new")
+
+        [slot] = self.call("card", "lookup", "Sol Ring")["data"]["deck_cards"]
+        self.assertEqual(slot["deck_id"], did)
+        self.assertEqual(slot["physical_status"], "genuine")
+        self.assertEqual(slot["is_owner_deck"], 1)
+        self.assertEqual(slot["deck_title"], title)
+        self.assertEqual(slot["deck_short_name"], "清单")
+        self.assertEqual(slot["deck_author"], "本人")
 
     def test_decks_only_and_link_warnings(self):
         self.call("init")
@@ -1072,7 +1086,7 @@ sys.exit(cli.main(sys.argv[1:]))
                     self.assertEqual((db.assert_schema_lineage(conn), list(conn.execute(query))), (version, before))
                 self.call("schema", "migrate", "--apply")
                 with closing(db.connect(self.database)) as conn:
-                    self.assertEqual((db.assert_schema_lineage(conn), list(conn.execute(query))), ("4", before))
+                    self.assertEqual((db.assert_schema_lineage(conn), list(conn.execute(query))), ("5", before))
                 self.call("deck", "set-slot", did, "Sol Ring", "--status", "unowned")
                 self.audit()
 
@@ -1097,7 +1111,7 @@ sys.exit(cli.main(sys.argv[1:]))
                 cli.restore(main, self.database.parent)
             self.assertEqual(list(main.iterdump()), before)
 
-    def test_schema_v2_to_v4_migration_readonly_and_rollback(self):
+    def test_schema_v2_to_v5_migration_readonly_and_rollback(self):
         self.call("init")
         did = self.import_deck("--owner", "--title", "测试 (森)")["data"]["deck_id"]
         # Simulate a legacy schema v2 database on disk with the old column name and bootstrapped_at
@@ -1126,7 +1140,7 @@ sys.exit(cli.main(sys.argv[1:]))
         tx_id = write_res["tx_id"]
         backup_id = write_res["data"]["backup_id"]
         with closing(db.connect(self.database)) as conn:
-            self.assertEqual(db.meta(conn, "schema_version"), "4")
+            self.assertEqual(db.meta(conn, "schema_version"), "5")
             self.assertTrue(db.meta(conn, "initialized_at"))
             cols = {r["name"] for r in db.rows(conn, "PRAGMA table_info(decks)")}
             self.assertIn("note_filename", cols)
@@ -1137,7 +1151,7 @@ sys.exit(cli.main(sys.argv[1:]))
         # Same-version rollback retains the migrated note filename.
         self.call("rollback", backup_id, "--sync")
         with closing(db.connect(self.database)) as conn:
-            self.assertEqual(db.meta(conn, "schema_version"), "4")
+            self.assertEqual(db.meta(conn, "schema_version"), "5")
             self.assertEqual(db.rows(conn, "SELECT note_filename FROM decks")[0]["note_filename"], f"{did}_测试 (森).md")
         self.assertFalse(self.call("inventory", "search", "--scope", "binder")["data"])
         self.audit()
@@ -1176,6 +1190,38 @@ sys.exit(cli.main(sys.argv[1:]))
             self.assertEqual(json.loads((self.repo/data["metadata_file"]).read_text()), data["metadata_snapshot"])
         ring = self.call("card", "lookup", "Sol Ring")["data"]["card"]
         self.assertEqual((ring["color_identity"], ring["zh_name"]), ("G", "已有译名"))
+
+    def test_fetch_metadata_skips_empty_shell_printings(self):
+        prints_by_name = {
+            "Dragon Tempest": [
+                {"lang": "zhs", "name": "Dragon Tempest", "printed_name": None},
+                {"lang": "zhs", "name": "Dragon Tempest", "printed_name": "   "},
+                {"lang": "zhs", "name": "Dragon Tempest", "printed_name": "龙袭风暴"},
+            ],
+            "Front // Back": [
+                {"lang": "zhs", "name": "Front // Back", "printed_name": None,
+                 "card_faces": [{"printed_name": None}, {"printed_name": ""}]},
+                {"lang": "zhs", "name": "Front // Back", "printed_name": None,
+                 "card_faces": [{"printed_name": "正面"}, {"printed_name": "背面"}]},
+            ],
+            "Talisman of Impulse": [
+                {"lang": "zhs", "name": "Talisman of Impulse", "printed_name": None},
+            ],
+        }
+        def reply(req, timeout):
+            if req.data:
+                names = [e["name"] for e in json.loads(req.data)["identifiers"]]
+                cards = [dict(name="Front // Back" if n == "Front" else n, type_line="Artifact", color_identity=[])
+                         for n in names if n != "Front // Back"]
+                return io.BytesIO(json.dumps({"data": cards}).encode())
+            matched = next((v for k, v in prints_by_name.items() if deck_input.urlencode({"q": 'lang:zhs !"' + k + '"'}) in req.full_url), [])
+            return io.BytesIO(json.dumps({"data": matched}).encode())
+        with patch.object(deck_input.urllib.request, "urlopen", reply), patch.object(deck_input.time, "sleep"):
+            result = deck_input.fetch_metadata(["Dragon Tempest", "Front // Back", "Talisman of Impulse"])
+        self.assertEqual(
+            {r["name"]: r["zh_name"] for r in result["data"]},
+            {"Dragon Tempest": "龙袭风暴", "Front // Back": "正面 // 背面", "Talisman of Impulse": ""},
+        )
 
     def test_first_publication_failure_can_retry(self):
         real_replace = os.replace
@@ -1242,7 +1288,8 @@ sys.exit(cli.main(sys.argv[2:]))
         content = edited.read_bytes() + b"\n# external edit\n"
         edited.write_bytes(content)
         error = self.call("init", ok=False)
-        self.assertIn(f"EXTERNAL_DRIFT 未完成建册 {edited}", error["errors"])
+        self.assertEqual(error["errors"], ["EXTERNAL_DRIFT 目标投影文件被外部修改"])
+        self.assertEqual(error["data"], {"error_code": "EXTERNAL_DRIFT", "path": "repo:deck_lists.py"})
         self.assertEqual(edited.read_bytes(), content)
         self.assertFalse(self.database.exists())
         self.assertTrue(pending.exists())

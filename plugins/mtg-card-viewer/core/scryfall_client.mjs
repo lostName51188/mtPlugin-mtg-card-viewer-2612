@@ -109,6 +109,12 @@ function chineseRetryDue(record) {
   return Number.isFinite(record?.zhRetryAt) && Date.now() >= record.zhRetryAt;
 }
 
+function isPoisonedShellCard(card) {
+  return Boolean(card?.has_zh_print) && (card.zh_source === 'scryfall' || !card.zh_source)
+    && !nonEmptyString(card.zh_name)
+    && !(Array.isArray(card.faces) && card.faces.some(face => nonEmptyString(face?.printed_name)));
+}
+
 function retryAfterMs(value) {
   let seconds = 15;
   if (/^\d+$/.test(value)) seconds = Number(value);
@@ -144,7 +150,7 @@ function englishRecord(en) {
     commander_legal: en.legalities?.commander || '', prices: en.prices || {}, is_game_changer: Boolean(en.game_changer),
     color_identity: Array.isArray(en.color_identity) ? [...'WUBRG'].filter(c => en.color_identity.includes(c)).join('') || 'C' : '',
     faces: faces.map((f, i) => ({
-      name: f.name, printed_name: '', printed_type_line: '', printed_text: '',
+      name: f.name, cmc: f.cmc ?? null, printed_name: '', printed_type_line: '', printed_text: '',
       type_line: f.type_line || '', oracle_text: f.oracle_text || '', mana_cost: f.mana_cost || '',
       power: f.power ?? null, toughness: f.toughness ?? null, loyalty: f.loyalty ?? null,
       image_url_en: images[i] ? imageRoute(en.id, i, 'en') : null, image_url_zh: null,
@@ -233,6 +239,38 @@ export class ScryfallClient {
 
   fresh(record) { return record && Date.now() - record.savedAt <= 30 * DAY; }
 
+  async getCardPrintings(name, { refresh = false } = {}) {
+    try {
+      const cached = !refresh && this.store.readPrintings(name);
+      if (cached) return cached;
+      const escaped = name.replace(/["\\]/g, '\\$&');
+      const params = new URLSearchParams({ q: '!"' + escaped + '"', unique: 'prints',
+        include_multilingual: 'true', order: 'released', dir: 'desc' });
+      const byPrinting = new Map();
+      let hasMore = false;
+      for (let page = 1; page <= 3; page++) {
+        if (page > 1) params.set('page', page);
+        const list = await this.json('/cards/search?' + params);
+        if (!Array.isArray(list?.data)) throw new Error('找不到此牌的印刷版本');
+        for (const card of list.data) {
+          const key = JSON.stringify([card.set, card.collector_number]);
+          const item = byPrinting.get(key) || { set_code: card.set, set_name: card.set_name,
+            collector_number: card.collector_number, released_at: card.released_at, rarity: card.rarity,
+            finishes: [], langs: [], scryfall_id: card.id };
+          item.finishes = [...new Set([...item.finishes, ...(card.finishes || [])])];
+          if (card.lang && !item.langs.includes(card.lang)) item.langs.push(card.lang);
+          item.langs.sort();
+          byPrinting.set(key, item);
+        }
+        hasMore = Boolean(list.has_more);
+        if (!hasMore) break;
+      }
+      const result = { printings: [...byPrinting.values()], truncated: hasMore };
+      this.store.writePrintings(name, result);
+      return result;
+    } catch (error) { return { printings: [], truncated: false, error: error.message }; }
+  }
+
   async getCardRulings(id, { refresh = false } = {}) {
     if (this.pendingRulings.has(id)) return this.pendingRulings.get(id);
     const cached = this.store.readRulings(id);
@@ -306,7 +344,15 @@ export class ScryfallClient {
     if (!response) return null;
     const data = await response.json();
     if (!Array.isArray(data?.data)) throw new Error('无法读取中文印刷列表');
-    return data.data[0] || null;
+    // 带 lang 的印次不一定真有中文文本：Scryfall 里存在 printed_name 为空的空壳印次
+    // （例如 Dragon Tempest 的 pl24、Talisman of Impulse 的 mrd）。取 data[0] 会把
+    // 「有中文印次」误当成「有中文」，得到空牌名，而且不再回落到 mtgch。
+    // 双面牌的顶层 printed_name 是空的、中文名在 card_faces 里，两面都要看，
+    // 否则会把合法的双面中文印次也判成空壳。列表按 released 降序，
+    // find 取到的第一条带中文名的就是最新的有效印次；全为空则回落到下一来源。
+    const hasChineseText = print => nonEmptyString(print?.printed_name)
+      || (Array.isArray(print?.card_faces) && print.card_faces.some(face => nonEmptyString(face?.printed_name)));
+    return data.data.find(hasChineseText) || null;
   }
 
   async lookupChinese(card) {
@@ -337,7 +383,8 @@ export class ScryfallClient {
     const canonical = name.toLowerCase();
     const current = this.store.readCard(name);
     if (opSeq < (this.cardCommittedSeq.get(canonical) || 0)) return current?.card || entry.card;
-    if (degraded && current?.zhChecked && !current.zhRetryAt && (current.zhCheckedVersion || 1) >= 2 && this.fresh(current))
+    if (degraded && current?.zhChecked && !current.zhRetryAt && (current.zhCheckedVersion || 1) >= 2
+        && this.fresh(current) && !isPoisonedShellCard(current.card))
       return current.card;
     if (aliases) this.store.addAliases(aliases);
     this.store.writeCard(entry);
@@ -364,7 +411,8 @@ export class ScryfallClient {
       }
       const upgrade = record.zhRetryAt == null && (record.zhCheckedVersion || 1) < 2
         && !this.mtgchDisabled && !record.card.has_zh_print;
-      if (record.zhChecked && !chineseRetryDue(record) && !upgrade) return record.card;
+      const poisonedShell = record.zhRetryAt == null && isPoisonedShellCard(record.card);
+      if (record.zhChecked && !chineseRetryDue(record) && !upgrade && !poisonedShell) return record.card;
       let lookup;
       try { lookup = await this.lookupChinese(record.card); }
       catch {

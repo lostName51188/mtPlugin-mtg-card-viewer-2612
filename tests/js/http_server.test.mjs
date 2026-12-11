@@ -149,3 +149,122 @@ test('版本图使用既有本地鉴权、编号解码与实际回退语言头',
     assert.ok(options.signal instanceof AbortSignal);
   }
 });
+
+test('牌册页面、严格写鉴权、流式限制与仅含版本号的更新事件', { timeout: 10000 }, async t => {
+  const projectId = 'abcd', token = '12345', revision = 'a'.repeat(64);
+  const seen = [];
+  const api = createApi({ writeToken: token, session: { onFocusChange: () => () => {}, onDeckFocusChange: () => () => {} },
+    vault: { async applyBinderChanges(batch) { seen.push(batch); return { state_revision: revision, private: 'hidden' }; } } });
+  const http = await startHttp({ projectId, api, token, allowedOrigins: 'https://preview.example' });
+  t.after(() => http.server.close());
+  const csp = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'";
+  for (const path of ['/', '/decks', '/binders']) {
+    const res = await fetch(http.baseUrl + path);
+    assert.equal(res.headers.get('content-security-policy'), csp);
+    const page = await res.text();
+    assert.ok(page.includes('name="viewer-token" content="' + token + '"'));
+    assert.ok(page.includes('name="viewer-project" content="' + projectId + '"'));
+    if (path === '/binders') for (const asset of ['viewer_singleton.js', 'binders.js', 'binders.css']) {
+      assert.ok(page.includes('/' + asset + '?v='));
+      assert.equal((await fetch(http.baseUrl + '/' + asset)).status, 200);
+    }
+    const conflict = await fetch(http.baseUrl + path + '?project=other');
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.headers.get('content-security-policy'), csp);
+    assert.match(conflict.headers.get('content-type'), /text\/html/);
+  }
+  const batch = { expected_revision: revision, operations: [{ op: 'create_binder', name: '卡本' }] };
+  const endpoint = http.baseUrl + '/api/binders/apply';
+  const post = (headers, body = JSON.stringify(batch)) => fetch(endpoint, { method: 'POST', body, headers });
+  const auth = { 'Content-Type': 'application/json; charset=utf-8', 'X-Viewer-Token': token };
+  for (const headers of [{}, { Origin: 'https://preview.example' }, { 'X-Viewer-Token': '00000' }]) {
+    assert.equal((await post({ 'Content-Type': 'application/json', ...headers })).status, 403);
+  }
+  for (const site of ['cross-site', 'same-site', 'none']) assert.equal((await post({ ...auth, 'Sec-Fetch-Site': site })).status, 403);
+  assert.equal((await post({ ...auth, Origin: 'https://other.example' })).status, 403);
+  assert.equal((await post({ 'Content-Type': 'text/plain' })).status, 415);
+  assert.equal((await post(auth, 'x'.repeat(512 * 1024 + 1))).status, 413);
+  assert.equal((await post(auth, '{')).status, 400);
+  assert.equal(seen.length, 0);
+  const res = await fetch(http.baseUrl + '/api/events', { headers: auth });
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    api.setBinderFocus('pool');
+    assert.equal((await post({ ...auth, 'Sec-Fetch-Site': 'same-origin', Origin: http.baseUrl })).status, 200);
+    let events = '';
+    while (events.split('\n\n').length < 3) events += (await reader.read()).value;
+    assert.equal(events, 'event: binder_focus\ndata: {"binder_id":"pool"}\n\nevent: binder_updated\ndata: ' + JSON.stringify({ revision }) + '\n\n');
+  } finally { await reader.cancel(); }
+});
+
+test('Sidecar 与 HTTP 共用载荷白名单，印刷和牌名元数据取自服务端', async () => {
+  const revision = 'a'.repeat(64), token = '页面令牌';
+  const trusted = { en_name: 'Known', zh_name: '牌名', mana_cost: '{2}', color_identity: 'C', scryfall_uri: 'https://scryfall.com/card/tst/1' };
+  const calls = [], events = [];
+  const api = createApi({ writeToken: token, store: { readCard: () => ({ card: trusted }), metaByName: new Map() },
+    vault: { dictionary: [], async applyBinderChanges(payload, options) { calls.push({ payload, options }); return { state_revision: revision }; } },
+    scryfall: { getCardPrintings: async () => ({ printings: [{ set_code: 'tst', collector_number: '1', rarity: 'rare', set_name: 'Trusted' }] }) } });
+  api.onBinderUpdate(e => events.push(e));
+  const apply = api.routes.get('POST /api/binders/apply');
+  const body = { expected_revision: revision, _viewer_token: token, dry_run: true, upsert_cards: [{ en_name: 'Fake' }],
+    operations: [{ op: 'add_entry', en_name: 'known', set_code: 'TST', collector_number: '1', qty: 1, set_name: 'Fake', printing_meta: { rarity: 'Fake' } }] };
+  assert.equal((await apply(body, { token: 'other' })).status, 403);
+  for (const bad of [[], { ...body, expected_revision: 1 }, { ...body, operations: [] },
+    { ...body, operations: Array(501).fill(body.operations[0]) },
+    { ...body, operations: [{ op: 'add_entry', en_name: 'a\nb' }] },
+    { ...body, operations: [{ op: 'add_entry', en_name: 'X', qty: true }] },
+    { ...body, operations: [{ op: 'create_binder', name: 'a'.repeat(65) }] }]) {
+    assert.equal((await apply(bad, { token })).status, 400);
+  }
+  const oversized = await apply({ ...body, ignored: '牌'.repeat(180000) });
+  assert.equal(oversized.status, 413);
+  assert.equal(calls.length, 0);
+  await apply(body);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.dryRun, true);
+  const payload = calls[0].payload, [op] = payload.operations;
+  assert.deepEqual(Object.keys(payload).sort(), ['expected_revision', 'operations', 'upsert_cards']);
+  assert.deepEqual(payload.upsert_cards.map(c => c.en_name), ['Known']);
+  assert.equal(op.en_name, 'Known');
+  assert.equal(op.set_name, 'Trusted');
+  assert.equal(op.rarity, 'rare');
+  assert.ok(!Object.hasOwn(op, 'printing_meta'));
+  assert.deepEqual(events, []);
+  await apply({ ...body, _viewer_token: undefined, dry_run: false }, { token });
+  assert.deepEqual(events, [{ revision }]);
+});
+
+test('超限分块请求在发送方结束请求前收到 413', { timeout: 5000 }, async t => {
+  const token = 'fixture';
+  const http = await startHttp({ api: createApi({ writeToken: token }), projectId: 'cafe', token });
+  t.after(() => http.server.close());
+  const status = await new Promise((resolve, reject) => {
+    const req = request(http.baseUrl + '/api/binders/apply', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Viewer-Token': token } }, res => {
+      res.resume(); resolve(res.statusCode); req.end();
+    });
+    req.on('error', reject);
+    req.write(Buffer.alloc(512 * 1024));
+    req.write('x');
+  });
+  assert.equal(status, 413);
+});
+
+test('两端共享引擎错误码映射', async () => {
+  let code;
+  const api = createApi({ vault: { async listBinders() { throw Object.assign(new Error('engine'), { code }); } } });
+  for (const [status, codes] of [
+    [400, ['INVALID_INPUT', 'INVALID_PRINTING_ATTR', 'BINDER_NOT_EMPTY', 'BINDER_CAPACITY_TOO_SMALL', 'BINDER_REORDER_MISMATCH', 'BINDER_NAME_CONFLICT']],
+    [404, ['BINDER_NOT_FOUND', 'ENTRY_NOT_FOUND', 'CARD_NOT_FOUND']],
+    [409, ['VAULT_CONFLICT', 'SCHEMA_MIGRATION_REQUIRED', 'EXTERNAL_DRIFT']],
+    [413, ['PAYLOAD_TOO_LARGE']], [415, ['UNSUPPORTED_MEDIA_TYPE']],
+    [422, ['INVARIANT_VIOLATION', 'PRINTING_OVERFLOW', 'BINDER_SLOT_OUT_OF_RANGE']],
+    [423, ['VAULT_LOCKED']], [504, ['VAULT_WRITE_TIMEOUT']], [503, ['OTHER_ERROR']],
+  ]) {
+    for (code of codes) {
+      const res = await api.routes.get('GET /api/binders')();
+      assert.equal(res.status, status);
+      assert.equal((await res.json()).error_code, code);
+    }
+  }
+});

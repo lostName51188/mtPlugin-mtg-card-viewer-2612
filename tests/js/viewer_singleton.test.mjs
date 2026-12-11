@@ -13,7 +13,7 @@ const command = { type: 'command', scope: 'p', kind: 'decks', targetKind: 'card'
 // Delivery is queued, as in a browser. A channel only receives messages sent after it opens.
 function browser() {
   const channels = new Set(), windows = new Set(), pending = [], messages = [], storage = new Map();
-  function tab(id, kind = 'card', { scope = 'p', time = 100, frame, broadcast = true, readOnly, denied } = {}) {
+  function tab(id, kind = 'card', { scope = 'p', time = 100, frame, broadcast = true, readOnly, denied, canYield, initialCommand } = {}) {
     const listeners = new Map(), events = [], commands = [], names = [];
     const timers = new Map();
     let storageReads = 0;
@@ -22,7 +22,7 @@ function browser() {
       set name(value) { names.push(value); },
       document: {}, crypto: { randomUUID: () => id },
       close() { events.push('close'); }, focus() { events.push('focus'); },
-      location: { origin, pathname: kind === 'card' ? '/' : '/decks' },
+      location: { origin, pathname: kind === 'card' ? '/' : '/' + kind },
       addEventListener(k, f) { listeners.set(k, f); },
       removeEventListener(k) { listeners.delete(k); },
       setTimeout(fn, delay) { timers.set(fn, delay); return fn; },
@@ -60,9 +60,9 @@ function browser() {
     };
     runInNewContext(script, { window: win, location: win.location, URL, Date: { now: () => time } });
     const api = win.MTGViewerSingleton;
-    const controller = api.createController({ kind, scope,
+    const controller = api.createController({ kind, scope, canYield, initialCommand,
       onSuspend: () => events.push('suspend'), onResume: () => events.push('resume'),
-      onDormantChange: d => events.push(d), onCommand: cmd => commands.push(structuredClone(cmd)),
+      onDormantChange: (d, info) => events.push(info?.reason ?? d), onCommand: cmd => commands.push(structuredClone(cmd)),
     });
     return { win, controller, api, events, names, listeners, commands, timers,
       get storageReads() { return storageReads; } };
@@ -464,12 +464,44 @@ test('宿主拒绝存储、通道或窗口操作时页面仍可用', () => {
 test('loopback 端口、路径与凭据白名单，保留项目并独立编码牌名', () => {
   const { parseLoopbackBrowserUrls: parse } = browser().tab('one').api;
   const urls = parse(origin + '/decks?project=a%26b&deck=old#old');
-  assert.equal(urls.baseUrl, origin + '/decks?project=a%26b');
-  assert.equal(urls.decksUrl('A_1'), urls.baseUrl + '&deck=A_1');
-  assert.equal(urls.decksUrl('../'), urls.baseUrl);
+  assert.equal(urls.baseUrl, origin + '/?project=a%26b');
+  assert.equal(urls.decksUrl('A_1'), origin + '/decks?project=a%26b&deck=A_1');
+  assert.equal(urls.decksUrl('../'), origin + '/decks?project=a%26b');
   assert.equal(urls.cardUrl(' A & B '), origin + '/?project=a%26b&card=A+%26+B');
   for (const raw of ['', 'x'.repeat(201), 'x\ny', '\tcard', 'a\0b']) assert.ok(!new URL(urls.cardUrl(raw)).searchParams.has('card'));
-  for (const raw of ['bad', origin + '/', origin + '/decks/x', 'https://127.0.0.1:90/decks',
+  for (const raw of ['bad', origin + '/decks/', origin + '/binders/', origin + '/decks/x', 'https://127.0.0.1:90/decks',
     'http://localhost:90/decks', 'http://example.com:90/decks', 'http://127.0.0.1/decks',
     'http://127.0.0.1:0/decks', 'http://127.0.0.1:65536/decks', 'http://u:p@127.0.0.1:90/decks']) assert.equal(parse(raw), null, raw);
+});
+
+test('三页并存，各入口只保留项目参数，牌册位置使用独立路径', () => {
+  const b = browser();
+  const tabs = ['card', 'decks', 'binders'].map(kind => b.tab(kind, kind));
+  b.flush();
+  assert.ok(tabs.every(t => !t.controller.isDormant()));
+  for (const path of ['/', '/decks', '/binders']) {
+    const urls = tabs[0].api.parseLoopbackBrowserUrls(origin + path + '?binder=old&deck=x&project=p&card=y#hash');
+    assert.equal(urls.cardUrl(), origin + '/?project=p');
+    assert.equal(urls.decksUrl(), origin + '/decks?project=p');
+    for (const id of ['all', 'pool', 'bd_0a']) assert.equal(urls.bindersUrl(id), origin + '/binders?project=p&binder=' + id);
+    for (const id of ['bd_a', 'bd_FF', '../']) assert.equal(urls.bindersUrl(id), origin + '/binders?project=p');
+  }
+});
+
+test('新页将聚焦意图交给有草稿的牌册；恢复的草稿页保留为休眠页', () => {
+  const b = browser();
+  const dirty = b.tab('editing', 'binders', { canYield: () => false });
+  const command = { action: 'focus_binder', binderId: 'pool' };
+  const opened = b.tab('new', 'binders', { initialCommand: command });
+  b.flush();
+  assert.deepEqual(dirty.events, []);
+  assert.deepEqual(dirty.commands, [command]);
+  assert.deepEqual(opened.events, ['suspend', 'peer_dirty', 'close']);
+  dirty.listeners.get('pagehide')();
+  const other = b.tab('owner', 'binders');
+  dirty.listeners.get('pageshow')();
+  b.flush();
+  assert.ok(!other.controller.isDormant());
+  assert.ok(dirty.controller.isDormant());
+  assert.deepEqual(dirty.events, ['suspend', 'superseded_dirty']);
 });
