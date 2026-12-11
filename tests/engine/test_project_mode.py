@@ -712,6 +712,20 @@ sys.exit(cli.main(['--repo-dir', sys.argv[3], '--agent', 'test', '--reason', 'te
         self.assertFalse(self.call("inventory", "search", "--scope", "binder")["data"])
         self.audit()
 
+    def test_card_lookup_reports_current_deck_ownership(self):
+        self.call("init")
+        title = "牌友清单"
+        did = self.import_deck("--friend", "小李", "--title", title, "--short-name", "清单")["data"]["deck_id"]
+        self.call("deck", "meta", did, "--author", "本人", "--default-source", "new")
+
+        [slot] = self.call("card", "lookup", "Sol Ring")["data"]["deck_cards"]
+        self.assertEqual(slot["deck_id"], did)
+        self.assertEqual(slot["physical_status"], "genuine")
+        self.assertEqual(slot["is_owner_deck"], 1)
+        self.assertEqual(slot["deck_title"], title)
+        self.assertEqual(slot["deck_short_name"], "清单")
+        self.assertEqual(slot["deck_author"], "本人")
+
     def test_decks_only_and_link_warnings(self):
         self.call("init")
         did = self.import_deck("--owner", "--title", "测试 (森)")["data"]["deck_id"]
@@ -1160,6 +1174,38 @@ sys.exit(cli.main(sys.argv[1:]))
             self.assertEqual(json.loads((self.repo/data["metadata_file"]).read_text()), data["metadata_snapshot"])
         ring = self.call("card", "lookup", "Sol Ring")["data"]["card"]
         self.assertEqual((ring["color_identity"], ring["zh_name"]), ("G", "已有译名"))
+
+    def test_fetch_metadata_skips_empty_shell_printings(self):
+        prints_by_name = {
+            "Dragon Tempest": [
+                {"lang": "zhs", "name": "Dragon Tempest", "printed_name": None},
+                {"lang": "zhs", "name": "Dragon Tempest", "printed_name": "   "},
+                {"lang": "zhs", "name": "Dragon Tempest", "printed_name": "龙袭风暴"},
+            ],
+            "Front // Back": [
+                {"lang": "zhs", "name": "Front // Back", "printed_name": None,
+                 "card_faces": [{"printed_name": None}, {"printed_name": ""}]},
+                {"lang": "zhs", "name": "Front // Back", "printed_name": None,
+                 "card_faces": [{"printed_name": "正面"}, {"printed_name": "背面"}]},
+            ],
+            "Talisman of Impulse": [
+                {"lang": "zhs", "name": "Talisman of Impulse", "printed_name": None},
+            ],
+        }
+        def reply(req, timeout):
+            if req.data:
+                names = [e["name"] for e in json.loads(req.data)["identifiers"]]
+                cards = [dict(name="Front // Back" if n == "Front" else n, type_line="Artifact", color_identity=[])
+                         for n in names if n != "Front // Back"]
+                return io.BytesIO(json.dumps({"data": cards}).encode())
+            matched = next((v for k, v in prints_by_name.items() if deck_input.urlencode({"q": 'lang:zhs !"' + k + '"'}) in req.full_url), [])
+            return io.BytesIO(json.dumps({"data": matched}).encode())
+        with patch.object(deck_input.urllib.request, "urlopen", reply), patch.object(deck_input.time, "sleep"):
+            result = deck_input.fetch_metadata(["Dragon Tempest", "Front // Back", "Talisman of Impulse"])
+        self.assertEqual(
+            {r["name"]: r["zh_name"] for r in result["data"]},
+            {"Dragon Tempest": "龙袭风暴", "Front // Back": "正面 // 背面", "Talisman of Impulse": ""},
+        )
 
     def test_first_publication_failure_can_retry(self):
         real_replace = os.replace

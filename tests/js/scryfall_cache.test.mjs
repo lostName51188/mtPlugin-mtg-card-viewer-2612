@@ -1001,3 +1001,81 @@ test('牌册快照补全正面 CMC、指定版本双面图和离线地牌，后�
   assert.equal(new URL(front.printing_image_url_back, 'http://viewer').searchParams.get('face'), '1');
   assert.equal(land.cmc, 0); assert.equal(land.scryfall_uri, '');
 });
+
+test('getCardDetails() 在 Scryfall 全部空壳时实际回落 mtgch', async t => {
+  const { client, store, calls } = setup(t, url => {
+    if (url.pathname === '/cards/named') return base;
+    if (url.pathname === '/cards/search') return { data: [shell, { ...shell, printed_name: '   ' }] };
+    if (url.hostname === 'mtgch.com') return { items: [mtgchItem] };
+    return null;
+  });
+  const card = await client.getCardDetails(base.name);
+  assert.deepEqual(calls.map(c => c.url.pathname), ['/cards/named', '/cards/search', '/api/v2/result']);
+  assert.equal(card.has_zh_print, true);
+  assert.equal(card.zh_source, 'mtgch');
+  assert.equal(card.zh_name, '阳光戒');
+  assert.equal(store.readCard(base.name).zhCheckedVersion, 2);
+});
+
+test('存量空壳中毒缓存（v1.3/v1.4）会在下次读取时自动自愈', async t => {
+  for (const legacy of [
+    { zh_source: 'scryfall', zhCheckedVersion: 2 },
+    { zh_source: undefined, zhCheckedVersion: undefined },
+  ]) {
+    const { client, store, calls } = setup(t, url => {
+      if (url.pathname === '/cards/search') return { data: [shell, solid] };
+      return null;
+    });
+    const poisoned = {
+      savedAt: Date.now(), zhChecked: true, images: { en: [uris('sol').normal], zh: [uris('pl24').normal] },
+      ...(legacy.zhCheckedVersion ? { zhCheckedVersion: legacy.zhCheckedVersion } : {}),
+      card: {
+        id, oracle_id: base.oracle_id, en_name: base.name, zh_name: '', has_zh_print: true,
+        ...(legacy.zh_source ? { zh_source: legacy.zh_source } : {}),
+        zh_print_set: 'pl24', zh_print_set_name: 'Year of the Dragon 2024',
+        layout: 'normal', separate_images: false, mana_cost: '', cmc: null, scryfall_uri: '',
+        commander_legal: 'legal', prices: {}, is_game_changer: false, color_identity: 'C',
+        faces: [{ name: base.name, printed_name: '', printed_type_line: '', printed_text: '',
+          type_line: '', oracle_text: base.oracle_text, mana_cost: '', power: null, toughness: null,
+          loyalty: null, image_url_en: '/api/image?id=' + id + '&face=0&lang=en', image_url_zh: null }],
+      },
+    };
+    store.writeCard(poisoned);
+    const healed = await client.getCardDetails(base.name);
+    assert.equal(healed.zh_name, '龙袭风暴');
+    assert.equal(healed.zh_print_set, 'ima');
+    assert.equal(healed.zh_source, 'scryfall');
+    assert.deepEqual(calls.map(c => c.url.pathname), ['/cards/search']);
+    await client.getCardDetails(base.name);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('空壳中毒缓存自愈遇到 mtgch 临时故障时写入十分钟退避', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { client, store, calls } = setup(t, url => {
+    if (url.pathname === '/cards/search' && url.searchParams.get('q')?.endsWith('lang:zhs')) return { data: [shell] };
+    if (url.hostname === 'mtgch.com') return new Response(null, { status: 503 });
+    return null;
+  });
+  store.writeCard({
+    savedAt: now, zhChecked: true, zhCheckedVersion: 2, images: { en: [uris('sol').normal], zh: [] },
+    card: {
+      id, oracle_id: base.oracle_id, en_name: base.name, zh_name: '', has_zh_print: true,
+      zh_source: 'scryfall', zh_print_set: 'mrd', zh_print_set_name: 'Mirrodin',
+      layout: 'normal', separate_images: false, mana_cost: '', cmc: null, scryfall_uri: '',
+      commander_legal: 'legal', prices: {}, is_game_changer: false, color_identity: 'C',
+      faces: [{ name: base.name, printed_name: '', printed_type_line: '', printed_text: '',
+        type_line: '', oracle_text: base.oracle_text, mana_cost: '', power: null, toughness: null,
+        loyalty: null, image_url_en: '/api/image?id=' + id + '&face=0&lang=en', image_url_zh: null }],
+    },
+  });
+  const card = await client.getCardDetails(base.name);
+  assert.equal(card.has_zh_print, false);
+  const saved = store.readCard(base.name);
+  assertRetry(saved, 'zhCheckedVersion', now);
+  const count = calls.length;
+  await client.getCardDetails(base.name);
+  assert.equal(calls.length, count);
+});
